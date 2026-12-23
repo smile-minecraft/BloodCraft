@@ -240,7 +240,15 @@ class CheckIdentityTest(ProbeCase):
         self.assertIn("could not inspect", check.detail)
 
     def test_unknown_when_the_probe_source_changed(self) -> None:
-        other_source = "ps" if self.probe.source != "ps" else "proc"
+        # A record whose prefix names a backend this host cannot run at all
+        # stays unknown: on macOS there is no "proc" backend (and on Linux no
+        # "macos" one), so no probe can honour the recorded source.
+        available = {getattr(b, "source", None) for b in identity._BACKENDS}
+        other_source = next(
+            source
+            for source in ("proc", "macos", "linux", "weird")
+            if source not in available
+        )
         record = PidRecord(
             pid=self.proc.pid,
             started=f"{other_source}:something-else",
@@ -249,6 +257,127 @@ class CheckIdentityTest(ProbeCase):
         check = check_identity(record)
         self.assertEqual(check.verdict, UNKNOWN)
         self.assertIn(other_source, check.detail)
+
+
+class _FakeBackend:
+    """A probe backend carrying the source token check_identity selects by."""
+
+    def __init__(self, source: str, probe_fn):
+        self.source = source
+        self._probe_fn = probe_fn
+
+    def __call__(self, pid: int):
+        return self._probe_fn(pid)
+
+
+class CheckIdentitySourceSelectionTest(unittest.TestCase):
+    """check_identity must probe with the backend that recorded the identity.
+
+    The capturing side picks the first backend that works at the moment of the
+    fork/exec (on macOS the libproc/sysctl pair can briefly fail for a fresh
+    child, so the ps fallback records "ps:..." start tokens). check_identity
+    used to re-run the default priority order and then reject the record
+    because the winning backend had a different source name, which made stop
+    refuse to stop a perfectly healthy server. The check below must instead
+    select the backend named by the recorded prefix (or fall back to the
+    default order for records that only ps could ever produce here).
+    """
+
+    JAR = "/data/server.jar"
+
+    def macos_probe(self, pid: int):
+        return identity.ProcessProbe(
+            source="macos", started="macos:1798017914.160747", command=f"java -jar {self.JAR} nogui"
+        )
+
+    def ps_probe(self, pid: int):
+        return identity.ProcessProbe(
+            source="ps",
+            started="ps:Mon Dec 23 10:00:00 2026",
+            command=f"java -jar {self.JAR} nogui",
+        )
+
+    def with_source(self, source: str, probe_fn):
+        """Tag a fake backend with the source token real backends carry."""
+        return _FakeBackend(source, probe_fn)
+
+    def check_with_backends(self, record: PidRecord, backends) -> identity.IdentityCheck:
+        with mock.patch.object(identity, "_BACKENDS", backends):
+            return check_identity(record)
+
+    def test_ps_record_is_checked_with_ps_when_macos_is_now_available(self) -> None:
+        # The regression: recorded via ps, probe_process now prefers macos.
+        record = PidRecord(pid=4242, started="ps:Mon Dec 23 10:00:00 2026", jar=self.JAR)
+        backends = (
+            self.with_source("macos", self.macos_probe),
+            self.with_source("ps", self.ps_probe),
+        )
+        check = self.check_with_backends(record, backends)
+        self.assertEqual(check.verdict, VERIFIED)
+        self.assertEqual(check.source, "ps")
+
+    def test_ps_record_stays_unknown_when_only_macos_answers(self) -> None:
+        record = PidRecord(pid=4242, started="ps:Mon Dec 23 10:00:00 2026", jar=self.JAR)
+        check = self.check_with_backends(
+            record, (self.with_source("macos", self.macos_probe), lambda pid: None)
+        )
+        self.assertEqual(check.verdict, UNKNOWN)
+
+    def test_macos_record_stays_unknown_when_macos_fails(self) -> None:
+        record = PidRecord(pid=4242, started="macos:1798017914.160747", jar=self.JAR)
+        check = self.check_with_backends(
+            record,
+            (
+                self.with_source("macos", lambda pid: None),
+                self.with_source("ps", self.ps_probe),
+            ),
+        )
+        self.assertEqual(check.verdict, UNKNOWN)
+        self.assertIn("could not inspect", check.detail)
+        self.assertIn("macos", check.detail)
+
+    def test_recorded_source_probe_reports_mismatch_for_start_and_jar(self) -> None:
+        started = identity.ProcessProbe(
+            source="ps", started="ps:Mon Dec 23 10:01:01 2026", command=f"java -jar {self.JAR} nogui"
+        )
+        record = PidRecord(pid=4242, started="ps:Mon Dec 23 10:00:00 2026", jar=self.JAR)
+        check = self.check_with_backends(
+            record, (self.with_source("macos", self.macos_probe), self.with_source("ps", lambda pid: started))
+        )
+        self.assertEqual(check.verdict, MISMATCH)
+        self.assertIn("started at", check.detail)
+
+        jar_mismatch = identity.ProcessProbe(
+            source="ps",
+            started="ps:Mon Dec 23 10:00:00 2026",
+            command="java -jar /elsewhere/server.jar nogui",
+        )
+        record = PidRecord(pid=4242, started="ps:Mon Dec 23 10:00:00 2026", jar=self.JAR)
+        check = self.check_with_backends(
+            record,
+            (self.with_source("macos", self.macos_probe), self.with_source("ps", lambda pid: jar_mismatch)),
+        )
+        self.assertEqual(check.verdict, MISMATCH)
+        self.assertIn("/data/server.jar", check.detail)
+
+    def test_unknown_recorded_source_string_is_refused(self) -> None:
+        record = PidRecord(pid=4242, started="weird:1", jar=self.JAR)
+        check = self.check_with_backends(
+            record,
+            (
+                self.with_source("macos", self.macos_probe),
+                self.with_source("ps", self.ps_probe),
+            ),
+        )
+        self.assertEqual(check.verdict, UNKNOWN)
+        self.assertIn("weird", check.detail)
+
+    def test_live_ps_record_is_verified_on_a_host_without_macos(self) -> None:
+        # On hosts whose default order has no macos/proc backend at all, a ps
+        # record must still be verified by re-running the (only) backend.
+        record = PidRecord(pid=4242, started="ps:Mon Dec 23 10:00:00 2026", jar=self.JAR)
+        check = self.check_with_backends(record, (self.with_source("ps", self.ps_probe),))
+        self.assertEqual(check.verdict, VERIFIED)
 
 
 class PidRecordTest(unittest.TestCase):

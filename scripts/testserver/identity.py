@@ -22,6 +22,10 @@ Probe backends, in order (the first one that can inspect the pid wins):
 The recorded start token carries its backend prefix (for example
 `macos:1798017914.160747`), and a verdict is only given when the same backend
 can still be used; this keeps the check conservative across environments.
+Checking also reuses the backend named by that prefix rather than the priority
+order above: the capture side may fall back to `ps` for a process whose native
+probe is briefly unavailable, and such a record must stay verifiable (and
+refusable) through the same probe that recorded it.
 """
 
 from __future__ import annotations
@@ -332,11 +336,15 @@ def _default_backends():
 _BACKENDS = _default_backends()
 
 
-def probe_process(pid: int) -> ProcessProbe | None:
-    """Inspect pid with the first backend that works; None when none can."""
+def probe_process(pid: int, backends=None) -> ProcessProbe | None:
+    """Inspect pid with the first backend that works; None when none can.
+
+    `backends` overrides the default priority order; check_identity uses it to
+    probe with the backend that recorded the pid file identity.
+    """
     if pid <= 1:
         return None
-    for backend in _BACKENDS:
+    for backend in (_BACKENDS if backends is None else backends):
         try:
             probe = backend(pid)
         except Exception:
@@ -346,21 +354,49 @@ def probe_process(pid: int) -> ProcessProbe | None:
     return None
 
 
+# Source tokens map a recorded start-time prefix back to the backend that
+# produced it, so check_identity can reuse the same probe for the comparison.
+probe_macos.source = "macos"
+probe_linux.source = "proc"
+probe_ps.source = "ps"
+
+
+def _backend_for_source(source: str):
+    """The probe backend whose source token equals the recorded prefix."""
+    for backend in _BACKENDS:
+        if getattr(backend, "source", None) == source:
+            return backend
+    return None
+
+
 def check_identity(record: PidRecord) -> IdentityCheck:
-    """Compare the recorded identity with the live process behind the pid."""
+    """Compare the recorded identity with the live process behind the pid.
+
+    The probe used for the comparison is chosen by the source recorded at
+    start time, not by the default priority order: a record captured through
+    the ps fallback (for example when the macos probes briefly failed for a
+    freshly forked child) must stay comparable with ps later, even when the
+    higher-priority backend works again by then. When the recorded source has
+    no matching backend in this process, the default order decides: on a host
+    where only ps exists, "ps" is both the recorded and the only source.
+    """
     if not record.has_identity:
         return IdentityCheck(
             UNKNOWN,
             f"pid {record.pid} has no recorded process identity (start time and jar path)",
         )
-    probe = probe_process(record.pid)
+    recorded_source = record.started.split(":", 1)[0]
+    backend = _backend_for_source(recorded_source)
+    # Call through the module-global name so tests can replace the probing
+    # itself; only the selection of which backend runs changes here.
+    probe = probe_process(record.pid, (backend,) if backend is not None else None)
     if probe is None:
         return IdentityCheck(
             UNKNOWN,
-            f"could not inspect pid {record.pid} (no /proc, libproc or ps available)",
+            f"could not inspect pid {record.pid} with the {recorded_source} probe "
+            f"(no /proc, libproc or ps available)",
         )
-    recorded_source = record.started.split(":", 1)[0]
-    if probe.source != recorded_source:
+    if backend is None and probe.source != recorded_source:
         return IdentityCheck(
             UNKNOWN,
             f"pid {record.pid} was recorded from the {recorded_source} probe but can only be "
