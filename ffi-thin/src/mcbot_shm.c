@@ -7,6 +7,14 @@
  * belongs to the Blood side (or, for the policy, to the Python peer).
  */
 
+/* The Makefile compiles this file with -std=c11, which on glibc turns off the
+ * declarations of shm_open, clock_gettime, nanosleep, ftruncate and kill
+ * unless a POSIX feature-test macro asks for them. 200809L covers every one
+ * of them and macOS exposes the same symbols with or without it. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "mcbot.h"
 #include "mcbot_shm.h"
 

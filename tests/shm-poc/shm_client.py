@@ -15,6 +15,7 @@ sandboxes where shared memory is refused.
 from __future__ import annotations
 
 import ctypes
+import os
 import pathlib
 import sys
 import time
@@ -663,7 +664,7 @@ class Shm:
         libc = self._raw()
         name = channel_name(token).encode()
         libc.shm_unlink(name)
-        fd = libc.shm_open(name, 0x2 | 0x200 | 0x800, 0o600)
+        fd = libc.shm_open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         if fd < 0:
             raise ShmError("raw shm_open", IO)
         try:
