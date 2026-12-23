@@ -1,0 +1,86 @@
+namespace mc_proto
+
+/// Maximum words a decoded BitSet may hold. A count above this is refused
+/// before any space is reserved for it.
+pub const BITSET_MAX_WORDS: u64 = 65536u64
+
+/// A Minecraft BitSet: a VarInt long count followed by that many big-endian
+/// 64-bit words. Bit `i` lives in word `i / 64`, at position `i % 64`.
+pub struct Bitset {
+    priv words: Vec<u64>
+}
+
+/// A BitSet with no words: every index reads as clear.
+pub fn Bitset.empty() -> Bitset {
+    Bitset { words: Vec.new<u64>() }
+}
+
+/// Wraps existing words exactly as given.
+pub fn Bitset.from_words(move words: Vec<u64>) -> Bitset {
+    Bitset { words: words }
+}
+
+/// How many 64-bit words the BitSet holds.
+pub fn Bitset.word_count(b: Bitset) -> u64 {
+    b.words.len()
+}
+
+/// The word at `i`, or None when the BitSet is that short.
+pub fn Bitset.word(b: Bitset, i: u64) -> Option<u64> {
+    b.words.get_cloned(i)
+}
+
+/// Whether bit `i` is set. Bits past the stored words are clear.
+pub fn Bitset.has(b: Bitset, i: u64) -> bool {
+    match b.words.get_cloned(i / 64u64) {
+        .Some(w) => ((w >> (i % 64u64)) & 1u64) == 1u64,
+        .None => false,
+    }
+}
+
+/// Sets bit `i`, growing the word list as needed. An index that would need
+/// more than `BITSET_MAX_WORDS` words is refused instead of allocated.
+pub fn set(mut b: Bitset, i: u64) -> () fails { Error } {
+    let at = i / 64u64
+    let need = at + 1u64
+    if need > BITSET_MAX_WORDS {
+        fail .LengthLimit { at: i, len: need, limit: BITSET_MAX_WORDS }
+    }
+    for w in b.words.len()..need {
+        b.words.push(0u64)
+    }
+    b.words[at] = b.words[at] | (1u64 << (i % 64u64))
+}
+
+/// Appends the wire form of `b`: a VarInt word count, then each word in
+/// big-endian byte order.
+pub fn put_bitset(mut out: Vec<u8>, b: Bitset) -> u64 {
+    let before = out.len()
+    let _ = put_var_u32(mut out, std.u64.to_u32(b.words.len()))
+    for w in b.words {
+        put_u64(mut out, w)
+    }
+    out.len() - before
+}
+
+/// Reads a BitSet. The Word count is checked against `max_words` before a
+/// single word is read, and a run that leaves the buffer is a typed error.
+pub fn get_bitset(input: [u8], at: u64, max_words: u64) -> (Bitset, u64) fails { Error } {
+    let (count_bits, body_at) = get_var_u32(input, at)?
+    let signed = std.u32.to_i32(count_bits)
+    if signed < 0i32 {
+        fail .NegativeLength { at: at, value: signed }
+    }
+    let count = std.u32.to_u64(count_bits)
+    if count > max_words {
+        fail .LengthLimit { at: at, len: count, limit: max_words }
+    }
+    let words = Vec.with_capacity<u64>(count)
+    let pos = body_at
+    for i in 0..count {
+        let (w, next) = get_u64(input, pos)?
+        words.push(w)
+        pos = next
+    }
+    (Bitset { words: words }, pos)
+}

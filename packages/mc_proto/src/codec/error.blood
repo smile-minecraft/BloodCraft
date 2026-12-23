@@ -1,0 +1,42 @@
+namespace mc_proto
+
+/// Every way the codec refuses untrusted input. Each boundary violation is a
+/// typed error, never a trap, so callers can drop a bad connection instead of
+/// taking the process down.
+@derive(Copy)
+pub enum Error {
+    /// The input ended before the value was complete.
+    Truncated { at: u64, need: u64, avail: u64 }
+    /// A VarInt or VarLong kept going past the width the wire allows.
+    VarTooLong { at: u64, limit: u64 }
+    /// A length prefix asked for more than the caller allows.
+    LengthLimit { at: u64, len: u64, limit: u64 }
+    /// A signed length prefix was negative, which no array can be.
+    NegativeLength { at: u64, value: i32 }
+    /// A byte that had to be a boolean was neither 0 nor 1.
+    BadBool { at: u64, value: u8 }
+    /// The bytes were not valid UTF-8.
+    BadUtf8 { at: u64 }
+    /// A string held more code points than its field allows.
+    StringTooLong { at: u64, chars: u64, limit: u64 }
+    /// An NBT tag id the codec does not know.
+    BadNbtTag { at: u64, tag: u8 }
+    /// NBT nested deeper than the decoder is willing to recurse.
+    NbtDepth { at: u64, depth: u64, limit: u64 }
+    /// An NBT array or list declared the wrong element tag.
+    NbtElement { at: u64, tag: u8 }
+    /// A data component id the codec has no wire layout for.
+    ComponentUnsupported { at: u64, id: u32 }
+    /// The zlib stream could not be inflated.
+    DecompressFailed { at: u64 }
+    /// The inflated frame would exceed the decompression cap.
+    DecompressedTooLarge { at: u64, limit: u64 }
+    /// The inflated length disagreed with the declared data length.
+    DecompressedLength { at: u64, declared: u64, actual: u64 }
+    /// A frame was longer than the protocol permits.
+    FrameTooLarge { at: u64, len: u64, limit: u64 }
+    /// A zlib frame was not long enough to hold its own header.
+    CompressedEmpty { at: u64 }
+    /// The value ended before the buffer did; the rest was not consumed.
+    TrailingBytes { at: u64, extra: u64 }
+}

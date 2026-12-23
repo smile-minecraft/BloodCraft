@@ -1,0 +1,649 @@
+namespace mc_proto
+/// Data component ids, as numbered by the 26.1 protocol table
+/// (tools/codegen/spec/26.1/protocol.json, types.SlotComponentType mappings).
+/// Only the ids below have a wire layout in this codec; any other id is
+/// refused with `Error.ComponentUnsupported` instead of a guessed payload
+/// length, and `supported_components()` lists every one with its registry name
+/// and payload layout.
+pub const COMPONENT_CUSTOM_DATA: u32 = 0u32
+pub const COMPONENT_MAX_STACK_SIZE: u32 = 1u32
+pub const COMPONENT_MAX_DAMAGE: u32 = 2u32
+pub const COMPONENT_DAMAGE: u32 = 3u32
+pub const COMPONENT_UNBREAKABLE: u32 = 4u32
+pub const COMPONENT_USE_EFFECTS: u32 = 5u32
+pub const COMPONENT_CUSTOM_NAME: u32 = 6u32
+pub const COMPONENT_MINIMUM_ATTACK_CHARGE: u32 = 7u32
+pub const COMPONENT_ITEM_NAME: u32 = 9u32
+pub const COMPONENT_ITEM_MODEL: u32 = 10u32
+pub const COMPONENT_LORE: u32 = 11u32
+pub const COMPONENT_RARITY: u32 = 12u32
+pub const COMPONENT_REPAIR_COST: u32 = 19u32
+pub const COMPONENT_CREATIVE_SLOT_LOCK: u32 = 20u32
+pub const COMPONENT_ENCHANTMENT_GLINT_OVERRIDE: u32 = 21u32
+pub const COMPONENT_INTANGIBLE_PROJECTILE: u32 = 22u32
+pub const COMPONENT_DAMAGE_RESISTANT: u32 = 27u32
+pub const COMPONENT_ENCHANTABLE: u32 = 31u32
+pub const COMPONENT_GLIDER: u32 = 34u32
+pub const COMPONENT_TOOLTIP_STYLE: u32 = 35u32
+pub const COMPONENT_SWING_ANIMATION: u32 = 40u32
+pub const COMPONENT_ADDITIONAL_TRADE_COST: u32 = 41u32
+pub const COMPONENT_DYE: u32 = 43u32
+pub const COMPONENT_DYED_COLOR: u32 = 44u32
+pub const COMPONENT_MAP_COLOR: u32 = 45u32
+pub const COMPONENT_MAP_ID: u32 = 46u32
+pub const COMPONENT_MAP_DECORATIONS: u32 = 47u32
+pub const COMPONENT_MAP_POST_PROCESSING: u32 = 48u32
+pub const COMPONENT_POTION_DURATION_SCALE: u32 = 52u32
+pub const COMPONENT_DEBUG_STICK_STATE: u32 = 57u32
+pub const COMPONENT_BUCKET_ENTITY_DATA: u32 = 59u32
+pub const COMPONENT_OMINOUS_BOTTLE_AMPLIFIER: u32 = 63u32
+pub const COMPONENT_PROVIDES_BANNER_PATTERNS: u32 = 65u32
+pub const COMPONENT_RECIPES: u32 = 66u32
+pub const COMPONENT_NOTE_BLOCK_SOUND: u32 = 71u32
+pub const COMPONENT_BASE_COLOR: u32 = 73u32
+pub const COMPONENT_POT_DECORATIONS: u32 = 74u32
+pub const COMPONENT_BLOCK_STATE: u32 = 76u32
+pub const COMPONENT_LOCK: u32 = 78u32
+pub const COMPONENT_CONTAINER_LOOT: u32 = 79u32
+pub const COMPONENT_VILLAGER_VARIANT: u32 = 81u32
+pub const COMPONENT_WOLF_VARIANT: u32 = 82u32
+pub const COMPONENT_WOLF_SOUND_VARIANT: u32 = 83u32
+pub const COMPONENT_WOLF_COLLAR: u32 = 84u32
+pub const COMPONENT_FOX_VARIANT: u32 = 85u32
+pub const COMPONENT_SALMON_SIZE: u32 = 86u32
+pub const COMPONENT_PARROT_VARIANT: u32 = 87u32
+pub const COMPONENT_TROPICAL_FISH_PATTERN: u32 = 88u32
+pub const COMPONENT_TROPICAL_FISH_BASE_COLOR: u32 = 89u32
+pub const COMPONENT_TROPICAL_FISH_PATTERN_COLOR: u32 = 90u32
+pub const COMPONENT_MOOSHROOM_VARIANT: u32 = 91u32
+pub const COMPONENT_RABBIT_VARIANT: u32 = 92u32
+pub const COMPONENT_PIG_VARIANT: u32 = 93u32
+pub const COMPONENT_PIG_SOUND_VARIANT: u32 = 94u32
+pub const COMPONENT_COW_VARIANT: u32 = 95u32
+pub const COMPONENT_COW_SOUND_VARIANT: u32 = 96u32
+pub const COMPONENT_FROG_VARIANT: u32 = 100u32
+pub const COMPONENT_HORSE_VARIANT: u32 = 101u32
+pub const COMPONENT_LLAMA_VARIANT: u32 = 103u32
+pub const COMPONENT_AXOLOTL_VARIANT: u32 = 104u32
+pub const COMPONENT_CAT_VARIANT: u32 = 105u32
+pub const COMPONENT_CAT_SOUND_VARIANT: u32 = 106u32
+pub const COMPONENT_CAT_COLLAR: u32 = 107u32
+pub const COMPONENT_SHEEP_COLOR: u32 = 108u32
+pub const COMPONENT_SHULKER_COLOR: u32 = 109u32
+
+/// How many data component ids this codec can encode and decode.
+pub const SUPPORTED_COMPONENT_COUNT: u64 = 65u64
+/// Cap on how many component patches one slot may add.
+pub const SLOT_MAX_ADDED: u64 = 1024u64
+
+/// Cap on how many component ids one slot may remove.
+pub const SLOT_MAX_REMOVED: u64 = 1024u64
+
+/// Cap on how many entries a list-valued component payload may carry.
+pub const COMPONENT_LIST_MAX: u64 = 1024u64
+
+/// The wire layout of one component payload: the branch types.SlotComponent
+/// selects for the component's id.
+@derive(Copy)
+pub enum ComponentLayout {
+    /// no payload at all
+    Unit,
+    /// one VarInt, which also covers the DyeColor, rarity and mob variant mappers
+    VarInt,
+    /// one big-endian f32
+    Float,
+    /// one protocol String
+    Text,
+    /// one boolean byte
+    Bool,
+    /// one big-endian i32
+    Int,
+    /// one network NBT value (the protocol table's anonymousNbt)
+    Nbt,
+    /// use_effects: bool, bool, f32
+    UseEffects,
+    /// lore: VarInt-counted array of network NBT
+    Lore,
+    /// swing_animation: VarInt, VarInt
+    SwingAnimation,
+    /// pot_decorations: VarInt-counted array of VarInt
+    PotDecorations,
+    /// block_state: VarInt-counted array of name/value Strings
+    BlockProperties
+}
+
+/// A one-byte tag per layout, so two layouts compare without deriving
+/// equality on the enum.
+pub fn layout_code(layout: ComponentLayout) -> u8 {
+    match layout {
+        ComponentLayout.Unit => 0u8,
+        ComponentLayout.VarInt => 1u8,
+        ComponentLayout.Float => 2u8,
+        ComponentLayout.Text => 3u8,
+        ComponentLayout.Bool => 4u8,
+        ComponentLayout.Int => 5u8,
+        ComponentLayout.Nbt => 6u8,
+        ComponentLayout.UseEffects => 7u8,
+        ComponentLayout.Lore => 8u8,
+        ComponentLayout.SwingAnimation => 9u8,
+        ComponentLayout.PotDecorations => 10u8,
+        ComponentLayout.BlockProperties => 11u8,
+    }
+}
+
+/// The payload layout the protocol table gives `id`, or None when this codec
+/// has no layout for it.
+pub fn component_layout(id: u32) -> Option<ComponentLayout> {
+    // unbreakable, creative_slot_lock, glider
+    if id == COMPONENT_UNBREAKABLE || id == COMPONENT_CREATIVE_SLOT_LOCK || id == COMPONENT_GLIDER {
+        return Option.Some(ComponentLayout.Unit)
+    }
+    // max_stack_size, max_damage, damage, rarity, repair_cost, enchantable, additional_trade_cost, dye, map_id, map_post_processing, ominous_bottle_amplifier, base_color, villager/variant, wolf/variant, wolf/sound_variant, wolf/collar, fox/variant, salmon/size, parrot/variant, tropical_fish/pattern, tropical_fish/base_color, tropical_fish/pattern_color, mooshroom/variant, rabbit/variant, pig/variant, pig/sound_variant, cow/variant, cow/sound_variant, frog/variant, horse/variant, llama/variant, axolotl/variant, cat/variant, cat/sound_variant, cat/collar, sheep/color, shulker/color
+    if id == COMPONENT_MAX_STACK_SIZE || id == COMPONENT_MAX_DAMAGE || id == COMPONENT_DAMAGE {
+        return Option.Some(ComponentLayout.VarInt)
+    }
+    if id == COMPONENT_RARITY || id == COMPONENT_REPAIR_COST || id == COMPONENT_ENCHANTABLE {
+        return Option.Some(ComponentLayout.VarInt)
+    }
+    if id == COMPONENT_ADDITIONAL_TRADE_COST || id == COMPONENT_DYE || id == COMPONENT_MAP_ID {
+        return Option.Some(ComponentLayout.VarInt)
+    }
+    if id == COMPONENT_MAP_POST_PROCESSING || id == COMPONENT_OMINOUS_BOTTLE_AMPLIFIER || id == COMPONENT_BASE_COLOR {
+        return Option.Some(ComponentLayout.VarInt)
+    }
+    if id == COMPONENT_VILLAGER_VARIANT || id == COMPONENT_WOLF_VARIANT || id == COMPONENT_WOLF_SOUND_VARIANT {
+        return Option.Some(ComponentLayout.VarInt)
+    }
+    if id == COMPONENT_WOLF_COLLAR || id == COMPONENT_FOX_VARIANT || id == COMPONENT_SALMON_SIZE {
+        return Option.Some(ComponentLayout.VarInt)
+    }
+    if id == COMPONENT_PARROT_VARIANT || id == COMPONENT_TROPICAL_FISH_PATTERN || id == COMPONENT_TROPICAL_FISH_BASE_COLOR {
+        return Option.Some(ComponentLayout.VarInt)
+    }
+    if id == COMPONENT_TROPICAL_FISH_PATTERN_COLOR || id == COMPONENT_MOOSHROOM_VARIANT || id == COMPONENT_RABBIT_VARIANT {
+        return Option.Some(ComponentLayout.VarInt)
+    }
+    if id == COMPONENT_PIG_VARIANT || id == COMPONENT_PIG_SOUND_VARIANT || id == COMPONENT_COW_VARIANT {
+        return Option.Some(ComponentLayout.VarInt)
+    }
+    if id == COMPONENT_COW_SOUND_VARIANT || id == COMPONENT_FROG_VARIANT || id == COMPONENT_HORSE_VARIANT {
+        return Option.Some(ComponentLayout.VarInt)
+    }
+    if id == COMPONENT_LLAMA_VARIANT || id == COMPONENT_AXOLOTL_VARIANT || id == COMPONENT_CAT_VARIANT {
+        return Option.Some(ComponentLayout.VarInt)
+    }
+    if id == COMPONENT_CAT_SOUND_VARIANT || id == COMPONENT_CAT_COLLAR || id == COMPONENT_SHEEP_COLOR {
+        return Option.Some(ComponentLayout.VarInt)
+    }
+    if id == COMPONENT_SHULKER_COLOR {
+        return Option.Some(ComponentLayout.VarInt)
+    }
+    // minimum_attack_charge, potion_duration_scale
+    if id == COMPONENT_MINIMUM_ATTACK_CHARGE || id == COMPONENT_POTION_DURATION_SCALE {
+        return Option.Some(ComponentLayout.Float)
+    }
+    // item_model, damage_resistant, tooltip_style, provides_banner_patterns, note_block_sound
+    if id == COMPONENT_ITEM_MODEL || id == COMPONENT_DAMAGE_RESISTANT || id == COMPONENT_TOOLTIP_STYLE {
+        return Option.Some(ComponentLayout.Text)
+    }
+    if id == COMPONENT_PROVIDES_BANNER_PATTERNS || id == COMPONENT_NOTE_BLOCK_SOUND {
+        return Option.Some(ComponentLayout.Text)
+    }
+    // enchantment_glint_override
+    if id == COMPONENT_ENCHANTMENT_GLINT_OVERRIDE {
+        return Option.Some(ComponentLayout.Bool)
+    }
+    // dyed_color, map_color
+    if id == COMPONENT_DYED_COLOR || id == COMPONENT_MAP_COLOR {
+        return Option.Some(ComponentLayout.Int)
+    }
+    // custom_data, custom_name, item_name, intangible_projectile, map_decorations, debug_stick_state, bucket_entity_data, recipes, lock, container_loot
+    if id == COMPONENT_CUSTOM_DATA || id == COMPONENT_CUSTOM_NAME || id == COMPONENT_ITEM_NAME {
+        return Option.Some(ComponentLayout.Nbt)
+    }
+    if id == COMPONENT_INTANGIBLE_PROJECTILE || id == COMPONENT_MAP_DECORATIONS || id == COMPONENT_DEBUG_STICK_STATE {
+        return Option.Some(ComponentLayout.Nbt)
+    }
+    if id == COMPONENT_BUCKET_ENTITY_DATA || id == COMPONENT_RECIPES || id == COMPONENT_LOCK {
+        return Option.Some(ComponentLayout.Nbt)
+    }
+    if id == COMPONENT_CONTAINER_LOOT {
+        return Option.Some(ComponentLayout.Nbt)
+    }
+    // use_effects
+    if id == COMPONENT_USE_EFFECTS {
+        return Option.Some(ComponentLayout.UseEffects)
+    }
+    // lore
+    if id == COMPONENT_LORE {
+        return Option.Some(ComponentLayout.Lore)
+    }
+    // swing_animation
+    if id == COMPONENT_SWING_ANIMATION {
+        return Option.Some(ComponentLayout.SwingAnimation)
+    }
+    // pot_decorations
+    if id == COMPONENT_POT_DECORATIONS {
+        return Option.Some(ComponentLayout.PotDecorations)
+    }
+    // block_state
+    if id == COMPONENT_BLOCK_STATE {
+        return Option.Some(ComponentLayout.BlockProperties)
+    }
+    Option.None
+}
+
+/// One row of the supported component table: the wire id, the registry name
+/// the protocol table maps that id to, and the payload layout under that id.
+pub struct SupportedComponent {
+    pub id: u32
+    pub name: str
+    pub layout: ComponentLayout
+}
+
+/// Every data component id this codec can encode and decode, in id order. The
+/// names are here so the id test can check this table against the generated
+/// protocol tables: a renumbered component fails the build instead of silently
+/// writing the wrong id.
+pub fn supported_components() -> Vec<SupportedComponent> {
+    let rows = Vec.with_capacity<SupportedComponent>(SUPPORTED_COMPONENT_COUNT + 1u64)
+    rows.push(SupportedComponent { id: COMPONENT_CUSTOM_DATA, name: "custom_data", layout: ComponentLayout.Nbt })
+    rows.push(SupportedComponent { id: COMPONENT_MAX_STACK_SIZE, name: "max_stack_size", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_MAX_DAMAGE, name: "max_damage", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_DAMAGE, name: "damage", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_UNBREAKABLE, name: "unbreakable", layout: ComponentLayout.Unit })
+    rows.push(SupportedComponent { id: COMPONENT_USE_EFFECTS, name: "use_effects", layout: ComponentLayout.UseEffects })
+    rows.push(SupportedComponent { id: COMPONENT_CUSTOM_NAME, name: "custom_name", layout: ComponentLayout.Nbt })
+    rows.push(SupportedComponent { id: COMPONENT_MINIMUM_ATTACK_CHARGE, name: "minimum_attack_charge", layout: ComponentLayout.Float })
+    rows.push(SupportedComponent { id: COMPONENT_ITEM_NAME, name: "item_name", layout: ComponentLayout.Nbt })
+    rows.push(SupportedComponent { id: COMPONENT_ITEM_MODEL, name: "item_model", layout: ComponentLayout.Text })
+    rows.push(SupportedComponent { id: COMPONENT_LORE, name: "lore", layout: ComponentLayout.Lore })
+    rows.push(SupportedComponent { id: COMPONENT_RARITY, name: "rarity", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_REPAIR_COST, name: "repair_cost", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_CREATIVE_SLOT_LOCK, name: "creative_slot_lock", layout: ComponentLayout.Unit })
+    rows.push(SupportedComponent { id: COMPONENT_ENCHANTMENT_GLINT_OVERRIDE, name: "enchantment_glint_override", layout: ComponentLayout.Bool })
+    rows.push(SupportedComponent { id: COMPONENT_INTANGIBLE_PROJECTILE, name: "intangible_projectile", layout: ComponentLayout.Nbt })
+    rows.push(SupportedComponent { id: COMPONENT_DAMAGE_RESISTANT, name: "damage_resistant", layout: ComponentLayout.Text })
+    rows.push(SupportedComponent { id: COMPONENT_ENCHANTABLE, name: "enchantable", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_GLIDER, name: "glider", layout: ComponentLayout.Unit })
+    rows.push(SupportedComponent { id: COMPONENT_TOOLTIP_STYLE, name: "tooltip_style", layout: ComponentLayout.Text })
+    rows.push(SupportedComponent { id: COMPONENT_SWING_ANIMATION, name: "swing_animation", layout: ComponentLayout.SwingAnimation })
+    rows.push(SupportedComponent { id: COMPONENT_ADDITIONAL_TRADE_COST, name: "additional_trade_cost", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_DYE, name: "dye", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_DYED_COLOR, name: "dyed_color", layout: ComponentLayout.Int })
+    rows.push(SupportedComponent { id: COMPONENT_MAP_COLOR, name: "map_color", layout: ComponentLayout.Int })
+    rows.push(SupportedComponent { id: COMPONENT_MAP_ID, name: "map_id", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_MAP_DECORATIONS, name: "map_decorations", layout: ComponentLayout.Nbt })
+    rows.push(SupportedComponent { id: COMPONENT_MAP_POST_PROCESSING, name: "map_post_processing", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_POTION_DURATION_SCALE, name: "potion_duration_scale", layout: ComponentLayout.Float })
+    rows.push(SupportedComponent { id: COMPONENT_DEBUG_STICK_STATE, name: "debug_stick_state", layout: ComponentLayout.Nbt })
+    rows.push(SupportedComponent { id: COMPONENT_BUCKET_ENTITY_DATA, name: "bucket_entity_data", layout: ComponentLayout.Nbt })
+    rows.push(SupportedComponent { id: COMPONENT_OMINOUS_BOTTLE_AMPLIFIER, name: "ominous_bottle_amplifier", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_PROVIDES_BANNER_PATTERNS, name: "provides_banner_patterns", layout: ComponentLayout.Text })
+    rows.push(SupportedComponent { id: COMPONENT_RECIPES, name: "recipes", layout: ComponentLayout.Nbt })
+    rows.push(SupportedComponent { id: COMPONENT_NOTE_BLOCK_SOUND, name: "note_block_sound", layout: ComponentLayout.Text })
+    rows.push(SupportedComponent { id: COMPONENT_BASE_COLOR, name: "base_color", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_POT_DECORATIONS, name: "pot_decorations", layout: ComponentLayout.PotDecorations })
+    rows.push(SupportedComponent { id: COMPONENT_BLOCK_STATE, name: "block_state", layout: ComponentLayout.BlockProperties })
+    rows.push(SupportedComponent { id: COMPONENT_LOCK, name: "lock", layout: ComponentLayout.Nbt })
+    rows.push(SupportedComponent { id: COMPONENT_CONTAINER_LOOT, name: "container_loot", layout: ComponentLayout.Nbt })
+    rows.push(SupportedComponent { id: COMPONENT_VILLAGER_VARIANT, name: "villager/variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_WOLF_VARIANT, name: "wolf/variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_WOLF_SOUND_VARIANT, name: "wolf/sound_variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_WOLF_COLLAR, name: "wolf/collar", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_FOX_VARIANT, name: "fox/variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_SALMON_SIZE, name: "salmon/size", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_PARROT_VARIANT, name: "parrot/variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_TROPICAL_FISH_PATTERN, name: "tropical_fish/pattern", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_TROPICAL_FISH_BASE_COLOR, name: "tropical_fish/base_color", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_TROPICAL_FISH_PATTERN_COLOR, name: "tropical_fish/pattern_color", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_MOOSHROOM_VARIANT, name: "mooshroom/variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_RABBIT_VARIANT, name: "rabbit/variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_PIG_VARIANT, name: "pig/variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_PIG_SOUND_VARIANT, name: "pig/sound_variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_COW_VARIANT, name: "cow/variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_COW_SOUND_VARIANT, name: "cow/sound_variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_FROG_VARIANT, name: "frog/variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_HORSE_VARIANT, name: "horse/variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_LLAMA_VARIANT, name: "llama/variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_AXOLOTL_VARIANT, name: "axolotl/variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_CAT_VARIANT, name: "cat/variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_CAT_SOUND_VARIANT, name: "cat/sound_variant", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_CAT_COLLAR, name: "cat/collar", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_SHEEP_COLOR, name: "sheep/color", layout: ComponentLayout.VarInt })
+    rows.push(SupportedComponent { id: COMPONENT_SHULKER_COLOR, name: "shulker/color", layout: ComponentLayout.VarInt })
+    rows
+}
+
+/// One data component patch entry. The id travels with the payload because most
+/// layouts repeat across many ids; `component_layout` is the only table that
+/// says which id may carry which payload, and both directions refuse a pair that
+/// disagrees with it.
+pub enum Component {
+    Nbt { id: u32, value: Nbt }
+    VarInt { id: u32, value: u32 }
+    Float { id: u32, value: f32 }
+    Text { id: u32, value: str }
+    Bool { id: u32, value: bool }
+    Int { id: u32, value: i32 }
+    Unit { id: u32 }
+    UseEffects { can_sprint: bool, interact_vibrations: bool, speed_multiplier: f32 }
+    Lore { lines: Vec<Nbt> }
+    SwingAnimation { animation: u32, duration: u32 }
+    PotDecorations { decorations: Vec<u32> }
+    BlockProperties { properties: Vec<BlockProperty> }
+}
+
+/// One `properties` entry of the block_state component.
+pub struct BlockProperty {
+    pub name: str
+    pub value: str
+}
+
+/// Refuses a component id whose table layout is not `want`. An id with no
+/// layout at all is the same refusal: its payload length would be a guess.
+fn check_layout(id: u32, want: ComponentLayout, at: u64) -> () fails { Error } {
+    match component_layout(id) {
+        .Some(have) => {
+            if layout_code(have) != layout_code(want) {
+                fail .ComponentUnsupported { at: at, id: id }
+            }
+        }
+        .None => fail .ComponentUnsupported { at: at, id: id },
+    }
+}
+
+/// Refuses a component String past the vanilla cap before anything is written.
+fn check_string_cap(text: str, at: u64) -> () fails { Error } {
+    let chars = std.text.char_count(text)
+    if chars > STRING_MAX_CHARS {
+        fail .StringTooLong { at: at, chars: chars, limit: STRING_MAX_CHARS }
+    }
+}
+
+/// Appends one component patch entry: its VarInt id, then the payload that id's
+/// table layout implies.
+pub fn put_component(mut out: Vec<u8>, value: Component) -> u64 fails { Error } {
+    let before = out.len()
+    match value {
+        Component.Nbt { id, value: data } => {
+            check_layout(id, ComponentLayout.Nbt, before)?
+            let _ = put_var_u32(mut out, id)
+            let _ = put_nbt(mut out, data)?
+        }
+        Component.VarInt { id, value: v } => {
+            check_layout(id, ComponentLayout.VarInt, before)?
+            let _ = put_var_u32(mut out, id)
+            let _ = put_var_u32(mut out, v)
+        }
+        Component.Float { id, value: v } => {
+            check_layout(id, ComponentLayout.Float, before)?
+            let _ = put_var_u32(mut out, id)
+            put_f32(mut out, v)
+        }
+        Component.Text { id, value: text } => {
+            check_layout(id, ComponentLayout.Text, before)?
+            check_string_cap(text, before)?
+            let _ = put_var_u32(mut out, id)
+            let _ = put_string(mut out, text)
+        }
+        Component.Bool { id, value: v } => {
+            check_layout(id, ComponentLayout.Bool, before)?
+            let _ = put_var_u32(mut out, id)
+            put_bool(mut out, v)
+        }
+        Component.Int { id, value: v } => {
+            check_layout(id, ComponentLayout.Int, before)?
+            let _ = put_var_u32(mut out, id)
+            put_i32(mut out, v)
+        }
+        Component.Unit { id } => {
+            check_layout(id, ComponentLayout.Unit, before)?
+            let _ = put_var_u32(mut out, id)
+        }
+        Component.UseEffects { can_sprint, interact_vibrations, speed_multiplier } => {
+            check_layout(COMPONENT_USE_EFFECTS, ComponentLayout.UseEffects, before)?
+            let _ = put_var_u32(mut out, COMPONENT_USE_EFFECTS)
+            put_bool(mut out, can_sprint)
+            put_bool(mut out, interact_vibrations)
+            put_f32(mut out, speed_multiplier)
+        }
+        Component.Lore { lines } => {
+            check_layout(COMPONENT_LORE, ComponentLayout.Lore, before)?
+            if lines.len() > COMPONENT_LIST_MAX {
+                fail .LengthLimit { at: before, len: lines.len(), limit: COMPONENT_LIST_MAX }
+            }
+            let _ = put_var_u32(mut out, COMPONENT_LORE)
+            let _ = put_var_u32(mut out, std.u64.to_u32(lines.len()))
+            for line in lines {
+                let _ = put_nbt(mut out, line)?
+            }
+        }
+        Component.SwingAnimation { animation, duration } => {
+            check_layout(COMPONENT_SWING_ANIMATION, ComponentLayout.SwingAnimation, before)?
+            let _ = put_var_u32(mut out, COMPONENT_SWING_ANIMATION)
+            let _ = put_var_u32(mut out, animation)
+            let _ = put_var_u32(mut out, duration)
+        }
+        Component.PotDecorations { decorations } => {
+            check_layout(COMPONENT_POT_DECORATIONS, ComponentLayout.PotDecorations, before)?
+            if decorations.len() > COMPONENT_LIST_MAX {
+                fail .LengthLimit { at: before, len: decorations.len(), limit: COMPONENT_LIST_MAX }
+            }
+            let _ = put_var_u32(mut out, COMPONENT_POT_DECORATIONS)
+            let _ = put_var_u32(mut out, std.u64.to_u32(decorations.len()))
+            for decoration in decorations {
+                let _ = put_var_u32(mut out, decoration)
+            }
+        }
+        Component.BlockProperties { properties } => {
+            check_layout(COMPONENT_BLOCK_STATE, ComponentLayout.BlockProperties, before)?
+            if properties.len() > COMPONENT_LIST_MAX {
+                fail .LengthLimit { at: before, len: properties.len(), limit: COMPONENT_LIST_MAX }
+            }
+            let _ = put_var_u32(mut out, COMPONENT_BLOCK_STATE)
+            let _ = put_var_u32(mut out, std.u64.to_u32(properties.len()))
+            for property in properties {
+                check_string_cap(property.name, before)?
+                check_string_cap(property.value, before)?
+                let _ = put_string(mut out, property.name)
+                let _ = put_string(mut out, property.value)
+            }
+        }
+    }
+    out.len() - before
+}
+
+/// Reads the VarInt count of a list-valued payload. The count is checked
+/// against `COMPONENT_LIST_MAX` before any space is reserved for the entries.
+fn get_list_count(input: [u8], at: u64, err_at: u64) -> (u64, u64) fails { Error } {
+    let (count_bits, body_at) = get_var_u32(input, at)?
+    let signed = std.u32.to_i32(count_bits)
+    if signed < 0i32 {
+        fail .NegativeLength { at: err_at, value: signed }
+    }
+    let count = std.u32.to_u64(count_bits)
+    if count > COMPONENT_LIST_MAX {
+        fail .LengthLimit { at: err_at, len: count, limit: COMPONENT_LIST_MAX }
+    }
+    (count, body_at)
+}
+
+/// Reads one component patch entry: its VarInt id, then the payload that id's
+/// table layout implies. An id with no layout stops at the component boundary
+/// with a typed error rather than reading a guessed number of bytes.
+pub fn get_component(input: [u8], at: u64) -> (Component, u64) fails { Error } {
+    let (id, body_at) = get_var_u32(input, at)?
+    match component_layout(id) {
+        .None => fail .ComponentUnsupported { at: at, id: id },
+        .Some(layout) => {
+            let code = layout_code(layout)
+            if code == 0u8 {
+                return (Component.Unit { id: id }, body_at)
+            }
+            if code == 1u8 {
+                let (v, next) = get_var_u32(input, body_at)?
+                return (Component.VarInt { id: id, value: v }, next)
+            }
+            if code == 2u8 {
+                let (v, next) = get_f32(input, body_at)?
+                return (Component.Float { id: id, value: v }, next)
+            }
+            if code == 3u8 {
+                let (v, next) = get_string_default(input, body_at)?
+                return (Component.Text { id: id, value: v }, next)
+            }
+            if code == 4u8 {
+                let (v, next) = get_bool(input, body_at)?
+                return (Component.Bool { id: id, value: v }, next)
+            }
+            if code == 5u8 {
+                let (v, next) = get_i32(input, body_at)?
+                return (Component.Int { id: id, value: v }, next)
+            }
+            if code == 6u8 {
+                let (v, next) = get_nbt(input, body_at)?
+                return (Component.Nbt { id: id, value: v }, next)
+            }
+            if code == 7u8 {
+                let (can_sprint, p1) = get_bool(input, body_at)?
+                let (interact_vibrations, p2) = get_bool(input, p1)?
+                let (speed_multiplier, p3) = get_f32(input, p2)?
+                let effects = Component.UseEffects {
+                    can_sprint: can_sprint,
+                    interact_vibrations: interact_vibrations,
+                    speed_multiplier: speed_multiplier
+                }
+                return (effects, p3)
+            }
+            if code == 8u8 {
+                let (count, p0) = get_list_count(input, body_at, at)?
+                let lines = Vec.with_capacity<Nbt>(count + 1u64)
+                let pos = p0
+                for i in 0..count {
+                    let (line, next) = get_nbt(input, pos)?
+                    lines.push(line)
+                    pos = next
+                }
+                return (Component.Lore { lines: lines }, pos)
+            }
+            if code == 9u8 {
+                let (animation, p1) = get_var_u32(input, body_at)?
+                let (duration, p2) = get_var_u32(input, p1)?
+                let swing = Component.SwingAnimation { animation: animation, duration: duration }
+                return (swing, p2)
+            }
+            if code == 10u8 {
+                let (count, p0) = get_list_count(input, body_at, at)?
+                let decorations = Vec.with_capacity<u32>(count + 1u64)
+                let pos = p0
+                for i in 0..count {
+                    let (decoration, next) = get_var_u32(input, pos)?
+                    decorations.push(decoration)
+                    pos = next
+                }
+                return (Component.PotDecorations { decorations: decorations }, pos)
+            }
+            let (count, p0) = get_list_count(input, body_at, at)?
+            let properties = Vec.with_capacity<BlockProperty>(count + 1u64)
+            let pos = p0
+            for i in 0..count {
+                let (name, p1) = get_string_default(input, pos)?
+                let (value, p2) = get_string_default(input, p1)?
+                properties.push(BlockProperty { name: name, value: value })
+                pos = p2
+            }
+            (Component.BlockProperties { properties: properties }, pos)
+        }
+    }
+}
+
+/// A slot in the 26.1 data component format (types.Slot): a VarInt item count,
+/// and only when that count is non-zero a VarInt item id, the two component
+/// counts, the added component patches, then the removed component ids.
+pub struct Slot {
+    pub count: u32
+    pub item_id: u32
+    pub added: Vec<Component>
+    pub removed: Vec<u32>
+}
+
+/// A slot with no item: a zero count is the whole wire form.
+pub fn Slot.empty() -> Slot {
+    Slot { count: 0u32, item_id: 0u32, added: Vec.new<Component>(), removed: Vec.new<u32>() }
+}
+
+/// Appends a slot. An empty slot writes only its zero count; otherwise the item
+/// id and both component counts come first and the two lists follow, so a
+/// reader knows both lengths before it walks either one.
+pub fn put_slot(mut out: Vec<u8>, slot: Slot) -> u64 fails { Error } {
+    let before = out.len()
+    let _ = put_var_u32(mut out, slot.count)
+    if slot.count == 0u32 {
+        return out.len() - before
+    }
+    if slot.added.len() > SLOT_MAX_ADDED {
+        fail .LengthLimit { at: before, len: slot.added.len(), limit: SLOT_MAX_ADDED }
+    }
+    if slot.removed.len() > SLOT_MAX_REMOVED {
+        fail .LengthLimit { at: before, len: slot.removed.len(), limit: SLOT_MAX_REMOVED }
+    }
+    let _ = put_var_u32(mut out, slot.item_id)
+    let _ = put_var_u32(mut out, std.u64.to_u32(slot.added.len()))
+    let _ = put_var_u32(mut out, std.u64.to_u32(slot.removed.len()))
+    for component in slot.added {
+        let _ = put_component(mut out, component)?
+    }
+    for id in slot.removed {
+        let _ = put_var_u32(mut out, id)
+    }
+    out.len() - before
+}
+
+/// Reads a slot. A zero count ends the slot at once; otherwise the item id and
+/// both component counts are read and capped before anything is allocated, then
+/// the added patches and the removed ids follow in that order.
+pub fn get_slot(input: [u8], at: u64) -> (Slot, u64) fails { Error } {
+    let (count_bits, after_count) = get_var_u32(input, at)?
+    let count_signed = std.u32.to_i32(count_bits)
+    if count_signed < 0i32 {
+        fail .NegativeLength { at: at, value: count_signed }
+    }
+    if count_bits == 0u32 {
+        return (Slot.empty(), after_count)
+    }
+    let (item_id, after_item) = get_var_u32(input, after_count)?
+    let (added_bits, p1) = get_var_u32(input, after_item)?
+    let added_signed = std.u32.to_i32(added_bits)
+    if added_signed < 0i32 {
+        fail .NegativeLength { at: after_item, value: added_signed }
+    }
+    let added_count = std.u32.to_u64(added_bits)
+    if added_count > SLOT_MAX_ADDED {
+        fail .LengthLimit { at: after_item, len: added_count, limit: SLOT_MAX_ADDED }
+    }
+    let (removed_bits, p2) = get_var_u32(input, p1)?
+    let removed_signed = std.u32.to_i32(removed_bits)
+    if removed_signed < 0i32 {
+        fail .NegativeLength { at: p1, value: removed_signed }
+    }
+    let removed_count = std.u32.to_u64(removed_bits)
+    if removed_count > SLOT_MAX_REMOVED {
+        fail .LengthLimit { at: p1, len: removed_count, limit: SLOT_MAX_REMOVED }
+    }
+    let added = Vec.with_capacity<Component>(added_count + 1u64)
+    let pos = p2
+    for i in 0..added_count {
+        let (component, next) = get_component(input, pos)?
+        added.push(component)
+        pos = next
+    }
+    let removed = Vec.with_capacity<u32>(removed_count + 1u64)
+    for i in 0..removed_count {
+        let (id, next) = get_var_u32(input, pos)?
+        removed.push(id)
+        pos = next
+    }
+    let slot = Slot { count: count_bits, item_id: item_id, added: added, removed: removed }
+    (slot, pos)
+}

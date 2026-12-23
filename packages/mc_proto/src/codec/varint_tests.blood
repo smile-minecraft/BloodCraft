@@ -1,0 +1,153 @@
+namespace mc_proto
+
+fn bytes_are(have: [u8], want: [u8]) -> bool {
+    if have.len() != want.len() {
+        return false
+    }
+    for i in 0..have.len() {
+        if have[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn var_u32_bytes(value: u32) -> Vec<u8> {
+    let buf = Vec.new<u8>()
+    let _ = put_var_u32(mut buf, value)
+    buf
+}
+
+fn var_i32_bytes(value: i32) -> Vec<u8> {
+    let buf = Vec.new<u8>()
+    let _ = put_var_i32(mut buf, value)
+    buf
+}
+
+fn var_i64_bytes(value: i64) -> Vec<u8> {
+    let buf = Vec.new<u8>()
+    let _ = put_var_i64(mut buf, value)
+    buf
+}
+
+/// Draws for a tape replay. Every word is masked into the domain the tape op
+/// expects, because a word outside the span is clamped rather than drawn.
+fn varint_draws(seed: u64, n: u64, mask: u64) -> Vec<u64> {
+    let rng = std.rand.seeded(seed)
+    let out = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        out.push(rng.next() & mask)
+    }
+    out
+}
+
+test "varint known vectors" {
+    assert bytes_are(var_u32_bytes(0u32), [0u8])
+    assert bytes_are(var_u32_bytes(1u32), [1u8])
+    assert bytes_are(var_u32_bytes(127u32), [127u8])
+    assert bytes_are(var_u32_bytes(128u32), [128u8, 1u8])
+    assert bytes_are(var_u32_bytes(255u32), [255u8, 1u8])
+    assert bytes_are(var_u32_bytes(25565u32), [221u8, 199u8, 1u8])
+    assert bytes_are(var_u32_bytes(2097151u32), [255u8, 255u8, 127u8])
+    assert bytes_are(var_u32_bytes(2147483647u32), [255u8, 255u8, 255u8, 255u8, 7u8])
+}
+
+test "signed varint keeps two's complement bits" {
+    assert bytes_are(var_i32_bytes(-1i32), [255u8, 255u8, 255u8, 255u8, 15u8])
+    assert bytes_are(var_i32_bytes(-2147483648i32), [128u8, 128u8, 128u8, 128u8, 8u8])
+}
+
+test "varlong known vectors" {
+    assert bytes_are(var_i64_bytes(9223372036854775807i64), [255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 127u8])
+    assert bytes_are(
+        var_i64_bytes(-1i64),
+        [255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 1u8],
+    )
+    assert bytes_are(var_i64_bytes(-2147483648i64), [128u8, 128u8, 128u8, 128u8, 248u8, 255u8, 255u8, 255u8, 255u8, 1u8])
+}
+
+test "varint round trip (tape)" {
+    let t = std.Tape.replaying(varint_draws(21u64, 256u64, 4294967295u64))
+    for i in 0..256u64 {
+        let v = std.u64.to_u32(t.uint_span(0u64, 4294967295u64))
+        let buf = Vec.new<u8>()
+        let n = put_var_u32(mut buf, v)
+        assert n == buf.len()
+        assert n <= VARINT_MAX_BYTES
+        let (back, next) = get_var_u32(buf, 0u64)?
+        assert next == buf.len()
+        assert back == v
+    }
+}
+
+test "signed varint round trip (tape)" {
+    let t = std.Tape.replaying(varint_draws(22u64, 256u64, 4294967295u64))
+    for i in 0..256u64 {
+        let v = std.u32.to_i32(std.u64.to_u32(t.uint_span(0u64, 4294967295u64)))
+        let buf = Vec.new<u8>()
+        let n = put_var_i32(mut buf, v)
+        assert n == buf.len()
+        let (back, next) = get_var_i32(buf, 0u64)?
+        assert next == buf.len()
+        assert back == v
+    }
+}
+
+test "varlong round trip (tape)" {
+    let t = std.Tape.replaying(varint_draws(23u64, 256u64, 18446744073709551615u64))
+    for i in 0..256u64 {
+        let v = std.u64.to_i64(t.uint_span(0u64, 18446744073709551615u64))
+        let buf = Vec.new<u8>()
+        let n = put_var_i64(mut buf, v)
+        assert n == buf.len()
+        assert n <= VARLONG_MAX_BYTES
+        let (back, next) = get_var_i64(buf, 0u64)?
+        assert next == buf.len()
+        assert back == v
+    }
+}
+
+test "truncated varint is a typed error" {
+    let cut = [128u8, 128u8]
+    let rejected = try {
+        let _ = get_var_u32(cut, 0u64)?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "over-long varint is a typed error" {
+    let long = [255u8, 255u8, 255u8, 255u8, 255u8, 1u8]
+    let rejected = try {
+        let _ = get_var_u32(long, 0u64)?
+        false
+    } catch {
+        Error.VarTooLong { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    let wide = [255u8, 255u8, 255u8, 255u8, 16u8]
+    let wide_rejected = try {
+        let _ = get_var_u32(wide, 0u64)?
+        false
+    } catch {
+        Error.VarTooLong { .. } => true,
+        _ => ?,
+    }
+    assert wide_rejected
+}
+
+test "over-long varlong is a typed error" {
+    let long = [255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 2u8]
+    let rejected = try {
+        let _ = get_var_i64(long, 0u64)?
+        false
+    } catch {
+        Error.VarTooLong { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}

@@ -1,0 +1,379 @@
+namespace mc_proto
+
+fn nbt_bytes_are(have: [u8], want: [u8]) -> bool {
+    if have.len() != want.len() {
+        return false
+    }
+    for i in 0..have.len() {
+        if have[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn nbt_byte_vec(bytes: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes(bytes)
+    out
+}
+
+fn nbt_int_vec(ints: [i32]) -> Vec<i32> {
+    let out = Vec.new<i32>()
+    for element in ints {
+        out.push(element)
+    }
+    out
+}
+
+fn nbt_long_vec(longs: [i64]) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    for element in longs {
+        out.push(element)
+    }
+    out
+}
+
+/// Encodes, decodes and re-encodes: the bytes must come back identical.
+fn nbt_round_trips(value: Nbt) -> bool fails { Error } {
+    let bytes = encode_nbt(value)?
+    let back = decode_nbt(bytes)?
+    let again = encode_nbt(back)?
+    nbt_bytes_are(bytes, again)
+}
+
+/// Draws for a tape replay of `nbt_from_tape`: each trial is an entry count,
+/// then per entry a tag id, a name and that tag's scalar payload, in exactly
+/// the order the reader consumes them.
+fn nbt_draws(seed: u64, trials: u64) -> Vec<u64> {
+    let rng = std.rand.seeded(seed)
+    let out = Vec.with_capacity<u64>(trials * 64u64)
+    for i in 0..trials {
+        let count = rng.next() % 5u64
+        out.push(count)
+        for e in 0..count {
+            let tag = (rng.next() % 6u64) + 1u64
+            out.push(tag)
+            let name_len = rng.next() % 9u64
+            out.push(name_len)
+            for c in 0..name_len {
+                let raw = rng.next() % 1112064u64
+                let cp = if raw >= 55296u64 { raw + 2048u64 } else { raw }
+                out.push(cp)
+            }
+            if tag == 1u64 {
+                out.push(rng.next() & 255u64)
+            } else if tag == 2u64 {
+                out.push(rng.next() & 65535u64)
+            } else if tag == 4u64 || tag == 6u64 {
+                out.push(rng.next())
+            } else {
+                out.push(rng.next() & 4294967295u64)
+            }
+        }
+    }
+    out
+}
+
+fn nbt_word(mut t: std.Tape) -> u64 {
+    t.uint_span(0u64, 18446744073709551615u64)
+}
+
+fn nbt_scalar_from_tape(mut t: std.Tape, tag: u8) -> Nbt {
+    if tag == 1u8 {
+        Nbt.Byte(std.u8.to_i8(std.u64.to_u8(nbt_word(mut t) & 255u64)))
+    } else if tag == 2u8 {
+        Nbt.Short(std.u16.to_i16(std.u64.to_u16(nbt_word(mut t) & 65535u64)))
+    } else if tag == 3u8 {
+        Nbt.Int(std.u32.to_i32(std.u64.to_u32(nbt_word(mut t) & 4294967295u64)))
+    } else if tag == 4u8 {
+        Nbt.Long(std.u64.to_i64(nbt_word(mut t)))
+    } else if tag == 5u8 {
+        Nbt.Float(std.f32.from_bits(std.u64.to_u32(nbt_word(mut t) & 4294967295u64)))
+    } else {
+        Nbt.Double(std.f64.from_bits(nbt_word(mut t)))
+    }
+}
+
+fn nbt_from_tape(mut t: std.Tape) -> Nbt {
+    let count = nbt_word(mut t) % 5u64
+    let entries = Vec.with_capacity<NbtEntry>(count + 1u64)
+    for i in 0..count {
+        let tag = std.u64.to_u8((nbt_word(mut t) % 6u64) + 1u64)
+        let name = t.utf8(8u64)
+        let value = nbt_scalar_from_tape(mut t, tag)
+        entries.push(NbtEntry { name: name, value: value })
+    }
+    Nbt.Compound(entries)
+}
+
+test "nbt known vectors" {
+    assert nbt_bytes_are(encode_nbt(Nbt.Int(1))?, [3u8, 0u8, 0u8, 0u8, 1u8])
+    assert nbt_bytes_are(encode_nbt(Nbt.Text("hi"))?, [8u8, 0u8, 2u8, 104u8, 105u8])
+    let empty = Vec.new<NbtEntry>()
+    assert nbt_bytes_are(encode_nbt(Nbt.Compound(empty))?, [10u8, 0u8])
+    let one = Vec.new<NbtEntry>()
+    one.push(NbtEntry { name: "a", value: Nbt.Int(5) })
+    assert nbt_bytes_are(
+        encode_nbt(Nbt.Compound(one))?,
+        [10u8, 3u8, 0u8, 1u8, 97u8, 0u8, 0u8, 0u8, 5u8, 0u8],
+    )
+    let items = Vec.new<Nbt>()
+    items.push(Nbt.Int(1))
+    items.push(Nbt.Int(2))
+    assert nbt_bytes_are(
+        encode_nbt(Nbt.List(NbtList { elem_tag: 3u8, items: items }))?,
+        [9u8, 3u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8],
+    )
+    assert nbt_bytes_are(encode_nbt(Nbt.ByteArray(nbt_byte_vec([1u8, 2u8])))?, [7u8, 0u8, 0u8, 0u8, 2u8, 1u8, 2u8])
+    assert nbt_bytes_are(
+        encode_nbt(Nbt.IntArray(nbt_int_vec([1i32, -1i32])))?,
+        [11u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 1u8, 255u8, 255u8, 255u8, 255u8],
+    )
+    assert nbt_bytes_are(
+        encode_nbt(Nbt.LongArray(nbt_long_vec([7i64])))?,
+        [12u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 7u8],
+    )
+}
+
+test "nbt scalars round trip" {
+    assert nbt_round_trips(Nbt.Byte(-5i8))?
+    assert nbt_round_trips(Nbt.Short(-300i16))?
+    assert nbt_round_trips(Nbt.Int(-70000i32))?
+    assert nbt_round_trips(Nbt.Long(-5000000000i64))?
+    assert nbt_round_trips(Nbt.Float(1.5f32))?
+    assert nbt_round_trips(Nbt.Double(-2.25f64))?
+    assert nbt_round_trips(Nbt.Text("héllo ✓"))?
+}
+
+test "nbt arrays round trip" {
+    assert nbt_round_trips(Nbt.ByteArray(nbt_byte_vec([0u8, 127u8, 128u8, 255u8])))?
+    assert nbt_round_trips(Nbt.IntArray(nbt_int_vec([1i32, -1i32, 2147483647i32, -2147483648i32])))?
+    assert nbt_round_trips(Nbt.LongArray(nbt_long_vec([9223372036854775807i64, -9223372036854775808i64])))?
+}
+
+test "nested nbt round trips" {
+    let inner = Vec.new<NbtEntry>()
+    inner.push(NbtEntry { name: "id", value: Nbt.Text("minecraft:stone") })
+    inner.push(NbtEntry {
+        name: "count",
+        value: Nbt.Byte(64i8)
+    })
+    let outer = Vec.new<NbtEntry>()
+    outer.push(NbtEntry { name: "inner", value: Nbt.Compound(inner) })
+    let items = Vec.new<Nbt>()
+    items.push(Nbt.Int(3))
+    items.push(Nbt.Int(4))
+    outer.push(NbtEntry { name: "slots", value: Nbt.List(NbtList { elem_tag: 3u8, items: items }) })
+    assert nbt_round_trips(Nbt.Compound(outer))?
+}
+
+test "compound round trip (tape)" {
+    let t = std.Tape.replaying(nbt_draws(81u64, 64u64))
+    for i in 0..64u64 {
+        let value = nbt_from_tape(mut t)
+        assert nbt_round_trips(value)?
+    }
+}
+
+test "an unknown nbt tag is a typed error" {
+    let rejected = try {
+        let _ = decode_nbt([13u8])?
+        false
+    } catch {
+        Error.BadNbtTag { tag, .. } => tag == 13u8,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "an end root is refused" {
+    let rejected = try {
+        let _ = decode_nbt([0u8])?
+        false
+    } catch {
+        Error.BadNbtTag { tag, .. } => tag == 0u8,
+        _ => ?,
+    }
+    assert rejected
+    let encoded = try {
+        let _ = encode_nbt(Nbt.End)?
+        false
+    } catch {
+        Error.BadNbtTag { tag, .. } => tag == 0u8,
+        _ => ?,
+    }
+    assert encoded
+}
+
+test "a truncated nbt payload is a typed error" {
+    let rejected = try {
+        let _ = decode_nbt([3u8, 0u8, 0u8])?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    let rejected_name = try {
+        let _ = decode_nbt([10u8, 3u8, 0u8, 5u8, 97u8])?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert rejected_name
+}
+
+test "a compound nested past the depth cap is a typed error" {
+    // A root compound holding 599 more compounds, each named with an empty
+    // string, then one End per open compound.
+    let deep = Vec.new<u8>()
+    deep.push(10u8)
+    for i in 0..599u64 {
+        deep.push(10u8)
+        deep.push(0u8)
+        deep.push(0u8)
+    }
+    for i in 0..600u64 {
+        deep.push(0u8)
+    }
+    let rejected = try {
+        let _ = decode_nbt(deep)?
+        false
+    } catch {
+        Error.NbtDepth { depth, limit, .. } => depth > limit,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "a list of end tags with elements is a typed error" {
+    let rejected = try {
+        let _ = decode_nbt([9u8, 0u8, 0u8, 0u8, 0u8, 1u8])?
+        false
+    } catch {
+        Error.NbtElement { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "a negative array length is a typed error" {
+    let rejected = try {
+        let _ = decode_nbt([7u8, 255u8, 255u8, 255u8, 255u8])?
+        false
+    } catch {
+        Error.NegativeLength { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "an over-long array count is refused" {
+    let rejected = try {
+        let _ = decode_nbt([7u8, 127u8, 255u8, 255u8, 255u8])?
+        false
+    } catch {
+        Error.LengthLimit { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "a list whose count outruns the buffer is a typed error" {
+    let rejected = try {
+        let _ = decode_nbt([9u8, 3u8, 0u8, 0u8, 0u8, 10u8])?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "invalid utf-8 in an nbt name is a typed error" {
+    let rejected = try {
+        let _ = decode_nbt([10u8, 3u8, 0u8, 2u8, 195u8, 40u8, 0u8, 0u8, 0u8, 1u8, 0u8])?
+        false
+    } catch {
+        Error.BadUtf8 { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "trailing bytes after an nbt value are a typed error" {
+    let rejected = try {
+        let _ = decode_nbt([3u8, 0u8, 0u8, 0u8, 1u8, 0u8])?
+        false
+    } catch {
+        Error.TrailingBytes { extra, .. } => extra == 1u64,
+        _ => ?,
+    }
+    assert rejected
+}
+
+/// Builds a string from code points, so the vectors below need no source
+/// escapes.
+fn nbt_scalar_text(codepoints: [u32]) -> str {
+    let builder = std.text.Builder.new()
+    for cp in codepoints {
+        let _ = builder.push_scalar(cp)
+    }
+    builder.finish()
+}
+
+/// NBT strings are Java modified UTF-8, not standard UTF-8: U+0000 is spelled
+/// C0 80, and a character past the BMP is a surrogate pair of two three-byte
+/// units. Tag 08, then the u16 byte length, then the units.
+test "nbt strings are java modified utf-8" {
+    let emoji_bytes = encode_nbt(Nbt.Text(nbt_scalar_text([128512u32])))?
+    assert nbt_bytes_are(emoji_bytes, [8u8, 0u8, 6u8, 237u8, 160u8, 189u8, 237u8, 184u8, 128u8])
+    assert nbt_round_trips(Nbt.Text(nbt_scalar_text([128512u32])))?
+
+    let nul_bytes = encode_nbt(Nbt.Text(nbt_scalar_text([97u32, 0u32, 98u32])))?
+    assert nbt_bytes_are(nul_bytes, [8u8, 0u8, 4u8, 97u8, 192u8, 128u8, 98u8])
+    assert nbt_round_trips(Nbt.Text(nbt_scalar_text([97u32, 0u32, 98u32])))?
+
+    // Two-byte and three-byte units keep their standard UTF-8 shape.
+    let acute_bytes = encode_nbt(Nbt.Text(nbt_scalar_text([233u32])))?
+    assert nbt_bytes_are(acute_bytes, [8u8, 0u8, 2u8, 195u8, 169u8])
+    assert nbt_round_trips(Nbt.Text(nbt_scalar_text([233u32])))?
+    let euro_bytes = encode_nbt(Nbt.Text(nbt_scalar_text([8364u32])))?
+    assert nbt_bytes_are(euro_bytes, [8u8, 0u8, 3u8, 226u8, 130u8, 172u8])
+    assert nbt_round_trips(Nbt.Text(nbt_scalar_text([8364u32])))?
+}
+
+test "broken modified utf-8 is a typed error" {
+    // A high surrogate with no low surrogate behind it.
+    let lone = try {
+        let _ = decode_nbt([8u8, 0u8, 3u8, 237u8, 160u8, 189u8])?
+        false
+    } catch {
+        Error.BadUtf8 { .. } => true,
+        _ => ?,
+    }
+    assert lone
+
+    // A four-byte unit: that is standard UTF-8, not modified UTF-8.
+    let four_byte = try {
+        let _ = decode_nbt([8u8, 0u8, 4u8, 240u8, 159u8, 152u8, 128u8])?
+        false
+    } catch {
+        Error.BadUtf8 { .. } => true,
+        _ => ?,
+    }
+    assert four_byte
+
+    // A three-byte unit cut short inside the declared length.
+    let cut_short = try {
+        let _ = decode_nbt([8u8, 0u8, 2u8, 237u8, 160u8])?
+        false
+    } catch {
+        Error.BadUtf8 { .. } => true,
+        _ => ?,
+    }
+    assert cut_short
+}
+

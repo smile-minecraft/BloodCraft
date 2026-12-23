@@ -1,0 +1,234 @@
+namespace mc_proto
+
+/// Draws for a tape replay of `bytes(max_len)`: a byte count followed by that
+/// many byte values.
+fn frame_body_draws(seed: u64, trials: u64, max_len: u64) -> Vec<u64> {
+    let rng = std.rand.seeded(seed)
+    let out = Vec.with_capacity<u64>(trials * (max_len + 1u64))
+    for i in 0..trials {
+        let len = rng.next() % (max_len + 1u64)
+        out.push(len)
+        for j in 0..len {
+            out.push(rng.next() % 256u64)
+        }
+    }
+    out
+}
+
+fn frame_bytes_are(have: [u8], want: [u8]) -> bool {
+    if have.len() != want.len() {
+        return false
+    }
+    for i in 0..have.len() {
+        if have[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn frame_same_bytes(a: [u8], b: [u8]) -> bool {
+    frame_bytes_are(a, b)
+}
+
+/// Packs a forged compressed frame around a payload and a declared length.
+fn frame_forge(declared: u32, payload: [u8]) -> Vec<u8> {
+    let inner = Vec.new<u8>()
+    let _ = put_var_u32(mut inner, declared)
+    inner.push_bytes(payload)
+    let out = Vec.new<u8>()
+    let _ = put_var_u32(mut out, std.u64.to_u32(inner.len()))
+    out.push_bytes(inner)
+    out
+}
+
+fn frame_zero_fill(n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        out.push(0u8)
+    }
+    out
+}
+
+test "plain frame known vector" {
+    let buf = Vec.new<u8>()
+    let n = put_frame(mut buf, [104u8, 105u8])
+    assert n == 3u64
+    assert frame_bytes_are(buf, [2u8, 104u8, 105u8])
+    let (body, next) = get_frame(buf, 0u64, PACKET_MAX_BYTES)?
+    assert next == 3u64
+    assert frame_bytes_are(body, [104u8, 105u8])
+}
+
+test "frame round trip (tape)" {
+    let t = std.Tape.replaying(frame_body_draws(71u64, 96u64, 400u64))
+    let seen = 0u64
+    for i in 0..96u64 {
+        let body = t.bytes(400u64)
+        seen = seen + body.len()
+        let buf = Vec.new<u8>()
+        let n = put_frame(mut buf, body)
+        assert n == buf.len()
+        let (back, next) = get_frame(buf, 0u64, PACKET_MAX_BYTES)?
+        assert next == buf.len()
+        assert frame_same_bytes(back, body)
+    }
+    assert seen > 0u64
+}
+
+test "compressed frame reads a zlib stream from another encoder" {
+    // zlib.compress(b"hello") from Python's standard library: the wire is a
+    // declared length of five, then an RFC 1950 stream.
+    let wire = [14u8, 5u8, 120u8, 156u8, 203u8, 72u8, 205u8, 201u8, 201u8, 7u8, 0u8, 6u8, 44u8, 2u8, 21u8]
+    let (body, next) = get_compressed_frame(wire, 0u64, PACKET_MAX_BYTES)?
+    assert next == 15u64
+    assert body.len() == 5u64
+    assert body[0] == 104u8 && body[1] == 101u8 && body[4] == 111u8
+}
+
+test "compressed frame round trip (tape)" {
+    let t = std.Tape.replaying(frame_body_draws(72u64, 96u64, 900u64))
+    let seen = 0u64
+    for i in 0..96u64 {
+        let body = t.bytes(900u64)
+        seen = seen + body.len()
+        let buf = Vec.new<u8>()
+        let n = put_compressed_frame(mut buf, body, 64u64)
+        assert n == buf.len()
+        let (back, next) = get_compressed_frame(buf, 0u64, PACKET_MAX_BYTES)?
+        assert next == buf.len()
+        assert frame_same_bytes(back, body)
+    }
+    assert seen > 0u64
+}
+
+test "a body under the threshold travels raw with a zero data length" {
+    let buf = Vec.new<u8>()
+    let _ = put_compressed_frame(mut buf, [104u8, 105u8], COMPRESSION_THRESHOLD)
+    assert frame_bytes_are(buf, [3u8, 0u8, 104u8, 105u8])
+    let (back, next) = get_compressed_frame(buf, 0u64, PACKET_MAX_BYTES)?
+    assert next == 4u64
+    assert frame_bytes_are(back, [104u8, 105u8])
+}
+
+test "a body at the threshold is compressed" {
+    let body = frame_zero_fill(256u64)
+    assert body.len() == 256u64
+    let buf = Vec.new<u8>()
+    let _ = put_compressed_frame(mut buf, body, 256u64)
+    let (packet_len, data_at) = get_var_u32(buf, 0u64)?
+    let (data_len, payload_at) = get_var_u32(buf, data_at)?
+    assert data_len == 256u32
+    assert payload_at < buf.len()
+    assert payload_at - data_at < 3u64
+    assert packet_len.to_u64() + data_at == buf.len()
+    let (back, next) = get_compressed_frame(buf, 0u64, PACKET_MAX_BYTES)?
+    assert next == buf.len()
+    assert frame_same_bytes(back, body)
+}
+
+test "a decompression bomb is refused at the cap" {
+    // 100000 zero bytes compress to a short zlib stream; the frame lies and
+    // declares four uncompressed bytes, so only the inflate cap can stop it.
+    let zeros = frame_zero_fill(100000u64)
+    let packed = std.compress.deflate.deflate_zlib(zeros)
+    let forged = frame_forge(4u32, packed)
+    let rejected = try {
+        let _ = get_compressed_frame(forged, 0u64, 2048u64)?
+        false
+    } catch {
+        Error.DecompressedTooLarge { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "a declared length past the cap is refused before inflating" {
+    let forged = frame_forge(2147483647u32, [120u8, 156u8, 3u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+    let rejected = try {
+        let _ = get_compressed_frame(forged, 0u64, 2048u64)?
+        false
+    } catch {
+        Error.DecompressedTooLarge { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "a mismatched declared length is a typed error" {
+    let packed = std.compress.deflate.deflate_zlib([104u8, 105u8])
+    let forged = frame_forge(9u32, packed)
+    let rejected = try {
+        let _ = get_compressed_frame(forged, 0u64, PACKET_MAX_BYTES)?
+        false
+    } catch {
+        Error.DecompressedLength { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "a corrupt zlib stream is a typed error" {
+    let forged = frame_forge(5u32, [120u8, 156u8, 255u8, 255u8, 255u8, 255u8])
+    let rejected = try {
+        let _ = get_compressed_frame(forged, 0u64, PACKET_MAX_BYTES)?
+        false
+    } catch {
+        Error.DecompressFailed { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "an over-long frame is refused before its body is read" {
+    let buf = Vec.new<u8>()
+    let _ = put_var_u32(mut buf, 5000u32)
+    let rejected = try {
+        let _ = get_frame(buf, 0u64, 1024u64)?
+        false
+    } catch {
+        Error.FrameTooLarge { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    let rejected_compressed = try {
+        let _ = get_compressed_frame(buf, 0u64, 1024u64)?
+        false
+    } catch {
+        Error.FrameTooLarge { .. } => true,
+        _ => ?,
+    }
+    assert rejected_compressed
+}
+
+test "a truncated frame is a typed error" {
+    let wire = [14u8, 5u8, 120u8]
+    let rejected = try {
+        let _ = get_compressed_frame(wire, 0u64, PACKET_MAX_BYTES)?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    let rejected_plain = try {
+        let _ = get_frame(wire, 0u64, PACKET_MAX_BYTES)?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert rejected_plain
+}
+
+test "a compressed frame with no payload is refused" {
+    let forged = frame_forge(5u32, [])
+    let rejected = try {
+        let _ = get_compressed_frame(forged, 0u64, PACKET_MAX_BYTES)?
+        false
+    } catch {
+        Error.CompressedEmpty { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}

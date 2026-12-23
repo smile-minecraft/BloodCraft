@@ -1,0 +1,153 @@
+namespace mc_proto
+
+/// Appends the low `width` bytes of `value`, most significant byte first.
+fn put_be(mut out: Vec<u8>, value: u64, width: u64) {
+    for i in 0..width {
+        out.push(std.u64.to_u8(value >> ((width - 1u64 - i) * 8u64)))
+    }
+}
+
+/// Reads `width` big-endian bytes as an unsigned integer.
+fn get_be(input: [u8], at: u64, width: u64) -> (u64, u64) fails { Error } {
+    let avail = input.len()
+    if at > avail {
+        fail .Truncated { at: at, need: width, avail: 0u64 }
+    }
+    if avail - at < width {
+        fail .Truncated { at: at, need: width, avail: avail - at }
+    }
+    loop (i: u64 = 0u64, acc: u64 = 0u64) {
+        if i == width {
+            break (acc, at + width)
+        }
+        continue(i + 1u64, (acc << 8u64) | std.u8.to_u64(input[at + i]))
+    }
+}
+
+/// Copies `n` bytes out of `input`, refusing a run that leaves the buffer.
+pub fn get_bytes(input: [u8], at: u64, n: u64) -> (Vec<u8>, u64) fails { Error } {
+    let avail = input.len()
+    if at > avail {
+        fail .Truncated { at: at, need: n, avail: 0u64 }
+    }
+    if avail - at < n {
+        fail .Truncated { at: at, need: n, avail: avail - at }
+    }
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        out.push(input[at + i])
+    }
+    (out, at + n)
+}
+
+pub fn put_u8(mut out: Vec<u8>, value: u8) {
+    out.push(value)
+}
+
+pub fn get_u8(input: [u8], at: u64) -> (u8, u64) fails { Error } {
+    let avail = input.len()
+    if at >= avail {
+        fail .Truncated { at: at, need: 1u64, avail: if at > avail { 0u64 } else { avail - at } }
+    }
+    (input[at], at + 1u64)
+}
+
+pub fn put_i8(mut out: Vec<u8>, value: i8) {
+    put_u8(mut out, std.i8.to_u8(value))
+}
+
+pub fn get_i8(input: [u8], at: u64) -> (i8, u64) fails { Error } {
+    let (b, next) = get_u8(input, at)?
+    (std.u8.to_i8(b), next)
+}
+
+/// A protocol boolean is one byte: 0 false, 1 true, anything else is refused.
+pub fn put_bool(mut out: Vec<u8>, value: bool) {
+    if value {
+        out.push(1u8)
+    } else {
+        out.push(0u8)
+    }
+}
+
+pub fn get_bool(input: [u8], at: u64) -> (bool, u64) fails { Error } {
+    let (b, next) = get_u8(input, at)?
+    if b == 0u8 {
+        return (false, next)
+    }
+    if b == 1u8 {
+        return (true, next)
+    }
+    fail .BadBool { at: at, value: b }
+}
+
+pub fn put_u16(mut out: Vec<u8>, value: u16) {
+    put_be(mut out, std.u16.to_u64(value), 2u64)
+}
+
+pub fn get_u16(input: [u8], at: u64) -> (u16, u64) fails { Error } {
+    let (bits, next) = get_be(input, at, 2u64)?
+    (std.u64.to_u16(bits), next)
+}
+
+pub fn put_i16(mut out: Vec<u8>, value: i16) {
+    put_be(mut out, std.i16.to_u64(value), 2u64)
+}
+
+pub fn get_i16(input: [u8], at: u64) -> (i16, u64) fails { Error } {
+    let (bits, next) = get_be(input, at, 2u64)?
+    (std.u64.to_i16(bits), next)
+}
+
+pub fn put_u32(mut out: Vec<u8>, value: u32) {
+    put_be(mut out, std.u32.to_u64(value), 4u64)
+}
+
+pub fn get_u32(input: [u8], at: u64) -> (u32, u64) fails { Error } {
+    let (bits, next) = get_be(input, at, 4u64)?
+    (std.u64.to_u32(bits), next)
+}
+
+pub fn put_i32(mut out: Vec<u8>, value: i32) {
+    put_be(mut out, std.i32.to_u64(value), 4u64)
+}
+
+pub fn get_i32(input: [u8], at: u64) -> (i32, u64) fails { Error } {
+    let (bits, next) = get_be(input, at, 4u64)?
+    (std.u64.to_i32(bits), next)
+}
+
+pub fn put_u64(mut out: Vec<u8>, value: u64) {
+    put_be(mut out, value, 8u64)
+}
+
+pub fn get_u64(input: [u8], at: u64) -> (u64, u64) fails { Error } {
+    get_be(input, at, 8u64)?
+}
+
+pub fn put_i64(mut out: Vec<u8>, value: i64) {
+    put_be(mut out, std.i64.to_u64(value), 8u64)
+}
+
+pub fn get_i64(input: [u8], at: u64) -> (i64, u64) fails { Error } {
+    let (bits, next) = get_be(input, at, 8u64)?
+    (std.u64.to_i64(bits), next)
+}
+
+pub fn put_f32(mut out: Vec<u8>, value: f32) {
+    put_be(mut out, std.u32.to_u64(std.f32.to_bits(value)), 4u64)
+}
+
+pub fn get_f32(input: [u8], at: u64) -> (f32, u64) fails { Error } {
+    let (bits, next) = get_be(input, at, 4u64)?
+    (std.f32.from_bits(std.u64.to_u32(bits)), next)
+}
+
+pub fn put_f64(mut out: Vec<u8>, value: f64) {
+    put_be(mut out, std.f64.to_bits(value), 8u64)
+}
+
+pub fn get_f64(input: [u8], at: u64) -> (f64, u64) fails { Error } {
+    let (bits, next) = get_be(input, at, 8u64)?
+    (std.f64.from_bits(bits), next)
+}

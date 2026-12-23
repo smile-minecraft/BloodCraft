@@ -1,0 +1,177 @@
+namespace mc_proto
+
+/// Draws for a tape replay of `utf8(max_len)`: a code point count followed by
+/// that many Unicode code points, skipping the surrogate block so every draw
+/// is a code point a protocol String can hold.
+fn string_text_draws(seed: u64, trials: u64, max_len: u64) -> Vec<u64> {
+    let rng = std.rand.seeded(seed)
+    let out = Vec.with_capacity<u64>(trials * (max_len + 1u64))
+    for i in 0..trials {
+        let len = rng.next() % (max_len + 1u64)
+        out.push(len)
+        for j in 0..len {
+            let raw = rng.next() % 1112064u64
+            let cp = if raw >= 55296u64 { raw + 2048u64 } else { raw }
+            out.push(cp)
+        }
+    }
+    out
+}
+
+/// Draws for a tape replay of `bytes(max_len)`: a byte count followed by that
+/// many byte values.
+fn string_byte_draws(seed: u64, trials: u64, max_len: u64) -> Vec<u64> {
+    let rng = std.rand.seeded(seed)
+    let out = Vec.with_capacity<u64>(trials * (max_len + 1u64))
+    for i in 0..trials {
+        let len = rng.next() % (max_len + 1u64)
+        out.push(len)
+        for j in 0..len {
+            out.push(rng.next() % 256u64)
+        }
+    }
+    out
+}
+
+fn string_bytes_are(have: [u8], want: [u8]) -> bool {
+    if have.len() != want.len() {
+        return false
+    }
+    for i in 0..have.len() {
+        if have[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn encode_text(text: str) -> Vec<u8> {
+    let buf = Vec.new<u8>()
+    let _ = put_string(mut buf, text)
+    buf
+}
+
+test "string known vectors" {
+    assert string_bytes_are(encode_text(""), [0u8])
+    assert string_bytes_are(encode_text("hello"), [5u8, 104u8, 101u8, 108u8, 108u8, 111u8])
+    // The prefix counts bytes, not code points: "hé" is two code points, three bytes.
+    let accented = encode_text("hé")
+    assert accented.len() == 4u64
+    assert accented[0] == 3u8
+    let (back, next) = get_string(accented, 0u64, STRING_MAX_CHARS)?
+    assert next == 4u64
+    assert back == "hé"
+}
+
+test "string round trip (tape)" {
+    let t = std.Tape.replaying(string_text_draws(61u64, 128u64, 32u64))
+    let seen = 0u64
+    for i in 0..128u64 {
+        let text = t.utf8(32u64)
+        seen = seen + std.bytes.of_str(text).len()
+        let buf = Vec.new<u8>()
+        let n = put_string(mut buf, text)
+        assert n == buf.len()
+        let (back, next) = get_string(buf, 0u64, STRING_MAX_CHARS)?
+        assert next == buf.len()
+        assert back == text
+    }
+    assert seen > 0u64
+}
+
+test "byte array round trip (tape)" {
+    let t = std.Tape.replaying(string_byte_draws(62u64, 128u64, 48u64))
+    let seen = 0u64
+    for i in 0..128u64 {
+        let payload = t.bytes(48u64)
+        seen = seen + payload.len()
+        let buf = Vec.new<u8>()
+        let n = put_byte_array(mut buf, payload)
+        assert n == buf.len()
+        let (back, next) = get_byte_array(buf, 0u64, 4096u64)?
+        assert next == buf.len()
+        assert back.len() == payload.len()
+        for j in 0..payload.len() {
+            assert back[j] == payload[j]
+        }
+    }
+    assert seen > 0u64
+}
+
+test "an over-long string is refused by code point count" {
+    let long = "abcdefghijklmnopqrstuvwxyz"
+    let buf = encode_text(long)
+    let rejected = try {
+        let _ = get_string(buf, 0u64, 16u64)?
+        false
+    } catch {
+        Error.StringTooLong { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "a byte length that could not fit the limit is refused early" {
+    // The prefix says 400 bytes; even one-byte code points could not make that
+    // fit in a 16 code point field, so the limit trips before the bytes are read.
+    let buf = Vec.new<u8>()
+    let _ = put_var_u32(mut buf, 400u32)
+    let rejected = try {
+        let _ = get_string(buf, 0u64, 16u64)?
+        false
+    } catch {
+        Error.LengthLimit { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "a negative string length is refused" {
+    let buf = Vec.new<u8>()
+    let _ = put_var_i32(mut buf, -1i32)
+    let rejected = try {
+        let _ = get_string(buf, 0u64, 16u64)?
+        false
+    } catch {
+        Error.NegativeLength { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "invalid UTF-8 in a string is refused" {
+    let buf = [2u8, 195u8, 40u8]
+    let rejected = try {
+        let _ = get_string(buf, 0u64, 16u64)?
+        false
+    } catch {
+        Error.BadUtf8 { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "a truncated string body is a typed error" {
+    let buf = [5u8, 104u8, 105u8]
+    let rejected = try {
+        let _ = get_string(buf, 0u64, 16u64)?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "an over-long byte array is refused" {
+    let buf = Vec.new<u8>()
+    let _ = put_var_u32(mut buf, 64u32)
+    let rejected = try {
+        let _ = get_byte_array(buf, 0u64, 32u64)?
+        false
+    } catch {
+        Error.LengthLimit { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}

@@ -1,0 +1,74 @@
+namespace mc_proto
+
+/// Vanilla's default cap for a protocol String field, counted in Unicode code
+/// points rather than bytes.
+pub const STRING_MAX_CHARS: u64 = 32767u64
+
+/// Appends a protocol String: the VarInt UTF-8 byte length, then the bytes.
+pub fn put_string(mut out: Vec<u8>, text: str) -> u64 {
+    let before = out.len()
+    let bytes = std.bytes.of_str(text)
+    let _ = put_var_u32(mut out, std.u64.to_u32(bytes.len()))
+    out.push_bytes(bytes)
+    out.len() - before
+}
+
+/// Reads a protocol String. `max_chars` is the field's code point limit: a
+/// byte length that could not fit in that many code points is refused before
+/// any text is parsed, and the decoded text is counted after.
+pub fn get_string(input: [u8], at: u64, max_chars: u64) -> (str, u64) fails { Error } {
+    let (len_bits, body_at) = get_var_u32(input, at)?
+    let signed_len = std.u32.to_i32(len_bits)
+    if signed_len < 0i32 {
+        fail .NegativeLength { at: at, value: signed_len }
+    }
+    let len = std.u32.to_u64(len_bits)
+    // One code point never takes more than four UTF-8 bytes.
+    if max_chars <= 4294967295u64 && len / 4u64 > max_chars {
+        fail .LengthLimit { at: at, len: len, limit: max_chars * 4u64 }
+    }
+    let (raw, next) = get_bytes(input, body_at, len)?
+    let text = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => {
+            fail .BadUtf8 { at: body_at }
+        }
+    }
+    let count = 0u64
+    for c in text.chars() {
+        count = count + 1u64
+        if count > max_chars {
+            fail .StringTooLong { at: body_at, chars: count, limit: max_chars }
+        }
+    }
+    (text, next)
+}
+
+/// Reads a protocol String with the vanilla cap.
+pub fn get_string_default(input: [u8], at: u64) -> (str, u64) fails { Error } {
+    get_string(input, at, STRING_MAX_CHARS)?
+}
+
+/// Appends a VarInt-length-prefixed byte array.
+pub fn put_byte_array(mut out: Vec<u8>, bytes: [u8]) -> u64 {
+    let before = out.len()
+    let _ = put_var_u32(mut out, std.u64.to_u32(bytes.len()))
+    out.push_bytes(bytes)
+    out.len() - before
+}
+
+/// Reads a VarInt-length-prefixed byte array, refusing a run longer than
+/// `max_len` bytes before allocating anything for it.
+pub fn get_byte_array(input: [u8], at: u64, max_len: u64) -> (Vec<u8>, u64) fails { Error } {
+    let (len_bits, body_at) = get_var_u32(input, at)?
+    let signed_len = std.u32.to_i32(len_bits)
+    if signed_len < 0i32 {
+        fail .NegativeLength { at: at, value: signed_len }
+    }
+    let len = std.u32.to_u64(len_bits)
+    if len > max_len {
+        fail .LengthLimit { at: at, len: len, limit: max_len }
+    }
+    get_bytes(input, body_at, len)?
+}

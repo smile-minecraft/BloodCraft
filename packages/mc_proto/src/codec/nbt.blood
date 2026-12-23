@@ -1,0 +1,452 @@
+namespace mc_proto
+
+/// NBT tag ids, as they appear on the wire.
+pub const NBT_END: u8 = 0u8
+pub const NBT_BYTE: u8 = 1u8
+pub const NBT_SHORT: u8 = 2u8
+pub const NBT_INT: u8 = 3u8
+pub const NBT_LONG: u8 = 4u8
+pub const NBT_FLOAT: u8 = 5u8
+pub const NBT_DOUBLE: u8 = 6u8
+pub const NBT_BYTE_ARRAY: u8 = 7u8
+pub const NBT_STRING: u8 = 8u8
+pub const NBT_LIST: u8 = 9u8
+pub const NBT_COMPOUND: u8 = 10u8
+pub const NBT_INT_ARRAY: u8 = 11u8
+pub const NBT_LONG_ARRAY: u8 = 12u8
+
+/// Cap on how many entries one compound may hold.
+pub const NBT_MAX_COMPOUND_ENTRIES: u64 = 65536u64
+
+/// Cap on how many elements one list or array may hold.
+pub const NBT_MAX_ELEMENTS: u64 = 1048576u64
+
+/// Cap on compound and list nesting. A payload deeper than this is refused
+/// before the stack is pushed any further.
+pub const NBT_MAX_DEPTH: u64 = 512u64
+
+/// One named entry of a compound.
+pub struct NbtEntry {
+    pub name: str,
+    pub value: Nbt
+}
+
+/// An NBT list: the element tag is written once, then the payloads follow
+/// without repeating it.
+pub struct NbtList {
+    pub elem_tag: u8,
+    pub items: Vec<Nbt>
+}
+
+/// One network NBT value. The root value is written without a name; every
+/// compound entry carries one.
+pub enum Nbt {
+    End,
+    Byte(i8),
+    Short(i16),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    ByteArray(Vec<u8>),
+    Text(str),
+    List(NbtList),
+    Compound(Vec<NbtEntry>),
+    IntArray(Vec<i32>),
+    LongArray(Vec<i64>)
+}
+
+/// The tag id that introduces `value` on the wire.
+pub fn nbt_tag(value: Nbt) -> u8 {
+    match value {
+        Nbt.End => NBT_END,
+        Nbt.Byte(v) => NBT_BYTE,
+        Nbt.Short(v) => NBT_SHORT,
+        Nbt.Int(v) => NBT_INT,
+        Nbt.Long(v) => NBT_LONG,
+        Nbt.Float(v) => NBT_FLOAT,
+        Nbt.Double(v) => NBT_DOUBLE,
+        Nbt.ByteArray(v) => NBT_BYTE_ARRAY,
+        Nbt.Text(v) => NBT_STRING,
+        Nbt.List(v) => NBT_LIST,
+        Nbt.Compound(v) => NBT_COMPOUND,
+        Nbt.IntArray(v) => NBT_INT_ARRAY,
+        Nbt.LongArray(v) => NBT_LONG_ARRAY,
+    }
+}
+
+/// Appends an NBT string: a big-endian u16 byte length, then Java modified
+/// UTF-8, not standard UTF-8. U+0000 is spelled C0 80 and a character past the
+/// BMP becomes a surrogate pair of two three-byte units. A text that does not
+/// fit the two-byte prefix is a typed error, not a truncation.
+fn put_nbt_string(mut out: Vec<u8>, text: str) -> () fails { Error } {
+    let body = Vec.new<u8>()
+    for scalar in std.text.chars(text) {
+        push_modified_utf8(mut body, scalar)
+    }
+    if body.len() > 65535u64 {
+        fail .LengthLimit { at: 0u64, len: body.len(), limit: 65535u64 }
+    }
+    put_u16(mut out, std.u64.to_u16(body.len()))
+    out.push_bytes(body)
+}
+
+/// Appends one code point's modified UTF-8 form: one, two or three bytes for
+/// the BMP, with U+0000 spelled C0 80, and a surrogate pair past it.
+fn push_modified_utf8(mut out: Vec<u8>, scalar: u32) {
+    if scalar == 0u32 {
+        out.push(192u8)
+        out.push(128u8)
+        return
+    }
+    if scalar < 128u32 {
+        out.push(std.u32.to_u8(scalar))
+        return
+    }
+    if scalar < 2048u32 {
+        out.push(std.u32.to_u8(192u32 | (scalar >> 6u32)))
+        out.push(std.u32.to_u8(128u32 | (scalar & 63u32)))
+        return
+    }
+    if scalar < 65536u32 {
+        push_modified_utf8_unit(mut out, scalar)
+        return
+    }
+    let bits = scalar - 65536u32
+    push_modified_utf8_unit(mut out, 55296u32 | (bits >> 10u32))
+    push_modified_utf8_unit(mut out, 56320u32 | (bits & 1023u32))
+}
+
+/// Appends one three-byte modified UTF-8 unit: a BMP code point or one half of
+/// a surrogate pair.
+fn push_modified_utf8_unit(mut out: Vec<u8>, unit: u32) {
+    out.push(std.u32.to_u8(224u32 | (unit >> 12u32)))
+    out.push(std.u32.to_u8(128u32 | ((unit >> 6u32) & 63u32)))
+    out.push(std.u32.to_u8(128u32 | (unit & 63u32)))
+}
+
+/// Appends an NBT string's payload and returns the offset just past it.
+fn get_nbt_string(input: [u8], at: u64) -> (str, u64) fails { Error } {
+    let (len, body_at) = get_u16(input, at)?
+    let (raw, next) = get_bytes(input, body_at, std.u16.to_u64(len))?
+    (decode_modified_utf8(raw, body_at)?, next)
+}
+
+/// Decodes Java modified UTF-8: units of one to three bytes, where a three-byte
+/// unit may be half of a surrogate pair and a lone surrogate is a typed error.
+fn decode_modified_utf8(raw: [u8], at: u64) -> str fails { Error } {
+    let builder = std.text.Builder.new()
+    let i = 0u64
+    while i < raw.len() {
+        let first = raw[i]
+        if first < 128u8 {
+            let _ = builder.push_scalar(std.u8.to_u32(first))
+            i = i + 1u64
+            continue
+        }
+        if first < 192u8 || first >= 240u8 {
+            fail .BadUtf8 { at: at + i }
+        }
+        if first < 224u8 {
+            if i + 1u64 >= raw.len() {
+                fail .BadUtf8 { at: at + i }
+            }
+            let second = get_utf8_continuation(raw, i + 1u64, at)?
+            let scalar = (std.u8.to_u32(first & 31u8) << 6u32) | std.u8.to_u32(second & 63u8)
+            let _ = builder.push_scalar(scalar)
+            i = i + 2u64
+            continue
+        }
+        let (unit, after) = get_modified_utf8_unit(raw, i, at)?
+        i = after
+        if unit >= 55296u32 && unit <= 56319u32 {
+            let (low, after_low) = get_modified_utf8_unit(raw, i, at)?
+            if low < 56320u32 || low > 57343u32 {
+                fail .BadUtf8 { at: at + after_low - 3u64 }
+            }
+            let scalar = 65536u32 + ((unit - 55296u32) << 10u32) + (low - 56320u32)
+            let _ = builder.push_scalar(scalar)
+            i = after_low
+            continue
+        }
+        if unit >= 56320u32 && unit <= 57343u32 {
+            fail .BadUtf8 { at: at + i - 3u64 }
+        }
+        let _ = builder.push_scalar(unit)
+    }
+    builder.finish()
+}
+
+/// Reads the continuation byte of a two-byte unit.
+fn get_utf8_continuation(raw: [u8], at: u64, base: u64) -> u8 fails { Error } {
+    let b = raw[at]
+    if b < 128u8 || b >= 192u8 {
+        fail .BadUtf8 { at: base + at }
+    }
+    b
+}
+
+/// Reads one three-byte modified UTF-8 unit, with the offset just past it.
+fn get_modified_utf8_unit(raw: [u8], at: u64, base: u64) -> (u32, u64) fails { Error } {
+    if at + 2u64 >= raw.len() {
+        fail .BadUtf8 { at: base + at }
+    }
+    let first = raw[at]
+    if first < 224u8 || first >= 240u8 {
+        fail .BadUtf8 { at: base + at }
+    }
+    let second = get_utf8_continuation(raw, at + 1u64, base)?
+    let third = get_utf8_continuation(raw, at + 2u64, base)?
+    let unit = (std.u8.to_u32(first & 15u8) << 12u32)
+        | (std.u8.to_u32(second & 63u8) << 6u32)
+        | std.u8.to_u32(third & 63u8)
+    (unit, at + 3u64)
+}
+
+/// Appends the payload of `value`: everything a tag id introduces.
+fn put_nbt_payload(mut out: Vec<u8>, value: Nbt) -> () fails { Error } {
+    match value {
+        Nbt.End => {}
+        Nbt.Byte(v) => put_i8(mut out, v),
+        Nbt.Short(v) => put_i16(mut out, v),
+        Nbt.Int(v) => put_i32(mut out, v),
+        Nbt.Long(v) => put_i64(mut out, v),
+        Nbt.Float(v) => put_f32(mut out, v),
+        Nbt.Double(v) => put_f64(mut out, v),
+        Nbt.Text(s) => put_nbt_string(mut out, s)?,
+        Nbt.ByteArray(bytes) => {
+            if bytes.len() > NBT_MAX_ELEMENTS {
+                fail .LengthLimit { at: 0u64, len: bytes.len(), limit: NBT_MAX_ELEMENTS }
+            }
+            put_i32(mut out, std.u64.to_i32(bytes.len()))
+            out.push_bytes(bytes)
+        }
+        Nbt.IntArray(ints) => {
+            if ints.len() > NBT_MAX_ELEMENTS {
+                fail .LengthLimit { at: 0u64, len: ints.len(), limit: NBT_MAX_ELEMENTS }
+            }
+            put_i32(mut out, std.u64.to_i32(ints.len()))
+            for element in ints {
+                put_i32(mut out, element)
+            }
+        }
+        Nbt.LongArray(longs) => {
+            if longs.len() > NBT_MAX_ELEMENTS {
+                fail .LengthLimit { at: 0u64, len: longs.len(), limit: NBT_MAX_ELEMENTS }
+            }
+            put_i32(mut out, std.u64.to_i32(longs.len()))
+            for element in longs {
+                put_i64(mut out, element)
+            }
+        }
+        Nbt.List(list) => {
+            if list.items.len() > NBT_MAX_ELEMENTS {
+                fail .LengthLimit { at: 0u64, len: list.items.len(), limit: NBT_MAX_ELEMENTS }
+            }
+            put_u8(mut out, list.elem_tag)
+            put_i32(mut out, std.u64.to_i32(list.items.len()))
+            for item in list.items {
+                put_nbt_payload(mut out, item)?
+            }
+        }
+        Nbt.Compound(entries) => {
+            if entries.len() > NBT_MAX_COMPOUND_ENTRIES {
+                fail .LengthLimit { at: 0u64, len: entries.len(), limit: NBT_MAX_COMPOUND_ENTRIES }
+            }
+            for entry in entries {
+                put_u8(mut out, nbt_tag(entry.value))
+                put_nbt_string(mut out, entry.name)?
+                put_nbt_payload(mut out, entry.value)?
+            }
+            put_u8(mut out, NBT_END)
+        }
+    }
+}
+
+/// Appends network NBT: the root tag id and its payload, with no root name.
+/// An End root is refused: it would introduce nothing.
+pub fn put_nbt(mut out: Vec<u8>, value: Nbt) -> u64 fails { Error } {
+    if nbt_tag(value) == NBT_END {
+        fail .BadNbtTag { at: 0u64, tag: NBT_END }
+    }
+    let before = out.len()
+    put_u8(mut out, nbt_tag(value))
+    put_nbt_payload(mut out, value)?
+    out.len() - before
+}
+
+/// Encodes a value into a fresh buffer.
+pub fn encode_nbt(value: Nbt) -> Vec<u8> fails { Error } {
+    let out = Vec.new<u8>()
+    let _ = put_nbt(mut out, value)?
+    out
+}
+
+/// Appends the payload a tag id introduces, refusing an unknown tag and
+/// refusing to descend past `NBT_MAX_DEPTH`.
+fn put_tagged_payload(input: [u8], tag: u8, at: u64, depth: u64) -> (Nbt, u64) fails { Error } {
+    if depth > NBT_MAX_DEPTH {
+        fail .NbtDepth { at: at, depth: depth, limit: NBT_MAX_DEPTH }
+    }
+    match tag {
+        NBT_END => (Nbt.End, at),
+        NBT_BYTE => {
+            let (v, next) = get_i8(input, at)?
+            (Nbt.Byte(v), next)
+        }
+        NBT_SHORT => {
+            let (v, next) = get_i16(input, at)?
+            (Nbt.Short(v), next)
+        }
+        NBT_INT => {
+            let (v, next) = get_i32(input, at)?
+            (Nbt.Int(v), next)
+        }
+        NBT_LONG => {
+            let (v, next) = get_i64(input, at)?
+            (Nbt.Long(v), next)
+        }
+        NBT_FLOAT => {
+            let (v, next) = get_f32(input, at)?
+            (Nbt.Float(v), next)
+        }
+        NBT_DOUBLE => {
+            let (v, next) = get_f64(input, at)?
+            (Nbt.Double(v), next)
+        }
+        NBT_BYTE_ARRAY => get_nbt_byte_array(input, at)?,
+        NBT_STRING => {
+            let (s, next) = get_nbt_string(input, at)?
+            (Nbt.Text(s), next)
+        }
+        NBT_LIST => get_nbt_list(input, at, depth)?,
+        NBT_COMPOUND => get_nbt_compound(input, at, depth)?,
+        NBT_INT_ARRAY => get_nbt_int_array(input, at)?,
+        NBT_LONG_ARRAY => get_nbt_long_array(input, at)?,
+        _ => fail .BadNbtTag { at: at, tag: tag },
+    }
+}
+
+fn get_nbt_byte_array(input: [u8], at: u64) -> (Nbt, u64) fails { Error } {
+    let (len_bits, body_at) = get_i32(input, at)?
+    if len_bits < 0i32 {
+        fail .NegativeLength { at: at, value: len_bits }
+    }
+    let len = std.i32.to_u64(len_bits)
+    if len > NBT_MAX_ELEMENTS {
+        fail .LengthLimit { at: at, len: len, limit: NBT_MAX_ELEMENTS }
+    }
+    let (bytes, next) = get_bytes(input, body_at, len)?
+    (Nbt.ByteArray(bytes), next)
+}
+
+fn get_nbt_int_array(input: [u8], at: u64) -> (Nbt, u64) fails { Error } {
+    let (len_bits, body_at) = get_i32(input, at)?
+    if len_bits < 0i32 {
+        fail .NegativeLength { at: at, value: len_bits }
+    }
+    let len = std.i32.to_u64(len_bits)
+    if len > NBT_MAX_ELEMENTS {
+        fail .LengthLimit { at: at, len: len, limit: NBT_MAX_ELEMENTS }
+    }
+    let avail = input.len()
+    if body_at > avail || (avail - body_at) / 4u64 < len {
+        fail .Truncated { at: at, need: len * 4u64, avail: if body_at > avail { 0u64 } else { avail - body_at } }
+    }
+    let ints = Vec.with_capacity<i32>(len)
+    let pos = body_at
+    for i in 0..len {
+        let (v, next) = get_i32(input, pos)?
+        ints.push(v)
+        pos = next
+    }
+    (Nbt.IntArray(ints), pos)
+}
+
+fn get_nbt_long_array(input: [u8], at: u64) -> (Nbt, u64) fails { Error } {
+    let (len_bits, body_at) = get_i32(input, at)?
+    if len_bits < 0i32 {
+        fail .NegativeLength { at: at, value: len_bits }
+    }
+    let len = std.i32.to_u64(len_bits)
+    if len > NBT_MAX_ELEMENTS {
+        fail .LengthLimit { at: at, len: len, limit: NBT_MAX_ELEMENTS }
+    }
+    let avail = input.len()
+    if body_at > avail || (avail - body_at) / 8u64 < len {
+        fail .Truncated { at: at, need: len * 8u64, avail: if body_at > avail { 0u64 } else { avail - body_at } }
+    }
+    let longs = Vec.with_capacity<i64>(len)
+    let pos = body_at
+    for i in 0..len {
+        let (v, next) = get_i64(input, pos)?
+        longs.push(v)
+        pos = next
+    }
+    (Nbt.LongArray(longs), pos)
+}
+
+fn get_nbt_list(input: [u8], at: u64, depth: u64) -> (Nbt, u64) fails { Error } {
+    let (elem_tag, at_count) = get_u8(input, at)?
+    let (count_bits, body_at) = get_i32(input, at_count)?
+    if count_bits < 0i32 {
+        fail .NegativeLength { at: at_count, value: count_bits }
+    }
+    let count = std.i32.to_u64(count_bits)
+    if count > NBT_MAX_ELEMENTS {
+        fail .LengthLimit { at: at_count, len: count, limit: NBT_MAX_ELEMENTS }
+    }
+    if elem_tag == NBT_END && count > 0u64 {
+        fail .NbtElement { at: at, tag: elem_tag }
+    }
+    if elem_tag > NBT_LONG_ARRAY {
+        fail .BadNbtTag { at: at, tag: elem_tag }
+    }
+    let avail = input.len()
+    if body_at > avail || avail - body_at < count {
+        fail .Truncated { at: at_count, need: count, avail: if body_at > avail { 0u64 } else { avail - body_at } }
+    }
+    let items = Vec.with_capacity<Nbt>(count)
+    let pos = body_at
+    for i in 0..count {
+        let (item, next) = put_tagged_payload(input, elem_tag, pos, depth + 1u64)?
+        items.push(item)
+        pos = next
+    }
+    (Nbt.List(NbtList { elem_tag: elem_tag, items: items }), pos)
+}
+
+fn get_nbt_compound(input: [u8], at: u64, depth: u64) -> (Nbt, u64) fails { Error } {
+    let entries = Vec.new<NbtEntry>()
+    let pos = at
+    for i in 0..NBT_MAX_COMPOUND_ENTRIES {
+        let (tag, after_tag) = get_u8(input, pos)?
+        if tag == NBT_END {
+            return (Nbt.Compound(entries), after_tag)
+        }
+        let (name, after_name) = get_nbt_string(input, after_tag)?
+        let (value, next) = put_tagged_payload(input, tag, after_name, depth + 1u64)?
+        entries.push(NbtEntry { name: name, value: value })
+        pos = next
+    }
+    fail .LengthLimit { at: at, len: NBT_MAX_COMPOUND_ENTRIES, limit: NBT_MAX_COMPOUND_ENTRIES }
+}
+
+/// Reads network NBT: a root tag id and its payload, with no root name. The
+/// root may not be End.
+pub fn get_nbt(input: [u8], at: u64) -> (Nbt, u64) fails { Error } {
+    let (tag, body_at) = get_u8(input, at)?
+    if tag == NBT_END {
+        fail .BadNbtTag { at: at, tag: tag }
+    }
+    put_tagged_payload(input, tag, body_at, 0u64)?
+}
+
+/// Decodes one network NBT value that must fill `input` exactly.
+pub fn decode_nbt(input: [u8]) -> Nbt fails { Error } {
+    let (value, next) = get_nbt(input, 0u64)?
+    if next != input.len() {
+        fail .TrailingBytes { at: next, extra: input.len() - next }
+    }
+    value
+}

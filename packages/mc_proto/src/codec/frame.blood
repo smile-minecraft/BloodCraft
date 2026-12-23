@@ -1,0 +1,105 @@
+namespace mc_proto
+
+/// Vanilla's hard cap on one uncompressed packet: 2^21 - 1 bytes. A length
+/// prefix above this is refused before any payload is touched.
+pub const PACKET_MAX_BYTES: u64 = 2097151u64
+
+/// Vanilla's default compression threshold. Frames shorter than this travel
+/// raw with a zero data length.
+pub const COMPRESSION_THRESHOLD: u64 = 256u64
+
+/// Appends an uncompressed frame: a VarInt byte length, then the body.
+pub fn put_frame(mut out: Vec<u8>, body: [u8]) -> u64 {
+    let before = out.len()
+    let _ = put_var_u32(mut out, std.u64.to_u32(body.len()))
+    out.push_bytes(body)
+    out.len() - before
+}
+
+/// Reads an uncompressed frame. The declared length is checked against
+/// `max_bytes` before the body is read, and a short body is a typed error.
+pub fn get_frame(input: [u8], at: u64, max_bytes: u64) -> (Vec<u8>, u64) fails { Error } {
+    let (len_bits, body_at) = get_var_u32(input, at)?
+    let signed = std.u32.to_i32(len_bits)
+    if signed < 0i32 {
+        fail .NegativeLength { at: at, value: signed }
+    }
+    let len = std.u32.to_u64(len_bits)
+    if len > max_bytes {
+        fail .FrameTooLarge { at: at, len: len, limit: max_bytes }
+    }
+    get_bytes(input, body_at, len)?
+}
+
+/// Inflates a zlib stream, mapping every deflate refusal onto a codec error.
+/// `max_out` is the decompression cap: the inflater stops there, so a bomb
+/// costs at most that much output before it is refused.
+fn inflate_zlib_bounded(compressed: [u8], max_out: u64, at: u64) -> Vec<u8> fails { Error } {
+    let opts = std.compress.deflate.Options { max_out: max_out, size_hint: 0u64 }
+    try {
+        std.compress.deflate.inflate_zlib(compressed, opts)?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge { .. } => { fail .DecompressedTooLarge { at: at, limit: max_out } },
+        _ => { fail .DecompressFailed { at: at } },
+    }
+}
+
+/// Appends a compressed-protocol frame: a VarInt byte length covering the rest,
+/// then a VarInt data length, then either the raw body (data length zero, body
+/// shorter than `threshold`) or the zlib stream (RFC 1950) with the body's
+/// uncompressed length in front of it.
+pub fn put_compressed_frame(mut out: Vec<u8>, body: [u8], threshold: u64) -> u64 {
+    let inner = Vec.new<u8>()
+    if body.len() < threshold {
+        let _ = put_var_u32(mut inner, 0u32)
+        inner.push_bytes(body)
+    } else {
+        let _ = put_var_u32(mut inner, std.u64.to_u32(body.len()))
+        let packed = std.compress.deflate.deflate_zlib(body)
+        inner.push_bytes(packed)
+    }
+    let before = out.len()
+    let _ = put_var_u32(mut out, std.u64.to_u32(inner.len()))
+    out.push_bytes(inner)
+    out.len() - before
+}
+
+/// Reads a compressed-protocol frame. Both the outer frame length and the
+/// declared uncompressed length are checked against `max_bytes`, and the
+/// inflater may emit at most `max_bytes` bytes, so a stream that lies about
+/// its size is refused instead of inflated.
+pub fn get_compressed_frame(input: [u8], at: u64, max_bytes: u64) -> (Vec<u8>, u64) fails { Error } {
+    let (packet_bits, body_at) = get_var_u32(input, at)?
+    let packet_signed = std.u32.to_i32(packet_bits)
+    if packet_signed < 0i32 {
+        fail .NegativeLength { at: at, value: packet_signed }
+    }
+    let packet_len = std.u32.to_u64(packet_bits)
+    if packet_len > max_bytes {
+        fail .FrameTooLarge { at: at, len: packet_len, limit: max_bytes }
+    }
+    let (raw, body_end) = get_bytes(input, body_at, packet_len)?
+    let (data_bits, payload_at) = get_var_u32(raw, 0u64)?
+    let data_signed = std.u32.to_i32(data_bits)
+    if data_signed < 0i32 {
+        fail .NegativeLength { at: body_at, value: data_signed }
+    }
+    let data_len = std.u32.to_u64(data_bits)
+    if data_len == 0u64 {
+        let (payload, _) = get_bytes(raw, payload_at, raw.len() - payload_at)?
+        return (payload, body_end)
+    }
+    if data_len > max_bytes {
+        fail .DecompressedTooLarge { at: body_at, limit: max_bytes }
+    }
+    let payload_len = raw.len() - payload_at
+    if payload_len == 0u64 {
+        fail .CompressedEmpty { at: body_at }
+    }
+    let compressed = raw.slice(payload_at, raw.len())
+    let inflated = inflate_zlib_bounded(compressed, max_bytes, body_at)?
+    if inflated.len() != data_len {
+        fail .DecompressedLength { at: body_at, declared: data_len, actual: inflated.len() }
+    }
+    (inflated, body_end)
+}

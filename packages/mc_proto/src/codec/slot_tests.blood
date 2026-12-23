@@ -1,0 +1,505 @@
+namespace mc_proto
+
+fn slot_bytes_are(have: [u8], want: [u8]) -> bool {
+    if have.len() != want.len() {
+        return false
+    }
+    for i in 0..have.len() {
+        if have[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn slot_u32_vec(values: [u32]) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for element in values {
+        out.push(element)
+    }
+    out
+}
+
+/// Encodes, decodes and re-encodes a slot: the bytes must come back identical
+/// and the reader must land exactly at the end of what the writer produced.
+fn slot_round_trips(slot: Slot) -> bool fails { Error } {
+    let bytes = Vec.new<u8>()
+    let _ = put_slot(mut bytes, slot)?
+    let (back, next) = get_slot(bytes, 0u64)?
+    if next != bytes.len() {
+        return false
+    }
+    let again = Vec.new<u8>()
+    let _ = put_slot(mut again, back)?
+    slot_bytes_are(bytes, again)
+}
+
+/// True when the generated protocol string table holds `want` at `off`/`len`.
+fn slot_protocol_text_is(off: u32, len: u16, want: str) -> bool {
+    let bytes = std.bytes.of_str(want)
+    if std.u16.to_u64(len) != bytes.len() {
+        return false
+    }
+    for i in 0..bytes.len() {
+        if std.text.byte(PROTOCOL_STRINGS, std.u32.to_u64(off) + i) != bytes[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The decimal spelling of `value`, the form the generated mapping keys use.
+fn slot_decimal(value: u32) -> str {
+    let builder = std.text.Builder.new()
+    builder.push_u64(std.u32.to_u64(value))
+    builder.finish()
+}
+
+/// True when the generated TYPE_MAPPINGS table pairs `row.id` with `row.name`.
+fn slot_generated_mapping_has(row: SupportedComponent) -> bool {
+    let key = slot_decimal(row.id)
+    let hit = false
+    for i in 0..std.u32.to_u64(TYPE_MAPPING_COUNT) {
+        let mapping = TYPE_MAPPINGS[i]
+        if slot_protocol_text_is(mapping.key_off, mapping.key_len, key) {
+            if slot_protocol_text_is(mapping.value_off, mapping.value_len, row.name) {
+                hit = true
+            }
+        }
+    }
+    hit
+}
+
+/// One component of the layout `row` carries, with a payload that exercises it.
+fn slot_sample_component(row: SupportedComponent) -> Component {
+    let code = layout_code(row.layout)
+    if code == 0u8 {
+        return Component.Unit { id: row.id }
+    }
+    if code == 1u8 {
+        return Component.VarInt { id: row.id, value: 7u32 }
+    }
+    if code == 2u8 {
+        return Component.Float { id: row.id, value: 0.5f32 }
+    }
+    if code == 3u8 {
+        return Component.Text { id: row.id, value: "ab" }
+    }
+    if code == 4u8 {
+        return Component.Bool { id: row.id, value: true }
+    }
+    if code == 5u8 {
+        return Component.Int { id: row.id, value: -3i32 }
+    }
+    if code == 6u8 {
+        return Component.Nbt { id: row.id, value: Nbt.Int(1i32) }
+    }
+    if code == 7u8 {
+        return Component.UseEffects {
+            can_sprint: true,
+            interact_vibrations: false,
+            speed_multiplier: 0.5f32
+        }
+    }
+    if code == 8u8 {
+        let lines = Vec.new<Nbt>()
+        lines.push(Nbt.Text("line"))
+        return Component.Lore { lines: lines }
+    }
+    if code == 9u8 {
+        return Component.SwingAnimation { animation: 1u32, duration: 2u32 }
+    }
+    if code == 10u8 {
+        return Component.PotDecorations { decorations: slot_u32_vec([5u32]) }
+    }
+    let properties = Vec.new<BlockProperty>()
+    properties.push(BlockProperty { name: "a", value: "b" })
+    Component.BlockProperties { properties: properties }
+}
+
+/// True when exactly one supported row carries `id`.
+fn slot_rows_with_id(id: u32) -> u64 {
+    let hits = 0u64
+    for row in supported_components() {
+        if row.id == id {
+            hits = hits + 1u64
+        }
+    }
+    hits
+}
+
+test "empty slot wire is one zero count" {
+    let bytes = Vec.new<u8>()
+    let n = put_slot(mut bytes, Slot.empty())?
+    assert n == 1u64
+    assert slot_bytes_are(bytes, [0u8])
+    let (back, next) = get_slot(bytes, 0u64)?
+    assert next == 1u64
+    assert back.count == 0u32
+    assert back.added.len() == 0u64
+    assert back.removed.len() == 0u64
+}
+
+/// The fixed slot vectors are worked out by hand from types.Slot: count, item
+/// id, added count, removed count, then the added component patches, then the
+/// removed ids.
+test "slot fixed vectors follow the 26.1 field order" {
+    let one_added = Vec.new<Component>()
+    one_added.push(Component.VarInt { id: COMPONENT_MAX_STACK_SIZE, value: 64u32 })
+    let stack = Slot { count: 1u32, item_id: 5u32, added: one_added, removed: Vec.new<u32>() }
+    let wire = Vec.new<u8>()
+    let _ = put_slot(mut wire, stack)?
+    assert slot_bytes_are(wire, [1u8, 5u8, 1u8, 0u8, 1u8, 64u8])
+    let (back, next) = get_slot(wire, 0u64)?
+    assert next == 6u64
+    assert back.count == 1u32
+    assert back.item_id == 5u32
+    assert back.added.len() == 1u64
+    assert back.removed.len() == 0u64
+    assert slot_round_trips(back)?
+
+    // Both counts come before the patches: two added, two removed.
+    let both = Vec.new<Component>()
+    both.push(Component.VarInt { id: COMPONENT_DAMAGE, value: 7u32 })
+    both.push(Component.Text { id: COMPONENT_ITEM_MODEL, value: "stick" })
+    let mixed = Slot { count: 1u32, item_id: 1u32, added: both, removed: slot_u32_vec([3u32, 19u32]) }
+    let wire2 = Vec.new<u8>()
+    let _ = put_slot(mut wire2, mixed)?
+    assert slot_bytes_are(wire2, [
+        1u8, 1u8, 2u8, 2u8,
+        3u8, 7u8,
+        10u8, 5u8, 115u8, 116u8, 105u8, 99u8, 107u8,
+        3u8, 19u8
+    ])
+    assert slot_round_trips(mixed)?
+
+    // Removal-only slots write an empty patch list and then the ids.
+    let removal_only = Slot {
+        count: 2u32,
+        item_id: 3u32,
+        added: Vec.new<Component>(),
+        removed: slot_u32_vec([1u32, 17u32])
+    }
+    let wire3 = Vec.new<u8>()
+    let _ = put_slot(mut wire3, removal_only)?
+    assert slot_bytes_are(wire3, [2u8, 3u8, 0u8, 2u8, 1u8, 17u8])
+    assert slot_round_trips(removal_only)?
+}
+
+/// Every payload layout has a vector worked out by hand from
+/// types.SlotComponent: the component id, then exactly the bytes its branch
+/// lists.
+test "component fixed vectors match the protocol table layouts" {
+    // 4 unbreakable and 34 glider have no payload at all.
+    let unit = Vec.new<Component>()
+    unit.push(Component.Unit { id: COMPONENT_UNBREAKABLE })
+    unit.push(Component.Unit { id: COMPONENT_GLIDER })
+    let unit_slot = Slot { count: 1u32, item_id: 1u32, added: unit, removed: Vec.new<u32>() }
+    let wire = Vec.new<u8>()
+    let _ = put_slot(mut wire, unit_slot)?
+    assert slot_bytes_are(wire, [1u8, 1u8, 2u8, 0u8, 4u8, 34u8])
+    assert slot_round_trips(unit_slot)?
+
+    // 5 use_effects: bool, bool, f32 0.5 = 3F 00 00 00.
+    let effects = Vec.new<Component>()
+    effects.push(Component.UseEffects {
+        can_sprint: true,
+        interact_vibrations: false,
+        speed_multiplier: 0.5f32
+    })
+    let effects_slot = Slot { count: 1u32, item_id: 1u32, added: effects, removed: Vec.new<u32>() }
+    let wire_effects = Vec.new<u8>()
+    let _ = put_slot(mut wire_effects, effects_slot)?
+    assert slot_bytes_are(wire_effects, [1u8, 1u8, 1u8, 0u8, 5u8, 1u8, 0u8, 63u8, 0u8, 0u8, 0u8])
+    assert slot_round_trips(effects_slot)?
+
+    // 6 custom_name: network NBT string tag 08, u16 length 2, "hi".
+    let name = Vec.new<Component>()
+    name.push(Component.Nbt { id: COMPONENT_CUSTOM_NAME, value: Nbt.Text("hi") })
+    let name_slot = Slot { count: 1u32, item_id: 1u32, added: name, removed: Vec.new<u32>() }
+    let wire_name = Vec.new<u8>()
+    let _ = put_slot(mut wire_name, name_slot)?
+    assert slot_bytes_are(wire_name, [1u8, 1u8, 1u8, 0u8, 6u8, 8u8, 0u8, 2u8, 104u8, 105u8])
+    assert slot_round_trips(name_slot)?
+
+    // 7 minimum_attack_charge: f32 0.5.
+    let charge = Vec.new<Component>()
+    charge.push(Component.Float { id: COMPONENT_MINIMUM_ATTACK_CHARGE, value: 0.5f32 })
+    let charge_slot = Slot { count: 1u32, item_id: 1u32, added: charge, removed: Vec.new<u32>() }
+    let wire_charge = Vec.new<u8>()
+    let _ = put_slot(mut wire_charge, charge_slot)?
+    assert slot_bytes_are(wire_charge, [1u8, 1u8, 1u8, 0u8, 7u8, 63u8, 0u8, 0u8, 0u8])
+    assert slot_round_trips(charge_slot)?
+
+    // 11 lore: one NBT string "l".
+    let lore_lines = Vec.new<Nbt>()
+    lore_lines.push(Nbt.Text("l"))
+    let lore = Vec.new<Component>()
+    lore.push(Component.Lore { lines: lore_lines })
+    let lore_slot = Slot { count: 1u32, item_id: 1u32, added: lore, removed: Vec.new<u32>() }
+    let wire_lore = Vec.new<u8>()
+    let _ = put_slot(mut wire_lore, lore_slot)?
+    assert slot_bytes_are(wire_lore, [1u8, 1u8, 1u8, 0u8, 11u8, 1u8, 8u8, 0u8, 1u8, 108u8])
+    assert slot_round_trips(lore_slot)?
+
+    // 19 repair_cost: VarInt 4. 21 enchantment_glint_override: byte 1.
+    let scalars = Vec.new<Component>()
+    scalars.push(Component.VarInt { id: COMPONENT_REPAIR_COST, value: 4u32 })
+    scalars.push(Component.Bool { id: COMPONENT_ENCHANTMENT_GLINT_OVERRIDE, value: true })
+    let scalar_slot = Slot { count: 1u32, item_id: 1u32, added: scalars, removed: Vec.new<u32>() }
+    let wire_scalars = Vec.new<u8>()
+    let _ = put_slot(mut wire_scalars, scalar_slot)?
+    assert slot_bytes_are(wire_scalars, [1u8, 1u8, 2u8, 0u8, 19u8, 4u8, 21u8, 1u8])
+    assert slot_round_trips(scalar_slot)?
+
+    // 27 damage_resistant: String "in_fire".
+    let resistant = Vec.new<Component>()
+    resistant.push(Component.Text { id: COMPONENT_DAMAGE_RESISTANT, value: "in_fire" })
+    let resistant_slot = Slot { count: 1u32, item_id: 1u32, added: resistant, removed: Vec.new<u32>() }
+    let wire_resistant = Vec.new<u8>()
+    let _ = put_slot(mut wire_resistant, resistant_slot)?
+    assert slot_bytes_are(wire_resistant, [
+        1u8, 1u8, 1u8, 0u8, 27u8,
+        7u8, 105u8, 110u8, 95u8, 102u8, 105u8, 114u8, 101u8
+    ])
+    assert slot_round_trips(resistant_slot)?
+}
+
+/// The composite payloads: swing_animation, pot_decorations, block_state, and
+/// the two fixed-width numeric layouts.
+test "composite component fixed vectors" {
+    // 40 swing_animation: VarInt animation, VarInt duration.
+    let swing = Vec.new<Component>()
+    swing.push(Component.SwingAnimation { animation: 1u32, duration: 2u32 })
+    let swing_slot = Slot { count: 1u32, item_id: 1u32, added: swing, removed: Vec.new<u32>() }
+    let wire_swing = Vec.new<u8>()
+    let _ = put_slot(mut wire_swing, swing_slot)?
+    assert slot_bytes_are(wire_swing, [1u8, 1u8, 1u8, 0u8, 40u8, 1u8, 2u8])
+    assert slot_round_trips(swing_slot)?
+
+    // 44 dyed_color: big-endian i32 0x01020304.
+    let color = Vec.new<Component>()
+    color.push(Component.Int { id: COMPONENT_DYED_COLOR, value: 16909060i32 })
+    let color_slot = Slot { count: 1u32, item_id: 1u32, added: color, removed: Vec.new<u32>() }
+    let wire_color = Vec.new<u8>()
+    let _ = put_slot(mut wire_color, color_slot)?
+    assert slot_bytes_are(wire_color, [1u8, 1u8, 1u8, 0u8, 44u8, 1u8, 2u8, 3u8, 4u8])
+    assert slot_round_trips(color_slot)?
+
+    // 63 ominous_bottle_amplifier: VarInt 2.
+    let amplifier = Vec.new<Component>()
+    amplifier.push(Component.VarInt { id: COMPONENT_OMINOUS_BOTTLE_AMPLIFIER, value: 2u32 })
+    let amplifier_slot = Slot { count: 1u32, item_id: 1u32, added: amplifier, removed: Vec.new<u32>() }
+    let wire_amplifier = Vec.new<u8>()
+    let _ = put_slot(mut wire_amplifier, amplifier_slot)?
+    assert slot_bytes_are(wire_amplifier, [1u8, 1u8, 1u8, 0u8, 63u8, 2u8])
+    assert slot_round_trips(amplifier_slot)?
+
+    // 74 pot_decorations: VarInt count 1, then VarInt 5.
+    let pot = Vec.new<Component>()
+    pot.push(Component.PotDecorations { decorations: slot_u32_vec([5u32]) })
+    let pot_slot = Slot { count: 1u32, item_id: 1u32, added: pot, removed: Vec.new<u32>() }
+    let wire_pot = Vec.new<u8>()
+    let _ = put_slot(mut wire_pot, pot_slot)?
+    assert slot_bytes_are(wire_pot, [1u8, 1u8, 1u8, 0u8, 74u8, 1u8, 5u8])
+    assert slot_round_trips(pot_slot)?
+
+    // 76 block_state: VarInt count 1, then String name "a" and String value "b".
+    let properties = Vec.new<BlockProperty>()
+    properties.push(BlockProperty { name: "a", value: "b" })
+    let state = Vec.new<Component>()
+    state.push(Component.BlockProperties { properties: properties })
+    let state_slot = Slot { count: 1u32, item_id: 1u32, added: state, removed: Vec.new<u32>() }
+    let wire_state = Vec.new<u8>()
+    let _ = put_slot(mut wire_state, state_slot)?
+    assert slot_bytes_are(wire_state, [1u8, 1u8, 1u8, 0u8, 76u8, 1u8, 1u8, 97u8, 1u8, 98u8])
+    assert slot_round_trips(state_slot)?
+}
+
+test "every supported component round trips through a slot" {
+    let rows = supported_components()
+    assert rows.len() == SUPPORTED_COMPONENT_COUNT
+    let added = Vec.with_capacity<Component>(rows.len() + 1u64)
+    for row in rows {
+        added.push(slot_sample_component(row))
+    }
+    let slot = Slot { count: 3u32, item_id: 42u32, added: added, removed: slot_u32_vec([0u32, 9u32]) }
+    assert slot.added.len() == SUPPORTED_COMPONENT_COUNT
+    assert slot_round_trips(slot)?
+}
+
+/// The hardcoded ids are checked against the generated tables: every supported
+/// row must exist in TYPE_MAPPINGS as `id` -> `name`, and the layout function
+/// must agree with the row.
+test "supported component ids match the generated protocol table" {
+    let rows = supported_components()
+    assert rows.len() == SUPPORTED_COMPONENT_COUNT
+    for row in rows {
+        assert slot_generated_mapping_has(row)
+        let matched = match component_layout(row.id) {
+            .Some(layout) => layout_code(layout) == layout_code(row.layout),
+            .None => false,
+        }
+        assert matched
+    }
+    // The layout function knows no id the table does not list, and no id is
+    // listed twice.
+    for id_step in 0..110u64 {
+        let id = std.u64.to_u32(id_step)
+        let hits = slot_rows_with_id(id)
+        assert hits <= 1u64
+        let known = match component_layout(id) {
+            .Some(_) => true,
+            .None => false,
+        }
+        assert known == (hits == 1u64)
+    }
+}
+
+test "components without a table layout are refused at the boundary" {
+    // 8 damage_type and 80 break_sound exist in the protocol table but need a
+    // payload this codec does not write, so both stay unsupported.
+    assert slot_rows_with_id(8u32) == 0u64
+    assert slot_rows_with_id(80u32) == 0u64
+    let wire = [1u8, 1u8, 1u8, 0u8, 80u8]
+    let rejected = try {
+        let _ = get_slot(wire, 0u64)?
+        false
+    } catch {
+        Error.ComponentUnsupported { id, .. } => id == 80u32,
+        _ => ?,
+    }
+    assert rejected
+
+    // A component id that carries another layout is refused on the way out.
+    let wrong_text = Vec.new<u8>()
+    let refused_text = try {
+        // 80 is break_sound, whose payload is a sound holder, not a String.
+        let component = Component.Text { id: 80u32, value: "x" }
+        let _ = put_component(mut wrong_text, component)?
+        false
+    } catch {
+        Error.ComponentUnsupported { id, .. } => id == 80u32,
+        _ => ?,
+    }
+    assert refused_text
+    let wrong_layout = Vec.new<u8>()
+    let refused_layout = try {
+        let component = Component.VarInt { id: COMPONENT_CUSTOM_NAME, value: 1u32 }
+        let _ = put_component(mut wrong_layout, component)?
+        false
+    } catch {
+        Error.ComponentUnsupported { id, .. } => id == 6u32,
+        _ => ?,
+    }
+    assert refused_layout
+}
+
+test "slot boundaries refuse truncated, negative and oversized counts" {
+    // A count without its item id.
+    let truncated = try {
+        let _ = get_slot([1u8], 0u64)?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert truncated
+
+    // addedComponentCount = -1 (0xFFFFFFFF as a five-byte VarInt).
+    let negative = try {
+        let _ = get_slot([1u8, 1u8, 255u8, 255u8, 255u8, 255u8, 15u8, 0u8], 0u64)?
+        false
+    } catch {
+        Error.NegativeLength { value, .. } => value == -1i32,
+        _ => ?,
+    }
+    assert negative
+
+    // addedComponentCount = 1025 is past SLOT_MAX_ADDED.
+    let oversized = try {
+        let _ = get_slot([1u8, 1u8, 129u8, 8u8, 0u8], 0u64)?
+        false
+    } catch {
+        Error.LengthLimit { limit, .. } => limit == SLOT_MAX_ADDED,
+        _ => ?,
+    }
+    assert oversized
+
+    // A component payload cut off inside its string.
+    let cut = try {
+        let _ = get_slot([1u8, 1u8, 1u8, 0u8, 10u8, 9u8, 115u8], 0u64)?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert cut
+
+    // An unlisted component id (99) stops at the component boundary.
+    let unsupported = try {
+        let _ = get_slot([1u8, 1u8, 1u8, 0u8, 99u8], 0u64)?
+        false
+    } catch {
+        Error.ComponentUnsupported { id, .. } => id == 99u32,
+        _ => ?,
+    }
+    assert unsupported
+}
+
+fn slot_word(mut t: std.Tape) -> u64 {
+    t.uint_span(0u64, 18446744073709551615u64)
+}
+
+/// Replays a tape into a slot: the count, the item id, how many supported
+/// components are patched in and which row each one comes from, then the
+/// removed ids. Every draw is masked into its legal range, because a tape draw
+/// outside the range it was recorded with is clamped to zero.
+fn slot_from_tape(mut t: std.Tape) -> Slot {
+    let rows = supported_components()
+    let count = std.u64.to_u32((slot_word(mut t) % 3u64) + 1u64)
+    let item_id = std.u64.to_u32(slot_word(mut t) % 10001u64)
+    let add_count = slot_word(mut t) % 4u64
+    let added = Vec.with_capacity<Component>(add_count + 1u64)
+    for a in 0..add_count {
+        let index = slot_word(mut t) % rows.len()
+        added.push(slot_sample_component(rows[index]))
+    }
+    let remove_count = slot_word(mut t) % 3u64
+    let removed = Vec.with_capacity<u32>(remove_count + 1u64)
+    for r in 0..remove_count {
+        removed.push(std.u64.to_u32(slot_word(mut t) % 110u64))
+    }
+    Slot { count: count, item_id: item_id, added: added, removed: removed }
+}
+
+fn slot_draws(seed: u64, trials: u64) -> Vec<u64> {
+    let rng = std.rand.seeded(seed)
+    let out = Vec.with_capacity<u64>(trials * 16u64)
+    for i in 0..trials {
+        out.push(rng.next())
+        out.push(rng.next())
+        let add_count = rng.next() % 4u64
+        out.push(add_count)
+        for a in 0..add_count {
+            out.push(rng.next())
+        }
+        let remove_count = rng.next() % 3u64
+        out.push(remove_count)
+        for r in 0..remove_count {
+            out.push(rng.next())
+        }
+    }
+    out
+}
+
+test "slot round trip (tape)" {
+    let t = std.Tape.replaying(slot_draws(91u64, 128u64))
+    let seen_components = 0u64
+    for i in 0..128u64 {
+        let slot = slot_from_tape(mut t)
+        seen_components = seen_components + slot.added.len() + slot.removed.len()
+        assert slot_round_trips(slot)?
+    }
+    assert seen_components > 0u64
+}

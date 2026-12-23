@@ -1,0 +1,246 @@
+namespace mc_proto
+
+/// Draws for a tape replay. Every word is masked into the domain the tape op
+/// expects, because a word outside the span is clamped rather than drawn.
+fn prim_draws(seed: u64, n: u64, mask: u64) -> Vec<u64> {
+    let rng = std.rand.seeded(seed)
+    let out = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        out.push(rng.next() & mask)
+    }
+    out
+}
+
+fn prim_bytes_are(have: [u8], want: [u8]) -> bool {
+    if have.len() != want.len() {
+        return false
+    }
+    for i in 0..have.len() {
+        if have[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "fixed-width big-endian vectors" {
+    let buf = Vec.new<u8>()
+    put_u16(mut buf, 4660u16)
+    assert prim_bytes_are(buf, [18u8, 52u8])
+    let buf2 = Vec.new<u8>()
+    put_i32(mut buf2, -2i32)
+    assert prim_bytes_are(buf2, [255u8, 255u8, 255u8, 254u8])
+    let buf3 = Vec.new<u8>()
+    put_i8(mut buf3, -1i8)
+    assert prim_bytes_are(buf3, [255u8])
+    let buf4 = Vec.new<u8>()
+    put_bool(mut buf4, true)
+    put_bool(mut buf4, false)
+    assert prim_bytes_are(buf4, [1u8, 0u8])
+    let buf5 = Vec.new<u8>()
+    put_f64(mut buf5, 1.0f64)
+    assert prim_bytes_are(buf5, [63u8, 240u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+}
+
+test "u8 round trip (tape)" {
+    let t = std.Tape.replaying(prim_draws(31u64, 256u64, 255u64))
+    for i in 0..256u64 {
+        let v = std.u64.to_u8(t.uint_span(0u64, 255u64))
+        let buf = Vec.new<u8>()
+        put_u8(mut buf, v)
+        let (back, next) = get_u8(buf, 0u64)?
+        assert next == 1u64
+        assert back == v
+    }
+}
+
+test "i8 round trip (tape)" {
+    let t = std.Tape.replaying(prim_draws(32u64, 256u64, 255u64))
+    for i in 0..256u64 {
+        let v = std.u8.to_i8(std.u64.to_u8(t.uint_span(0u64, 255u64)))
+        let buf = Vec.new<u8>()
+        put_i8(mut buf, v)
+        let (back, next) = get_i8(buf, 0u64)?
+        assert next == 1u64
+        assert back == v
+    }
+}
+
+test "u16 round trip (tape)" {
+    let t = std.Tape.replaying(prim_draws(33u64, 256u64, 65535u64))
+    for i in 0..256u64 {
+        let v = std.u64.to_u16(t.uint_span(0u64, 65535u64))
+        let buf = Vec.new<u8>()
+        put_u16(mut buf, v)
+        assert buf.len() == 2u64
+        let (back, next) = get_u16(buf, 0u64)?
+        assert next == 2u64
+        assert back == v
+    }
+}
+
+test "i16 round trip (tape)" {
+    let t = std.Tape.replaying(prim_draws(34u64, 256u64, 65535u64))
+    for i in 0..256u64 {
+        let v = std.u16.to_i16(std.u64.to_u16(t.uint_span(0u64, 65535u64)))
+        let buf = Vec.new<u8>()
+        put_i16(mut buf, v)
+        let (back, next) = get_i16(buf, 0u64)?
+        assert next == 2u64
+        assert back == v
+    }
+}
+
+test "u32 round trip (tape)" {
+    let t = std.Tape.replaying(prim_draws(35u64, 256u64, 4294967295u64))
+    for i in 0..256u64 {
+        let v = std.u64.to_u32(t.uint_span(0u64, 4294967295u64))
+        let buf = Vec.new<u8>()
+        put_u32(mut buf, v)
+        assert buf.len() == 4u64
+        let (back, next) = get_u32(buf, 0u64)?
+        assert next == 4u64
+        assert back == v
+    }
+}
+
+test "i32 round trip (tape)" {
+    let t = std.Tape.replaying(prim_draws(36u64, 256u64, 4294967295u64))
+    for i in 0..256u64 {
+        let v = std.u32.to_i32(std.u64.to_u32(t.uint_span(0u64, 4294967295u64)))
+        let buf = Vec.new<u8>()
+        put_i32(mut buf, v)
+        let (back, next) = get_i32(buf, 0u64)?
+        assert next == 4u64
+        assert back == v
+    }
+}
+
+test "u64 round trip (tape)" {
+    let t = std.Tape.replaying(prim_draws(37u64, 256u64, 18446744073709551615u64))
+    for i in 0..256u64 {
+        let v = t.uint_span(0u64, 18446744073709551615u64)
+        let buf = Vec.new<u8>()
+        put_u64(mut buf, v)
+        assert buf.len() == 8u64
+        let (back, next) = get_u64(buf, 0u64)?
+        assert next == 8u64
+        assert back == v
+    }
+}
+
+test "i64 round trip (tape)" {
+    let t = std.Tape.replaying(prim_draws(38u64, 256u64, 18446744073709551615u64))
+    for i in 0..256u64 {
+        let v = std.u64.to_i64(t.uint_span(0u64, 18446744073709551615u64))
+        let buf = Vec.new<u8>()
+        put_i64(mut buf, v)
+        let (back, next) = get_i64(buf, 0u64)?
+        assert next == 8u64
+        assert back == v
+    }
+}
+
+test "f32 round trip keeps every bit pattern (tape)" {
+    let t = std.Tape.replaying(prim_draws(39u64, 256u64, 4294967295u64))
+    for i in 0..256u64 {
+        let v = std.f32.from_bits(std.u64.to_u32(t.uint_span(0u64, 4294967295u64)))
+        let buf = Vec.new<u8>()
+        put_f32(mut buf, v)
+        assert buf.len() == 4u64
+        let (back, next) = get_f32(buf, 0u64)?
+        assert next == 4u64
+        assert std.f32.to_bits(back) == std.f32.to_bits(v)
+    }
+}
+
+test "f64 round trip keeps every bit pattern (tape)" {
+    let t = std.Tape.replaying(prim_draws(40u64, 256u64, 18446744073709551615u64))
+    for i in 0..256u64 {
+        let v = std.f64.from_bits(t.uint_span(0u64, 18446744073709551615u64))
+        let buf = Vec.new<u8>()
+        put_f64(mut buf, v)
+        assert buf.len() == 8u64
+        let (back, next) = get_f64(buf, 0u64)?
+        assert next == 8u64
+        assert std.f64.to_bits(back) == std.f64.to_bits(v)
+    }
+}
+
+test "bool round trip (tape)" {
+    let t = std.Tape.replaying(prim_draws(41u64, 128u64, 1u64))
+    for i in 0..128u64 {
+        let v = t.bool()
+        let buf = Vec.new<u8>()
+        put_bool(mut buf, v)
+        assert buf.len() == 1u64
+        let (back, next) = get_bool(buf, 0u64)?
+        assert next == 1u64
+        assert back == v
+    }
+}
+
+test "truncated fixed-width reads are typed errors" {
+    let one = [18u8]
+    let cut_u16 = try {
+        let _ = get_u16(one, 0u64)?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert cut_u16
+    let three = [0u8, 0u8, 0u8]
+    let cut_u32 = try {
+        let _ = get_u32(three, 0u64)?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert cut_u32
+    let empty = Vec.new<u8>()
+    let cut_u64 = try {
+        let _ = get_u64(empty, 0u64)?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert cut_u64
+    let past = try {
+        let _ = get_u8(one, 9u64)?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert past
+}
+
+test "a non-boolean byte is a typed error" {
+    let bad = [2u8]
+    let rejected = try {
+        let _ = get_bool(bad, 0u64)?
+        false
+    } catch {
+        Error.BadBool { value, .. } => value == 2u8,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "get_bytes refuses a run past the buffer" {
+    let src = [1u8, 2u8, 3u8]
+    let (got, next) = get_bytes(src, 1u64, 2u64)?
+    assert next == 3u64
+    assert got.len() == 2u64 && got[0] == 2u8 && got[1] == 3u8
+    let rejected = try {
+        let _ = get_bytes(src, 1u64, 3u64)?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
