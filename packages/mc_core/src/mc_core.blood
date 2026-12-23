@@ -1,0 +1,140 @@
+namespace mc_core
+
+/// Phase 0 has exactly one FFI boundary, and this is it: ffi-thin's shared
+/// memory ring. Every parameter and result is a fixed-width integer, so no
+/// struct layout, string or allocator crosses the boundary.
+extern service Shm {
+    fn create(id: u64, capacity_slots: u64) -> u64 = "mcbot_shm_create";
+    fn open(id: u64) -> u64 = "mcbot_shm_open";
+    fn destroy(ring: u64) -> i32 = "mcbot_shm_destroy";
+    fn capacity(ring: u64) -> u64 = "mcbot_shm_capacity";
+    fn push_u64(ring: u64, value: u64) -> i32 = "mcbot_shm_push_u64";
+    fn pop_u64(ring: u64) -> u64 = "mcbot_shm_pop_u64";
+    fn pushed(ring: u64) -> u64 = "mcbot_shm_pushed";
+    fn popped(ring: u64) -> u64 = "mcbot_shm_popped";
+    fn empty_pops(ring: u64) -> u64 = "mcbot_shm_empty_pops";
+    fn live_rings() -> u64 = "mcbot_shm_live_rings";
+}
+
+/// The version facade of ffi-thin/include/mcbot.h.
+extern service HostAbi {
+    fn abi_version() -> u32 = "mcbot_abi_version";
+}
+
+/// MCBOT_SHM_OK from ffi-thin/include/mcbot_shm.h.
+pub const SHM_OK: i32 = 0
+
+/// MCBOT_SHM_FULL from ffi-thin/include/mcbot_shm.h.
+pub const SHM_FULL: i32 = -1
+
+/// Slots the self-check ring uses; small on purpose.
+pub const SELF_CHECK_SLOTS: u64 = 4u64
+
+/// Payload mask for a packed frame word (the low 48 bits).
+pub const PAYLOAD_MASK: u64 = 0x0000FFFFFFFFFFFFu64
+
+/// The ABI version ffi-thin reports. Providing HostAbi is the caller's job:
+/// only a root (main or a test) may provide.
+pub fn abi() -> u32 needs { HostAbi } {
+    HostAbi.abi_version()
+}
+
+/// How many frames the generated table describes, re-exported so packages
+/// above mc_core never reach into mc_proto directly.
+pub fn frame_count() -> u32 {
+    mc_proto.frame_count()
+}
+
+/// A hello frame packed into the u64 word the ring carries.
+pub fn hello_word(payload: u64) -> u64 {
+    pack_frame(mc_proto.hello(payload))
+}
+
+/// Creates a ring with the given slot count. 0 means the host refused.
+pub fn create_ring(id: u64, slots: u64) -> u64 needs { Shm } {
+    Shm.create(id, slots)
+}
+
+pub fn destroy_ring(ring: u64) -> i32 needs { Shm } {
+    Shm.destroy(ring)
+}
+
+pub fn push_word(ring: u64, word: u64) -> i32 needs { Shm } {
+    Shm.push_u64(ring, word)
+}
+
+pub fn pop_word(ring: u64) -> u64 needs { Shm } {
+    Shm.pop_u64(ring)
+}
+
+pub fn capacity(ring: u64) -> u64 needs { Shm } {
+    Shm.capacity(ring)
+}
+
+pub fn live_rings() -> u64 needs { Shm } {
+    Shm.live_rings()
+}
+
+/// Frames travel as one u64 word: kind in the high 16 bits, payload below.
+pub fn pack_frame(frame: mc_proto.Frame) -> u64 {
+    (frame.kind.to_u64() << 48u64) | (frame.payload & PAYLOAD_MASK)
+}
+
+pub fn frame_kind(word: u64) -> u16 {
+    (word >> 48u64).to_u16()
+}
+
+pub fn frame_payload(word: u64) -> u64 {
+    word & PAYLOAD_MASK
+}
+
+/// Builds a packed word from an arbitrary kind, for views and tests.
+pub fn word_of(kind: u16, payload: u64) -> u64 {
+    pack_frame(mc_proto.Frame { kind: kind, payload: payload })
+}
+
+pub fn hello_kind() -> u16 {
+    mc_proto.hello(0u64).kind
+}
+
+pub fn observation_kind() -> u16 {
+    mc_proto.FRAME_OBSERVATION_ID
+}
+
+pub fn action_kind() -> u16 {
+    mc_proto.FRAME_ACTION_ID
+}
+
+pub fn goodbye_kind() -> u16 {
+    mc_proto.goodbye(0u32).kind
+}
+
+/// Pushes one frame; returns SHM_OK when the ring accepted it.
+pub fn send_frame(ring: u64, frame: mc_proto.Frame) -> i32 needs { Shm } {
+    Shm.push_u64(ring, pack_frame(frame))
+}
+
+/// Pops one frame word and reports the kind that came back.
+pub fn receive_kind(ring: u64) -> u16 needs { Shm } {
+    frame_kind(Shm.pop_u64(ring))
+}
+
+/// Drives the whole FFI chain once and returns 0 when ffi-thin behaved:
+/// 1 means no ring, 2 a failed push or destroy, 3 a frame that came back as
+/// the wrong kind.
+pub fn self_check() -> i32 needs { Shm, HostAbi } {
+    let ring = Shm.create(1u64, SELF_CHECK_SLOTS)
+    if ring == 0u64 {
+        return 1
+    }
+    let sent = Shm.push_u64(ring, pack_frame(mc_proto.hello(41u64)))
+    let word = Shm.pop_u64(ring)
+    let destroyed = Shm.destroy(ring)
+    if sent != SHM_OK || destroyed != SHM_OK {
+        return 2
+    }
+    if frame_kind(word) != mc_proto.FRAME_HELLO_ID || frame_payload(word) != 41u64 {
+        return 3
+    }
+    0
+}

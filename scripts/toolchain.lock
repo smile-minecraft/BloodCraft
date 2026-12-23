@@ -1,0 +1,10 @@
+# Pinned BloodCraft toolchain and ABI revisions.
+#
+# scripts/check-toolchain-lock.py fails when any of these disagree with
+# workspace.blood, the installed compiler, ffi-thin's headers or the committed
+# codegen output. Bump a value here and in the place it governs, never one
+# side only.
+blood_version = 0.0.19
+mcbot_abi_version = 1
+mcbot_shm_abi_version = 1
+frame_abi = 1

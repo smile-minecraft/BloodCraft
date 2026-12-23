@@ -2,28 +2,68 @@
 
 [English](./README.md) | 繁體中文
 
-**BloodCraft** 是以 [Blood](https://github.com/jkindrix/blood) 系統語言（LLVM 18 後端）與 C11 系統底座（`c-sys`）打造的零 GC、無頭（Headless）、高頻率 Minecraft 機器人引擎（`mcbot`）。
+**BloodCraft** 是以 [Blood](https://github.com/anomalyco/blood) 系統語言撰寫的零 GC、無頭（Headless）、高頻率 Minecraft 機器人引擎（`mcbot`），對外只保留一層刻意極薄的 C 邊界（`ffi-thin`），整條流程不需 Java Runtime。
 
 ## 專案定位
 
 `mcbot` 採用雙腦架構，同時支援兩大核心場景：
 
-- **System 2（原生 CLI 與 MCP Server）**：供開發 Agent、自動化測試腳本與 LLM 代理快速連線 Minecraft 伺服器，進行功能驗證、行為回歸測試、雙服差分測試（Differential Testing）與高層生存／建造遊玩。
-- **System 1（Decision Model 原生即時控制）**：透過無鎖 POSIX Shared Memory 零拷貝雙環緩衝（及選配 C FFI 內嵌推理介面），支援強化學習策略或行為樹以即時 20 Hz 或純記憶體超即時 >1,000 TPS 直接接管底層操作。
+- **System 2（CLI 與原生 MCP Server）**：供自動化測試腳本、開發 Agent 與 LLM 代理連線真實 Minecraft 伺服器，進行功能驗證、行為回歸測試、雙服差分測試（Differential Testing）與高層遊玩。
+- **System 1（即時決策控制）**：透過無鎖 POSIX Shared Memory 的 observation/action 環緩衝，支援強化學習策略或行為樹，以 20 Hz 即時運行或純記憶體 >1,000 TPS 超即時模擬。
+
+## 架構
+
+```
+ffi-thin/            C11 與 OS 符號：ABI 版本介面與共享記憶體環
+packages/mc_proto/   線路型別與 codegen 產物
+packages/mc_core/    工作階段、唯一的 FFI 綁定、環框裝
+packages/mc_mcp/     MCP 介面用的 JSON-RPC 信封
+packages/mc_render/  對打包快照的唯讀視圖
+packages/mc_cli/     `mcbot` 執行檔，entry `mc_cli.main`
+sdk/python/          Python SDK 骨架（第零階段只做 ABI 契約）
+tools/codegen/       框表 → Blood 常數（僅 Python 標準庫）
+tests/integration/   跨套件相依方向的煙霧測試
+```
+
+依賴方向單向，並由 `scripts/check-dep-matrix.py` 強制檢查：
+
+| 模組 | 可用 | 禁用 |
+| --- | --- | --- |
+| `ffi-thin` | OS 符號、選配 OpenSSL | 任何 Blood 業務邏輯 |
+| `mc_proto` | Blood std、codegen 產物、verify | mc_core、mc_mcp、mc_cli |
+| `mc_core` | mc_proto、ffi-thin（僅共享記憶體） | mc_mcp、mc_cli、mc_render |
+| `mc_mcp` | mc_core、`jsonrpc` | mc_cli、SDK |
+| `mc_render` | mc_core 唯讀快照、std | mc_mcp、mc_cli |
+| `mc_cli` | mc_core、mc_mcp、mc_render、ffi-thin | SDK |
+| `sdk/python` | ffi-thin/include/mcbot.h、mcbot_shm.h | 任何 Blood 原始碼、libmcbot |
+| `tools/codegen` | Python 標準庫 | 其他任何東西 |
 
 ## 核心紅線
 
-- **終端使用者零 Blood 依賴**：透過原生 CLI 執行檔、C ABI、`py3-none-<platform>` PyPI Wheel 與 Docker 映像分發，無須安裝 Blood 或 LLVM 工具鏈。
+- **終端使用者零 Blood 依賴**：透過原生 CLI 執行檔、C ABI、`py3-none-<platform>` PyPI Wheel 與 Docker 映像分發，無須安裝 Blood 工具鏈。
 - **嚴守資產版權邊界**：嚴禁將 Mojang 原版貼圖、`client.jar`、音效或受版權保護資源包納入 Git 儲存庫、Release、Wheel 或容器映像。
-- **不依賴 Java Runtime**：全程無需啟動原版 Minecraft Java 客戶端。
+- **不依賴 Java Runtime**：物理、協定、尋路、粒子聚類、CPU 語意射線與選配 GPU 離屏渲染全為原生效實作。
 
 ## 開發狀態
 
-專案已完成初始化，將依六個閘門階段（第零階段至第五階段）循序推進：
+第零階段進行中（跨行程 SHM 往返驗證尚未完成）。已納入閘門的部分：工具鏈以 `workspace.blood` 的 `toolchain: "0.0.19"` 釘選，`make verify` 跑完所有閘門，單一行程內的共享記憶體 FFI 鏈已驗證（Blood workspace → `mc_core` 綁定 → `ffi-thin` C → 真實共享映射，並由建置出的 `mcbot --self-check` 實跑）。
 
-0. Blood 工具鏈鎖定與 C11 FFI / GAP-15 / GAP-16 風險驗證（PoC）
-1. `c-sys` 系統底座、資料驅動協議 Codegen 與線性狀態機最小連線客戶端
-2. 20 TPS 原版物理、全操作集與雙源粒子空間聚類引擎
-3. Algebraic Effects 三模式引擎（Live / Sim / DiffReplay）與無鎖 SHM + Python SDK
-4. 完整 CLI、多機器人 Daemon、雙服差分測試與原生 MCP Server
-5. 選配離屏渲染外掛（CPU DDA + GPU 外掛）與跨平台 CI/CD 發布
+六階段閘門路線圖：
+
+0. 工具鏈釘選與共享記憶體 FFI 驗證
+1. Codegen、`verify.Spec` 狀態機與最小客戶端
+2. 物理、完整操作集與粒子聚類
+3. `provide` 三模式執行期與共享記憶體／Python SDK
+4. 完整 CLI、MCP Server 與雙服 `diff-test`
+5. 渲染分級與跨平台 CI/CD
+
+## 建置與驗證
+
+```sh
+make verify     # 第零階段所有閘門；CI 呼叫的就是 scripts/verify.sh
+make codegen    # 重新產生 packages/mc_proto/src/generated.blood
+make build      # 建置 build/bin/mcbot
+make smoke      # 執行執行檔的 --version 與 --self-check
+```
+
+`make verify` 涵蓋：工具鏈釘選（`scripts/toolchain.lock`）、codegen 是否最新、Python 單元測試、C 與 Blood 的零警告閘門（各自含負向自測）、單向依賴矩陣（含負向自測）、`blood check`、`blood test`、CLI 煙霧測試，以及確認第二次執行由編譯器 store 與快取服務的增量驗證。

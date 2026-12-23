@@ -1,0 +1,11 @@
+namespace mc_render
+
+test "labels follow the generated frame ids" {
+    let word = mc_core.hello_word(5u64)
+    assert frame_label(word) == "hello"
+    assert describe_frame(word) == "hello #5"
+}
+
+test "unknown kinds stay labelled as unknown" {
+    assert frame_label(mc_core.word_of(42u16, 0u64)) == "unknown"
+}

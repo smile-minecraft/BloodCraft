@@ -1,0 +1,18 @@
+Package {
+    name: "mc_cli"
+    version: "0.1.0"
+    src: "src"
+    entry: "mc_cli.main"
+    deps: [
+        Dep { name: "mc_core", allow_ffi: true }
+        Dep { name: "mc_mcp" }
+        Dep { name: "mc_render" }
+    ]
+    ffi: Ffi {
+        symbols: ["mcbot_*"]
+        common: Link {
+            libs: ["mcbot"]
+            lib_dirs: ["native"]
+        }
+    }
+}

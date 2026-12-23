@@ -1,0 +1,18 @@
+namespace mc_integration
+
+/// Phase 0 smoke of the dependency direction: proto builds the frame, core
+/// packs it, render labels it and mcp describes it. Nothing here may reach
+/// mc_cli or the Python SDK.
+test "one frame travels proto -> core -> render -> mcp" {
+    let frame = mc_proto.hello(9u64)
+    let word = mc_core.pack_frame(frame)
+    assert mc_core.frame_kind(word) == mc_proto.FRAME_HELLO_ID
+    assert mc_render.frame_label(word) == "hello"
+    let envelope = mc_mcp.initialize_request(1u64)
+    assert envelope.contains("initialize")
+}
+
+test "the generated frame table is the only id source" {
+    assert mc_proto.frame_count() == 4u32
+    assert mc_proto.abi() == 1u32
+}

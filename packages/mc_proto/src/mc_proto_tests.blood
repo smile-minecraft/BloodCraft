@@ -1,0 +1,24 @@
+namespace mc_proto
+
+test "the generated table is wired into the package" {
+    assert abi() == 1u32
+    assert frame_count() == 4u32
+}
+
+test "hello frames carry the generated kind" {
+    let frame = hello(7u64)
+    assert frame.kind == mc_proto.FRAME_HELLO_ID
+    assert frame.payload == 7u64
+    assert is_known(frame)
+}
+
+test "goodbye frames carry their reason code" {
+    let frame = goodbye(3u32)
+    assert frame.kind == mc_proto.FRAME_GOODBYE_ID
+    assert frame.payload == 3u64
+}
+
+test "unknown kinds are rejected" {
+    let stray = Frame { kind: 99u16, payload: 0u64 }
+    assert !is_known(stray)
+}

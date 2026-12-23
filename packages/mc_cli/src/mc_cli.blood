@@ -1,0 +1,45 @@
+namespace mc_cli
+
+/// Reported by --version. Keep in step with package.blood.
+pub const VERSION: str = "0.1.0"
+
+fn report() -> i32 needs { std.sys.Stdio, mc_core.HostAbi } fails { std.sys.IoError } {
+    let abi = mc_core.abi()
+    let frames = mc_core.frame_count()
+    std.sys.Stdio.write_out("mcbot $VERSION wire-abi=$abi frames=$frames\n")?
+    0
+}
+
+fn self_check() -> i32
+    needs { std.sys.Stdio, mc_core.Shm, mc_core.HostAbi }
+    fails { std.sys.IoError, std.json.Bad } {
+    let abi = mc_core.abi()
+    let status = mc_core.self_check()
+    let word = mc_core.hello_word(41u64)
+    let label = mc_render.frame_label(word)
+    let payload = mc_core.frame_payload(word)
+    let envelope = mc_mcp.initialize_request(1u64)
+    let method = mc_mcp.method_of(envelope)?
+    if status != 0 || label != "hello" || method != "initialize" {
+        std.sys.Stdio.write_out("self-check: failed status=$status label=$label method=$method\n")?
+        return 1
+    }
+    std.sys.Stdio.write_out("self-check: ok abi=$abi label=$label payload=$payload\n")?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, mc_core.Shm, mc_core.HostAbi } {
+        // std.os.args() yields only the program's own arguments, so the mode
+        // flag is the first element when one was given.
+        let args = std.os.args()
+        let mode = if args.len() > 0u64 { args[0] } else { "" }
+        let code = try {
+            if mode == "--self-check" { self_check()? } else { report()? }
+        } catch {
+            std.sys.IoError { .. } => { 2 }
+            std.json.Bad { .. } => { 3 }
+        }
+        code.to_u8()
+    }
+}

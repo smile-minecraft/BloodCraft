@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""One-way dependency matrix gate.
+
+Every module below may use exactly what its row allows, and nothing else:
+
+  ffi-thin            OS symbols and optional OpenSSL only; no Blood business
+                      logic and no BloodCraft namespace at all
+  packages/mc_proto   Blood std, the codegen output (its own generated file)
+                      and verify; never mc_core, mc_mcp or mc_cli
+  packages/mc_core    mc_proto and ffi-thin (shared memory only); never
+                      mc_mcp, mc_cli or mc_render
+  packages/mc_mcp     mc_core, std and Blood's jsonrpc package; never mc_cli
+                      or the SDK
+  packages/mc_render  mc_core (read-only snapshots) and std; never mc_mcp or
+                      mc_cli
+  packages/mc_cli     mc_core, mc_mcp, mc_render and ffi-thin (crypto wiring);
+                      never the SDK
+  sdk/python          ffi-thin/include/mcbot.h and mcbot_shm.h only; never any
+                      Blood source and never libmcbot itself
+  tools/codegen       the Python standard library only
+
+The scan looks at real reference syntax, not at directory names: Blood
+namespace references, C #includes, manifest libs/c_sources and Python import
+statements. The ffi rule also proves every symbol a Blood package binds exists
+in ffi-thin's headers, so the two sides cannot drift.
+
+--self-test builds a throwaway tree in build/self-test-matrix and proves that
+each forbidden direction is rejected while the allowed tree passes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import pathlib
+import re
+import shutil
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SCRATCH = ROOT / "build" / "self-test-matrix"
+
+SKIP_DIRS = {".blood", ".git", "build", ".tmp", "native", "__pycache__", ".project-doc"}
+
+NAMESPACE_OWNER = {
+    "mc_proto": "packages/mc_proto",
+    "mc_core": "packages/mc_core",
+    "mc_mcp": "packages/mc_mcp",
+    "mc_render": "packages/mc_render",
+    "mc_cli": "packages/mc_cli",
+}
+
+NAMESPACE_PATTERN = re.compile(r"(?<![\w.])(mc_proto|mc_core|mc_mcp|mc_render|mc_cli|verify|std)\s*\.")
+BLOOD_SERVICE_SYMBOL = re.compile(r'=\s*"(mcbot_[a-z0-9_]+)"')
+C_QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
+PY_IMPORT = re.compile(
+    r"^\s*(?:from\s+([A-Za-z0-9_.]+)\s+import|import\s+([A-Za-z0-9_.]+(?:\s*,\s*[A-Za-z0-9_.]+)*))",
+    re.MULTILINE,
+)
+HEADER_MENTION = re.compile(r"([A-Za-z0-9_./-]+\.h)\b")
+MANIFEST_LIST = re.compile(r"(libs|lib_dirs|c_sources|include_dirs)\s*:\s*\[([^\]]*)\]")
+HEADER_DECLARATION = re.compile(r"\b(mcbot_[a-z0-9_]+)\s*\(")
+
+PY_MODULE_OWNER = {
+    "codegen": "tools/codegen",
+    "mcbot_sdk": "sdk/python",
+}
+
+SDK_ALLOWED_HEADERS = {"mcbot.h", "mcbot_shm.h"}
+STDLIB = set(sys.stdlib_module_names)
+
+
+class Violation(tuple):
+    """(module, message) pair; a tuple keeps sorting trivial."""
+
+    @property
+    def module(self) -> str:
+        return self[0]
+
+    @property
+    def message(self) -> str:
+        return self[1]
+
+
+def violation(module: str, message: str) -> Violation:
+    return Violation((module, message))
+
+
+def module_table() -> dict[str, dict[str, object]]:
+    common = {"namespaces": set(), "paths": set(), "python": set(), "libs": set()}
+    return {
+        "ffi-thin": {**common, "root": "ffi-thin"},
+        "packages/mc_proto": {**common, "root": "packages/mc_proto", "namespaces": {"std", "verify"}},
+        "packages/mc_core": {
+            **common,
+            "root": "packages/mc_core",
+            "namespaces": {"mc_proto", "std"},
+            "paths": {"ffi-thin"},
+            "libs": {"mcbot"},
+        },
+        "packages/mc_mcp": {**common, "root": "packages/mc_mcp", "namespaces": {"mc_core", "std", "jsonrpc"}},
+        "packages/mc_render": {**common, "root": "packages/mc_render", "namespaces": {"mc_core", "std"}},
+        "packages/mc_cli": {
+            **common,
+            "root": "packages/mc_cli",
+            "namespaces": {"mc_core", "mc_mcp", "mc_render", "std"},
+            "paths": {"ffi-thin"},
+            "libs": {"mcbot"},
+        },
+        "tests/integration": {
+            **common,
+            "root": "tests/integration",
+            "namespaces": {"mc_proto", "mc_core", "mc_mcp", "mc_render", "std"},
+        },
+        "sdk/python": {
+            **common,
+            "root": "sdk/python",
+            "paths": {"ffi-thin"},
+            "allowed_headers": SDK_ALLOWED_HEADERS,
+        },
+        "tools/codegen": {**common, "root": "tools/codegen", "python": {"codegen"}},
+    }
+
+
+def files_under(directory: pathlib.Path) -> list[pathlib.Path]:
+    found: list[pathlib.Path] = []
+    if not directory.is_dir():
+        return found
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file():
+            continue
+        if any(part in SKIP_DIRS for part in path.relative_to(directory).parts):
+            continue
+        found.append(path)
+    return found
+
+
+def strip_comments(text: str, kind: str) -> str:
+    if kind == "blood":
+        return re.sub(r"//[^\n]*", "", text)
+    if kind == "c":
+        without_block = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+        return re.sub(r"//[^\n]*", "", without_block)
+    return re.sub(r"#[^\n]*", "", text)
+
+
+def header_symbols(root: pathlib.Path) -> set[str]:
+    symbols: set[str] = set()
+    for header in sorted((root / "ffi-thin" / "include").glob("*.h")):
+        text = strip_comments(header.read_text(encoding="utf-8"), "c")
+        symbols.update(HEADER_DECLARATION.findall(text))
+    return symbols
+
+
+def scan(root: pathlib.Path, modules: dict[str, dict[str, object]] | None = None) -> list[Violation]:
+    table = modules if modules is not None else module_table()
+    declared = header_symbols(root)
+    findings: list[Violation] = []
+
+    for name, spec in table.items():
+        module_root = root / str(spec["root"])
+        allowed_namespaces = set(spec.get("namespaces") or ())
+        allowed_paths = set(spec.get("paths") or ())
+        allowed_libs = set(spec.get("libs") or ())
+        allowed_python = set(spec.get("python") or ())
+        allowed_headers = set(spec.get("allowed_headers") or ())
+
+        own_headers = {
+            header.name for header in files_under(module_root) if header.suffix in {".h", ".hpp"}
+        }
+
+        for path in files_under(module_root):
+            rel = path.relative_to(root).as_posix()
+            suffix = path.suffix
+            text = path.read_text(encoding="utf-8", errors="replace")
+
+            if suffix == ".blood":
+                code = strip_comments(text, "blood")
+                if name == "ffi-thin":
+                    findings.append(
+                        violation(name, f"{rel}: ffi-thin holds C and headers only; Blood logic belongs in packages/")
+                    )
+                for target in sorted(set(NAMESPACE_PATTERN.findall(code))):
+                    owner = NAMESPACE_OWNER.get(target)
+                    if owner == name:
+                        continue
+                    if target in allowed_namespaces:
+                        continue
+                    findings.append(
+                        violation(name, f"{rel}: references {target}.*, which the matrix does not allow here")
+                    )
+                for symbol in sorted(set(BLOOD_SERVICE_SYMBOL.findall(code))):
+                    if symbol not in declared:
+                        findings.append(
+                            violation(
+                                name,
+                                f"{rel}: binds ffi symbol {symbol}, which no ffi-thin header declares",
+                            )
+                        )
+
+            elif suffix in {".c", ".h"}:
+                code = strip_comments(text, "c")
+                for include in sorted(set(C_QUOTED_INCLUDE.findall(code))):
+                    base = pathlib.PurePosixPath(include).name
+                    if (path.parent / include).is_file() or base in own_headers:
+                        continue
+                    if name == "sdk/python":
+                        continue
+                    if "ffi-thin" in allowed_paths and base in {"mcbot.h", "mcbot_shm.h"}:
+                        continue
+                    if "ffi-thin" in include:
+                        continue
+                    findings.append(violation(name, f"{rel}: includes {include}, which this module may not use"))
+
+            elif suffix == ".py":
+                code = strip_comments(text, "python")
+                for from_module, plain in PY_IMPORT.findall(code):
+                    candidates: list[str] = []
+                    if from_module:
+                        candidates.append(from_module.split(".")[0])
+                    if plain:
+                        for piece in plain.split(","):
+                            piece = piece.strip()
+                            if piece:
+                                candidates.append(piece.split(".")[0].split(" ")[0])
+                    for candidate in candidates:
+                        if not candidate:
+                            continue
+                        owner = PY_MODULE_OWNER.get(candidate)
+                        if owner == name or candidate in allowed_python:
+                            continue
+                        if owner is not None:
+                            findings.append(
+                                violation(name, f"{rel}: imports Python module {candidate} from {owner}")
+                            )
+                        elif candidate not in STDLIB:
+                            findings.append(
+                                violation(name, f"{rel}: imports {candidate}, which is not in the Python standard library")
+                            )
+                if name == "sdk/python":
+                    for token in ("libmcbot", ".blood"):
+                        if token in text:
+                            findings.append(
+                                violation(name, f"{rel}: mentions {token}; the SDK may only use the ABI headers")
+                            )
+                    for mention in sorted(set(HEADER_MENTION.findall(text))):
+                        if pathlib.PurePosixPath(mention).name not in allowed_headers:
+                            findings.append(
+                                violation(
+                                    name,
+                                    f"{rel}: mentions {mention}; the SDK may use {sorted(allowed_headers)}",
+                                )
+                            )
+
+            if path.name == "package.blood":
+                for key, block in MANIFEST_LIST.findall(text):
+                    values = re.findall(r'"([^"]*)"', block)
+                    for value in values:
+                        if key == "libs":
+                            if value in allowed_libs:
+                                continue
+                            findings.append(
+                                violation(name, f"{rel}: links lib {value}, which the matrix does not allow here")
+                            )
+                            continue
+                        if key in {"c_sources", "include_dirs", "lib_dirs"}:
+                            if value.startswith("..") or pathlib.PurePosixPath(value).is_absolute():
+                                findings.append(
+                                    violation(name, f"{rel}: {key} entry {value} leaves the package")
+                                )
+                                continue
+                            if "ffi-thin" in value and "ffi-thin" not in allowed_paths:
+                                findings.append(
+                                    violation(name, f"{rel}: {key} entry {value} reaches ffi-thin")
+                                )
+                            continue
+                        if "ffi-thin" in value and "ffi-thin" not in allowed_paths:
+                            findings.append(violation(name, f"{rel}: {key} entry {value} reaches ffi-thin"))
+
+    return sorted(findings, key=lambda item: (item.module, item.message))
+
+
+def write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+
+def base_tree() -> dict[str, str]:
+    return {
+        "workspace.blood": 'Workspace {\n    members: ["packages/mc_proto"]\n    toolchain: "0.0.19"\n}\n',
+        "ffi-thin/include/mcbot.h": "#define MCBOT_ABI_VERSION 1\nuint32_t mcbot_abi_version(void);\n",
+        "ffi-thin/include/mcbot_shm.h": "#define MCBOT_SHM_ABI_VERSION 1\nuint64_t mcbot_shm_create(uint64_t id, uint64_t slots);\n",
+        "ffi-thin/src/mcbot_shm.c": '#include "mcbot_shm.h"\n#include "mcbot.h"\n',
+        "packages/mc_proto/package.blood": 'Package {\n    name: "mc_proto"\n    version: "0.1.0"\n    src: "src"\n}\n',
+        "packages/mc_proto/src/mc_proto.blood": "namespace mc_proto\n\npub fn abi() -> u32 {\n    1u32\n}\n",
+        "packages/mc_core/package.blood": 'Package {\n    name: "mc_core"\n    version: "0.1.0"\n    src: "src"\n}\n',
+        "packages/mc_core/src/mc_core.blood": (
+            "namespace mc_core\n\n"
+            "extern service Shm {\n"
+            '    fn create(id: u64, slots: u64) -> u64 = "mcbot_shm_create";\n'
+            '    fn abi_version() -> u32 = "mcbot_abi_version";\n'
+            "}\n\n"
+            "pub fn abi() -> u32 needs { Shm } {\n    Shm.abi_version()\n}\n\n"
+            "pub fn proto_abi() -> u32 {\n    mc_proto.abi()\n}\n"
+        ),
+        "packages/mc_mcp/package.blood": 'Package {\n    name: "mc_mcp"\n    version: "0.1.0"\n    src: "src"\n}\n',
+        "packages/mc_mcp/src/mc_mcp.blood": "namespace mc_mcp\n\npub fn core() -> str {\n    std.json.encode(1u64)\n}\n",
+        "packages/mc_render/package.blood": 'Package {\n    name: "mc_render"\n    version: "0.1.0"\n    src: "src"\n}\n',
+        "packages/mc_render/src/mc_render.blood": "namespace mc_render\n\npub fn label() -> str {\n    \"hello\"\n}\n",
+        "packages/mc_cli/package.blood": 'Package {\n    name: "mc_cli"\n    version: "0.1.0"\n    src: "src"\n}\n',
+        "packages/mc_cli/src/mc_cli.blood": "namespace mc_cli\n\npub fn main() {\n    let text = mc_mcp.core()\n    let _rendered = mc_render.label()\n}\n",
+        "tests/integration/src/mc_integration.blood": "namespace mc_integration\n\npub fn smoke() -> u32 {\n    mc_proto.abi()\n}\n",
+        "sdk/python/src/mcbot_sdk/__init__.py": (
+            '"""Phase 0 SDK skeleton: the ABI contract only."""\n\n'
+            'ABI_HEADER = "ffi-thin/include/mcbot.h"\n'
+            'SHM_HEADER = "ffi-thin/include/mcbot_shm.h"\n'
+            "ABI_VERSION = 1\n"
+        ),
+        "tools/codegen/codegen/__init__.py": '"""Frame generator."""\n\nimport json\nimport pathlib\n',
+    }
+
+
+def self_test() -> int:
+    if SCRATCH.exists():
+        shutil.rmtree(SCRATCH)
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    failures: list[str] = []
+    cases: list[str] = []
+
+    base = SCRATCH / "clean"
+    write_tree(base, base_tree())
+    clean = scan(base)
+    if clean:
+        failures.append(f"the allowed tree was rejected: {clean[0].module}: {clean[0].message}")
+
+    def expect(label: str, files: dict[str, str], needle: str) -> None:
+        cases.append(label)
+        case_root = SCRATCH / re.sub(r"[^a-z0-9]+", "_", label.lower())
+        write_tree(case_root, base_tree())
+        write_tree(case_root, files)
+        found = scan(case_root)
+        if not any(needle in item.message for item in found):
+            rendered = "; ".join(f"{item.module}: {item.message}" for item in found) or "no violation"
+            failures.append(f"{label} was accepted ({rendered})")
+
+    expect(
+        "ffi-thin cannot hold Blood logic",
+        {"ffi-thin/src/leak.blood": "namespace leak\n\npub fn poke() -> u32 {\n    1u32\n}\n"},
+        "ffi-thin holds C and headers only",
+    )
+    expect(
+        "ffi-thin cannot include a header from outside itself",
+        {"ffi-thin/src/leak.c": '#include "mcbot_secret.h"\n'},
+        "which this module may not use",
+    )
+    expect(
+        "mc_proto cannot reach mc_core",
+        {"packages/mc_proto/src/leak.blood": "namespace mc_proto\n\npub fn leak() -> u32 {\n    mc_core.abi()\n}\n"},
+        "references mc_core.*",
+    )
+    expect(
+        "mc_core cannot reach mc_mcp",
+        {"packages/mc_core/src/leak.blood": "namespace mc_core\n\npub fn leak() -> str {\n    mc_mcp.core()\n}\n"},
+        "references mc_mcp.*",
+    )
+    expect(
+        "mc_mcp cannot reach mc_cli",
+        {"packages/mc_mcp/src/leak.blood": "namespace mc_mcp\n\npub fn leak() -> u32 {\n    let a = mc_cli.main()\n    1u32\n}\n"},
+        "references mc_cli.*",
+    )
+    expect(
+        "mc_render cannot reach mc_mcp",
+        {"packages/mc_render/src/leak.blood": "namespace mc_render\n\npub fn leak() -> str {\n    mc_mcp.core()\n}\n"},
+        "references mc_mcp.*",
+    )
+    expect(
+        "mc_cli cannot import the SDK",
+        {"packages/mc_cli/src/leak.py": "import mcbot_sdk\n"},
+        "imports Python module mcbot_sdk",
+    )
+    expect(
+        "the SDK cannot use libmcbot",
+        {"sdk/python/src/mcbot_sdk/leak.py": 'LIB = "libmcbot"\n'},
+        "mentions libmcbot",
+    )
+    expect(
+        "the SDK cannot include a non-ABI header",
+        {"sdk/python/src/mcbot_sdk/leak.py": '#include "mcbot_internal.h"\n'},
+        "the SDK may use",
+    )
+    expect(
+        "tools/codegen cannot import a third-party module",
+        {"tools/codegen/codegen/leak.py": "import requests\n"},
+        "not in the Python standard library",
+    )
+    expect(
+        "a Blood package cannot link an unknown library",
+        {
+            "packages/mc_core/package.blood": (
+                'Package {\n    name: "mc_core"\n    version: "0.1.0"\n    src: "src"\n'
+                '    ffi: Ffi {\n        symbols: ["mcbot_*"]\n'
+                '        common: Link {\n            libs: ["mcssl"]\n            lib_dirs: ["../../build"]\n        }\n    }\n}\n'
+            )
+        },
+        "links lib mcssl",
+    )
+    expect(
+        "a bound ffi symbol must exist in the headers",
+        {
+            "packages/mc_core/src/leak.blood": (
+                "namespace mc_core\n\nextern service Ghost {\n"
+                '    fn ghost() -> u32 = "mcbot_not_declared";\n}\n'
+            )
+        },
+        "which no ffi-thin header declares",
+    )
+
+    shutil.rmtree(SCRATCH, ignore_errors=True)
+    if failures:
+        for failure in failures:
+            print(f"  selftest FAIL: {failure}", file=sys.stderr)
+        print(f"dep-matrix: {len(failures)} self-test case(s) failed", file=sys.stderr)
+        return 1
+    print(f"dep-matrix: self-test ok (allowed tree passes, {len(cases)} forbidden directions rejected)")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return self_test()
+
+    findings = scan(ROOT)
+    if findings:
+        print("dep-matrix: refused", file=sys.stderr)
+        for item in findings:
+            print(f"  - [{item.module}] {item.message}", file=sys.stderr)
+        return 1
+    modules = len(module_table())
+    print(f"dep-matrix: {modules} modules respect the one-way matrix")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

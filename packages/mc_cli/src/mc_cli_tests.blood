@@ -1,0 +1,5 @@
+namespace mc_cli
+
+test "the reported version matches the package version" {
+    assert VERSION == "0.1.0"
+}

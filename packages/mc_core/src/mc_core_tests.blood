@@ -1,0 +1,49 @@
+namespace mc_core
+
+test "ffi-thin reports its ABI version" {
+    provide { HostAbi } {
+        assert abi() == 1u32
+    }
+}
+
+test "frames pack and unpack without loss" {
+    let frame = mc_proto.hello(0x0000FFFFFFFFFFFFu64)
+    let word = pack_frame(frame)
+    assert frame_kind(word) == mc_proto.FRAME_HELLO_ID
+    assert frame_payload(word) == 0x0000FFFFFFFFFFFFu64
+}
+
+test "a frame survives a real shared memory ring" {
+    provide { Shm } {
+        let before = live_rings()
+        let ring = create_ring(1u64, 8u64)
+        assert ring != 0u64
+        assert capacity(ring) == 8u64
+        assert live_rings() == before + 1u64
+        assert send_frame(ring, mc_proto.hello(41u64)) == SHM_OK
+        assert send_frame(ring, mc_proto.goodbye(2u32)) == SHM_OK
+        assert receive_kind(ring) == mc_proto.FRAME_HELLO_ID
+        assert receive_kind(ring) == mc_proto.FRAME_GOODBYE_ID
+        assert destroy_ring(ring) == SHM_OK
+        assert live_rings() == before
+    }
+}
+
+test "a full ring refuses the next frame" {
+    provide { Shm } {
+        let ring = create_ring(2u64, 1u64)
+        assert ring != 0u64
+        assert push_word(ring, 1u64) == SHM_OK
+        assert push_word(ring, 2u64) == SHM_FULL
+        assert pop_word(ring) == 1u64
+        assert push_word(ring, 3u64) == SHM_OK
+        assert pop_word(ring) == 3u64
+        assert destroy_ring(ring) == SHM_OK
+    }
+}
+
+test "the self-check drives the whole ffi chain" {
+    provide { Shm, HostAbi } {
+        assert self_check() == 0
+    }
+}

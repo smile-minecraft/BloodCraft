@@ -1,0 +1,63 @@
+namespace mc_mcp
+
+/// Phase 0 ships the JSON-RPC envelope only; the MCP method table and the
+/// transport arrive with the CLI in a later phase. This placeholder envelope
+/// is replaced by Blood's jsonrpc package when the server is implemented.
+@derive(std.Json)
+pub struct Request {
+    pub jsonrpc: str
+    pub id: u64
+    pub method: str
+}
+
+@derive(std.Json)
+pub struct Response {
+    pub jsonrpc: str
+    pub id: u64
+    pub result: str
+}
+
+/// JSON-RPC version string every envelope carries.
+pub fn protocol() -> str {
+    "2.0"
+}
+
+/// The initialize envelope an MCP client sends first.
+pub fn initialize_request(id: u64) -> str {
+    std.json.encode(Request { jsonrpc: protocol(), id: id, method: "initialize" })
+}
+
+/// Pairs a request id with the payload of a successful call.
+pub fn result_response(id: u64, move result: str) -> str {
+    std.json.encode(Response { jsonrpc: protocol(), id: id, result: result })
+}
+
+/// Reads back the method name of an envelope produced by this module.
+pub fn method_of(text: str) -> str fails { std.json.Bad } {
+    let request = std.json.decode<Request>(text)?
+    request.method
+}
+
+/// Reads back the id of a response produced by this module.
+pub fn response_id_of(text: str) -> u64 fails { std.json.Bad } {
+    let response = std.json.decode<Response>(text)?
+    response.id
+}
+
+/// Reads back the result payload of a response produced by this module.
+pub fn result_of(text: str) -> str fails { std.json.Bad } {
+    let response = std.json.decode<Response>(text)?
+    response.result
+}
+
+/// Reads back the id of an envelope produced by this module.
+pub fn id_of(text: str) -> u64 fails { std.json.Bad } {
+    let request = std.json.decode<Request>(text)?
+    request.id
+}
+
+/// One MCP tool descriptor, kept next to the envelope so the shape stays in
+/// one file while the transport is still missing.
+pub fn tool_names() -> [str; 2] {
+    ["mcbot.version", "mcbot.self_check"]
+}

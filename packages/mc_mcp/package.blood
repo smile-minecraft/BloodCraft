@@ -1,0 +1,6 @@
+Package {
+    name: "mc_mcp"
+    version: "0.1.0"
+    src: "src"
+    deps: [Dep { name: "mc_core", allow_ffi: true }]
+}

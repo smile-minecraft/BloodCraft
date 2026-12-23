@@ -1,0 +1,40 @@
+namespace mc_proto
+
+/// The one place where a phase 0 frame is described. The ids themselves come
+/// from tools/codegen (src/generated.blood), so the wire table and this struct
+/// cannot drift apart.
+@derive(Copy)
+pub struct Frame {
+    pub kind: u16
+    pub payload: u64
+}
+
+/// Wire ABI revision the generated table was produced for.
+pub fn abi() -> u32 {
+    mc_proto.FRAME_ABI
+}
+
+/// How many frames the generated table describes.
+pub fn frame_count() -> u32 {
+    mc_proto.FRAME_COUNT
+}
+
+/// Size of the fixed header every phase 0 frame carries.
+pub fn header_bytes() -> u32 {
+    10u32
+}
+
+/// A hello frame announcing this client's ABI.
+pub fn hello(capabilities: u64) -> Frame {
+    Frame { kind: mc_proto.FRAME_HELLO_ID, payload: capabilities }
+}
+
+/// A goodbye frame carrying the reason code the caller picked.
+pub fn goodbye(reason: u32) -> Frame {
+    Frame { kind: mc_proto.FRAME_GOODBYE_ID, payload: reason.to_u64() }
+}
+
+/// True when the frame kind is one the generated table knows about.
+pub fn is_known(frame: Frame) -> bool {
+    frame.kind >= mc_proto.FRAME_HELLO_ID && frame.kind <= mc_proto.FRAME_GOODBYE_ID
+}

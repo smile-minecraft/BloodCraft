@@ -1,0 +1,39 @@
+// GENERATED FILE - DO NOT EDIT.
+//
+// Produced by tools/codegen (Python standard library only) from
+// tools/codegen/spec/frames.json. Regenerate with 'make codegen';
+// 'make codegen-check' fails when this file drifts from the spec.
+//
+// spec sha256: c6bc953b8a77456f10b246f228a4c3bbdec6a9398f1401133e92ef7176b75c02
+
+namespace mc_proto
+
+/// Wire ABI revision described by the frame spec.
+pub const FRAME_ABI: u32 = 1u32
+
+/// Number of frames described by the frame spec.
+pub const FRAME_COUNT: u32 = 4u32
+
+/// client announces its wire ABI and capability bits
+pub const FRAME_HELLO_ID: u16 = 1u16
+pub const FRAME_HELLO_FIELDS: u32 = 2u32
+pub const FRAME_HELLO_ABI_OFFSET: u32 = 0u32
+pub const FRAME_HELLO_CAPABILITIES_OFFSET: u32 = 4u32
+
+/// host publishes one observation snapshot
+pub const FRAME_OBSERVATION_ID: u16 = 2u16
+pub const FRAME_OBSERVATION_FIELDS: u32 = 2u32
+pub const FRAME_OBSERVATION_TICK_OFFSET: u32 = 0u32
+pub const FRAME_OBSERVATION_RING_OFFSET: u32 = 8u32
+
+/// controller submits one action for the next tick
+pub const FRAME_ACTION_ID: u16 = 3u16
+pub const FRAME_ACTION_FIELDS: u32 = 3u32
+pub const FRAME_ACTION_TICK_OFFSET: u32 = 0u32
+pub const FRAME_ACTION_VERB_OFFSET: u32 = 8u32
+pub const FRAME_ACTION_OPERAND_OFFSET: u32 = 12u32
+
+/// either side closes the session
+pub const FRAME_GOODBYE_ID: u16 = 4u16
+pub const FRAME_GOODBYE_FIELDS: u32 = 1u32
+pub const FRAME_GOODBYE_REASON_OFFSET: u32 = 0u32

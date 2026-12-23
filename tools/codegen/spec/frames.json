@@ -1,0 +1,41 @@
+{
+  "abi": 1,
+  "frames": [
+    {
+      "name": "hello",
+      "id": 1,
+      "summary": "client announces its wire ABI and capability bits",
+      "fields": [
+        { "name": "abi", "type": "u32" },
+        { "name": "capabilities", "type": "u64" }
+      ]
+    },
+    {
+      "name": "observation",
+      "id": 2,
+      "summary": "host publishes one observation snapshot",
+      "fields": [
+        { "name": "tick", "type": "u64" },
+        { "name": "ring", "type": "u64" }
+      ]
+    },
+    {
+      "name": "action",
+      "id": 3,
+      "summary": "controller submits one action for the next tick",
+      "fields": [
+        { "name": "tick", "type": "u64" },
+        { "name": "verb", "type": "u32" },
+        { "name": "operand", "type": "u64" }
+      ]
+    },
+    {
+      "name": "goodbye",
+      "id": 4,
+      "summary": "either side closes the session",
+      "fields": [
+        { "name": "reason", "type": "u32" }
+      ]
+    }
+  ]
+}

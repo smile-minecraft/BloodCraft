@@ -1,0 +1,4 @@
+Workspace {
+    members: ["packages/mc_proto", "packages/mc_core", "packages/mc_mcp", "packages/mc_render", "packages/mc_cli", "tests/integration"]
+    toolchain: "0.0.19"
+}

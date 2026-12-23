@@ -9,6 +9,8 @@
 
 # Blood local build store and caches
 .blood/
+# ffi-thin archives copied next to the packages that link them
+packages/*/native/
 
 # C / Rust / native build outputs
 /build/

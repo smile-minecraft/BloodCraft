@@ -1,0 +1,137 @@
+# BloodCraft monorepo entry point (Phase 0).
+#
+# Everything runs through this file so that no cache, store or scratch file
+# leaves the checkout: BLOOD_CACHE_DIR, TMPDIR and every build output point at
+# directories inside the worktree, and the compiler keeps one store per
+# workspace root (./.blood), which is already inside it.
+#
+#   make verify          every Phase 0 gate (scripts/verify.sh execs this)
+#   make toolchain       the toolchain pin and ABI lock check (+ self-test)
+#   make codegen         regenerate packages/mc_proto/src/generated.blood
+#   make blood-check     blood check the whole workspace
+#   make blood-test      run the Blood tests of every workspace member
+#   make build           build build/bin/mcbot
+#   make smoke           run the built binary's --version and --self-check
+#   make clean           drop build outputs, scratch space and the local cache
+
+SHELL := /bin/sh
+
+ROOT := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+
+# Toolchain: override any of these from the environment.
+BLOOD ?= $(HOME)/.blood/default/blood
+PYTHON ?= python3
+CC ?= clang
+
+# All caches and temporaries stay inside the checkout.
+export BLOOD_CACHE_DIR := $(ROOT)/.tmp/blood-cache
+export BLOOD_CACHE_MAX_GB := 4
+export TMPDIR := $(ROOT)/.tmp/tmp
+export PYTHONPATH := $(ROOT)/tools/codegen:$(ROOT)/sdk/python/src
+export PYTHONDONTWRITEBYTECODE := 1
+
+# The gate scripts read the same toolchain the recipes use.
+export BLOOD PYTHON CC
+
+BUILD := $(ROOT)/build
+BIN := $(BUILD)/bin
+MCBOT := $(BIN)/mcbot
+
+UNAME_S := $(shell uname -s)
+MACOSX_DEPLOYMENT_TARGET ?= 15.0
+CFLAGS ?= -std=c11 -O2 -g
+ifeq ($(UNAME_S),Darwin)
+MCBOT_CFLAGS ?= -Wall -Wextra -Werror -fPIC -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
+else
+MCBOT_CFLAGS ?= -Wall -Wextra -Werror -fPIC
+endif
+export MCBOT_CFLAGS MACOSX_DEPLOYMENT_TARGET
+
+.PHONY: all verify dirs toolchain ffi-thin-lib codegen codegen-check unittest \
+        c-warnings dep-matrix blood-check blood-warnings blood-test build smoke \
+        incremental clean
+
+all: verify
+
+verify: dirs toolchain codegen codegen-check unittest c-warnings dep-matrix \
+        blood-check blood-warnings blood-test ffi-thin-lib build smoke incremental
+	@printf '\nverify: every Phase 0 gate passed\n'
+
+dirs:
+	@mkdir -p $(BIN) $(BLOOD_CACHE_DIR) $(TMPDIR)
+
+# --- toolchain pin -----------------------------------------------------------
+toolchain: dirs
+	@$(PYTHON) scripts/check-toolchain-lock.py
+	@$(PYTHON) scripts/check-toolchain-lock.py --self-test
+
+# --- ffi-thin static library ------------------------------------------------
+# Blood only links libraries that live inside the package that declares the
+# ffi block, so the archive is published into each such package's native/
+# directory (gitignored). The C sources and headers stay in ffi-thin/.
+FFI_LINK_PACKAGES := packages/mc_core packages/mc_cli
+FFI_THIN_LIB := $(BUILD)/ffi-thin/libmcbot.a
+FFI_THIN_SRC := $(wildcard $(ROOT)/ffi-thin/src/*.c)
+FFI_THIN_OBJ := $(patsubst $(ROOT)/ffi-thin/src/%.c,$(BUILD)/ffi-thin/obj/%.o,$(FFI_THIN_SRC))
+
+ffi-thin-lib: $(FFI_THIN_LIB)
+
+$(FFI_THIN_LIB): $(FFI_THIN_OBJ)
+	@rm -f $@
+	@ar rcs $@ $(FFI_THIN_OBJ)
+	@for pkg in $(FFI_LINK_PACKAGES); do \
+		mkdir -p $(ROOT)/$$pkg/native && cp $@ $(ROOT)/$$pkg/native/libmcbot.a; \
+	done
+	@printf 'ffi-thin: %s -> %s/native/libmcbot.a\n' "$(FFI_THIN_LIB)" "$(FFI_LINK_PACKAGES)"
+
+$(BUILD)/ffi-thin/obj/%.o: $(ROOT)/ffi-thin/src/%.c | dirs
+	@mkdir -p $(dir $@)
+	@$(CC) $(CFLAGS) $(MCBOT_CFLAGS) -I$(ROOT)/ffi-thin/include -c $< -o $@
+
+# --- codegen -----------------------------------------------------------------
+codegen: dirs
+	@$(PYTHON) -m codegen --out packages/mc_proto/src/generated.blood
+
+codegen-check:
+	@$(PYTHON) -m codegen --check
+
+# --- Python unit tests (frame generator + SDK ABI contract) ------------------
+unittest:
+	@$(PYTHON) -m unittest discover -s tools/codegen/tests -t tools/codegen/tests
+	@$(PYTHON) -m unittest discover -s sdk/python/tests -t sdk/python/tests
+
+# --- zero-warning gates ------------------------------------------------------
+c-warnings: dirs
+	@$(PYTHON) scripts/check-c-warnings.py --self-test
+	@$(PYTHON) scripts/check-c-warnings.py
+
+blood-warnings: dirs
+	@$(PYTHON) scripts/check-blood-warnings.py --self-test
+	@$(PYTHON) scripts/check-blood-warnings.py
+
+# --- one-way dependency matrix ----------------------------------------------
+dep-matrix:
+	@$(PYTHON) scripts/check-dep-matrix.py --self-test
+	@$(PYTHON) scripts/check-dep-matrix.py
+
+# --- Blood: check, test, build ---------------------------------------------
+blood-check: dirs
+	@$(BLOOD) check
+
+blood-test:
+	@$(BLOOD) test
+
+build: dirs ffi-thin-lib
+	@$(BLOOD) build mc_cli.main -o $(MCBOT)
+
+smoke: build
+	@$(MCBOT) --version
+	@$(MCBOT) --self-check
+
+# --- incrementality ---------------------------------------------------------
+incremental:
+	@$(PYTHON) scripts/check-incremental.py
+
+clean:
+	@rm -rf $(BUILD) $(ROOT)/.tmp
+	@printf 'clean: removed build outputs and the local scratch/cache space\n'

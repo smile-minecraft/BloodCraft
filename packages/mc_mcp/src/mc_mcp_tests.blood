@@ -1,0 +1,19 @@
+namespace mc_mcp
+
+test "initialize envelopes round trip through std.json" {
+    let text = initialize_request(7u64)
+    assert method_of(text)? == "initialize"
+    assert id_of(text)? == 7u64
+}
+
+test "responses keep their id and payload" {
+    let text = result_response(3u64, "ok")
+    assert response_id_of(text)? == 3u64
+    assert result_of(text)? == "ok"
+}
+
+test "the tool table stays declared" {
+    let names = tool_names()
+    assert names[0] == "mcbot.version"
+    assert names[1] == "mcbot.self_check"
+}

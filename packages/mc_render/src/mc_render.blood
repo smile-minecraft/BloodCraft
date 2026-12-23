@@ -1,0 +1,24 @@
+namespace mc_render
+
+/// Rendering only ever reads a packed frame word; it never owns a session,
+/// which is what keeps the mc_core -> mc_render direction empty.
+pub fn frame_label(word: u64) -> str {
+    let kind = mc_core.frame_kind(word)
+    if kind == mc_core.hello_kind() {
+        "hello"
+    } else if kind == mc_core.observation_kind() {
+        "observation"
+    } else if kind == mc_core.action_kind() {
+        "action"
+    } else if kind == mc_core.goodbye_kind() {
+        "goodbye"
+    } else {
+        "unknown"
+    }
+}
+
+/// One line of the phase 0 text view of a session.
+pub fn describe_frame(word: u64) -> str {
+    let payload = mc_core.frame_payload(word)
+    "${frame_label(word)} #$payload"
+}
