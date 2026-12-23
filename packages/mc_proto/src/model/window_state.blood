@@ -1,0 +1,152 @@
+namespace mc_proto
+
+/// Sentinel in last_click_id until the client has sent its first click.
+pub const NO_CLICK: u8 = 3u8
+pub const WINDOW_STATE_ID_MOD: u8 = 3u8
+pub const WINDOW_ITEM_VALUES: u8 = 2u8
+
+/// Finite state of the client-side window synchronisation rules:
+/// the client never invents a state id, it echoes the last server-provided
+/// id on clicks, and every server full or single-slot update is authoritative
+/// (it replaces the state id and clears any optimistic local slot display).
+@derive(Copy, Eq, Hash)
+pub struct WindowState {
+    pub state_id: u8
+    pub echo_id: u8
+    pub auth_a: u8
+    pub auth_b: u8
+    pub vis_a: u8
+    pub vis_b: u8
+    pub pending: bool
+    pub last_click_id: u8
+}
+
+pub fn window_initial() -> WindowState {
+    WindowState {
+        state_id: 0u8
+        echo_id: 0u8
+        auth_a: 0u8
+        auth_b: 0u8
+        vis_a: 0u8
+        vis_b: 0u8
+        pending: false
+        last_click_id: NO_CLICK
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum WindowAction {
+    ServerFull { state_id: u8, a: u8, b: u8 }
+    ServerSlot { state_id: u8, slot: u8, item: u8 }
+    ClientPredict { slot: u8, item: u8 }
+    ClientClick
+}
+
+@derive(Copy, Eq)
+pub enum WindowFault {
+    None
+    ClickIncrementsEcho
+    FullUpdateKeepsEcho
+    SlotUpdateKeepsPrediction
+}
+
+pub fn window_step(state: WindowState, action: WindowAction) -> Option<WindowState> {
+    window_step_with(state, action, WindowFault.None)
+}
+
+pub fn window_step_with(state: WindowState, action: WindowAction, fault: WindowFault) -> Option<WindowState> {
+    match action {
+        .ServerFull { state_id, a, b } => if state_id >= WINDOW_STATE_ID_MOD || a >= WINDOW_ITEM_VALUES || b >= WINDOW_ITEM_VALUES {
+            Option.None
+        } else {
+            let next = state
+            next.state_id = state_id
+            if fault != WindowFault.FullUpdateKeepsEcho {
+                next.echo_id = state_id
+            }
+            next.auth_a = a
+            next.auth_b = b
+            next.vis_a = a
+            next.vis_b = b
+            next.pending = false
+            Option.Some(next)
+        },
+        .ServerSlot { state_id, slot, item } => if state_id >= WINDOW_STATE_ID_MOD || slot > 1u8 || item >= WINDOW_ITEM_VALUES {
+            Option.None
+        } else {
+            let next = state
+            next.state_id = state_id
+            next.echo_id = state_id
+            if slot == 0u8 {
+                next.auth_a = item
+                if fault != WindowFault.SlotUpdateKeepsPrediction {
+                    next.vis_a = item
+                }
+            } else {
+                next.auth_b = item
+                if fault != WindowFault.SlotUpdateKeepsPrediction {
+                    next.vis_b = item
+                }
+            }
+            next.pending = false
+            Option.Some(next)
+        },
+        .ClientPredict { slot, item } => if slot > 1u8 || item >= WINDOW_ITEM_VALUES {
+            Option.None
+        } else {
+            let next = state
+            if slot == 0u8 {
+                next.vis_a = item
+            } else {
+                next.vis_b = item
+            }
+            next.pending = true
+            Option.Some(next)
+        },
+        .ClientClick => {
+            let next = state
+            next.last_click_id = state.echo_id
+            if fault == WindowFault.ClickIncrementsEcho {
+                next.echo_id = (state.echo_id + 1u8) % WINDOW_STATE_ID_MOD
+            }
+            Option.Some(next)
+        },
+    }
+}
+
+pub fn window_actions(state: WindowState) -> Vec<WindowAction> {
+    let out = Vec.new<WindowAction>()
+    for id in 0u8..WINDOW_STATE_ID_MOD {
+        for a in 0u8..WINDOW_ITEM_VALUES {
+            for b in 0u8..WINDOW_ITEM_VALUES {
+                out.push(.ServerFull { state_id: id, a: a, b: b })
+                out.push(.ServerSlot { state_id: id, slot: 0u8, item: a })
+                out.push(.ServerSlot { state_id: id, slot: 1u8, item: b })
+            }
+        }
+    }
+    for slot in 0u8..2u8 {
+        for item in 0u8..WINDOW_ITEM_VALUES {
+            out.push(.ClientPredict { slot: slot, item: item })
+        }
+    }
+    out.push(.ClientClick)
+    out
+}
+
+@derive(Copy, Eq, Hash)
+pub enum WindowInvariant {
+    EchoMatchesLastServerStateId
+    VisibleSlotMatchesAuthorityWithoutPrediction
+}
+
+pub fn window_violations(state: WindowState) -> Vec<WindowInvariant> {
+    let out = Vec.new<WindowInvariant>()
+    if state.echo_id != state.state_id {
+        out.push(.EchoMatchesLastServerStateId)
+    }
+    if !state.pending && (state.vis_a != state.auth_a || state.vis_b != state.auth_b) {
+        out.push(.VisibleSlotMatchesAuthorityWithoutPrediction)
+    }
+    out
+}

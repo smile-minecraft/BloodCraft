@@ -1,0 +1,176 @@
+namespace mc_proto
+
+/// Outcome of trying to hand bytes to the transport.
+@derive(Copy, Eq)
+pub enum WireSend {
+    Sent
+    Closed
+    Failed
+}
+
+/// Outcome of one bounded receive attempt.
+@derive(Copy, Eq)
+pub enum WireRecv {
+    Data
+    Timeout
+    Closed
+    Failed
+}
+
+/// A byte transport endpoint.  Memory is the deterministic test transport;
+/// Tcp is the real std.sys.Net implementation used by offline login.
+pub enum WireLink {
+    Memory { tx: std.sync.Sink<Vec<u8>>, rx: std.sync.Receiver<Vec<u8>> }
+    Tcp { fd: std.os.Fd }
+}
+
+pub service Wire {
+    fn send(link: WireLink, bytes: [u8]) -> WireSend;
+    fn recv(link: WireLink, timeout_ns: u64, mut into: Vec<u8>) -> WireRecv;
+    fn close(move link: WireLink) -> ();
+}
+
+pub layer Wire.Memory: Wire {
+    fn send(link: WireLink, bytes: [u8]) -> WireSend {
+        match link {
+            .Memory { tx, .. } => {
+                let item = Vec.new<u8>()
+                item.push_bytes(bytes)
+                match std.sync.Sink.send(tx, item) {
+                    std.Result.Ok(_) => WireSend.Sent,
+                    std.Result.Err(_) => WireSend.Closed,
+                }
+            },
+            _ => WireSend.Failed,
+        }
+    }
+    fn recv(link: WireLink, timeout_ns: u64, mut into: Vec<u8>) -> WireRecv {
+        match link {
+            .Memory { rx, .. } => match std.sync.Receiver.recv_timeout(rx, timeout_ns) {
+                std.Result.Ok(bytes) => {
+                    into.push_bytes(bytes.slice(0u64, bytes.len()))
+                    WireRecv.Data
+                },
+                std.Result.Err(err) => match err {
+                    std.sync.RecvTimeoutError.Timeout => WireRecv.Timeout,
+                    std.sync.RecvTimeoutError.Closed => WireRecv.Closed,
+                },
+            },
+            _ => WireRecv.Failed,
+        }
+    }
+    fn close(move link: WireLink) -> () {
+        match link {
+            .Memory { tx, rx } => {
+                std.sync.Sink.close(tx)
+                std.sync.Sink.release(move tx)
+                std.sync.Receiver.release(move rx)
+            },
+            // The memory layer never owns a TCP endpoint: the Tcp layer owns
+            // the fd close path.  Consume the handle so the value stays linear
+            // without pulling an OS capability into the pure test layer.
+            .Tcp { fd } => {
+                let raw = std.os.into_raw(move fd)
+                let _leaked = raw
+            },
+        }
+    }
+}
+
+pub layer Wire.Tcp: Wire needs { std.sys.Net, std.sys.Clock } {
+    fn send(link: WireLink, bytes: [u8]) -> WireSend {
+        match link {
+            .Tcp { fd } => {
+                try {
+                    std.sys.Net.send(fd, bytes)?
+                    WireSend.Sent
+                } catch {
+                    std.sys.IoError { .. } => WireSend.Failed
+                }
+            },
+            _ => WireSend.Failed,
+        }
+    }
+    fn recv(link: WireLink, timeout_ns: u64, mut into: Vec<u8>) -> WireRecv {
+        match link {
+            .Tcp { fd } => {
+                let start = std.sys.Clock.now()
+                loop {
+                    let buf = std.bytes.Bytes.with_capacity(65536u64)
+                    let step = try {
+                        let n = std.sys.Net.recv_upto(fd, mut buf, 65536u64)?
+                        TcpRecvStep.Got(n)
+                    } catch {
+                        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => TcpRecvStep.WouldBlock,
+                        std.sys.IoError { .. } => TcpRecvStep.Failed,
+                    }
+                    let chunk = std.bytes.Bytes.into_vec(move buf)
+                    match step {
+                        .Got(0u64) => return WireRecv.Closed,
+                        .Got(n) => {
+                            into.push_bytes(chunk.slice(0u64, n))
+                            return WireRecv.Data
+                        },
+                        .WouldBlock => (),
+                        .Failed => return WireRecv.Failed,
+                    }
+                    let now = std.sys.Clock.now()
+                    let elapsed = now - start
+                    if elapsed >= timeout_ns { return WireRecv.Timeout }
+                    let remaining = timeout_ns - elapsed
+                    let slice = if remaining < 1_000_000u64 { remaining } else { 1_000_000u64 }
+                    std.sys.Clock.sleep(std.time.nanos(slice))
+                }
+            },
+            _ => WireRecv.Failed,
+        }
+    }
+    fn close(move link: WireLink) -> () {
+        match link {
+            .Tcp { fd } => std.sys.Net.close_quiet(move fd),
+            .Memory { tx, rx } => {
+                std.sync.Sink.close(tx)
+                std.sync.Sink.release(move tx)
+                std.sync.Receiver.release(move rx)
+            },
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TcpRecvStep {
+    Got(u64)
+    WouldBlock
+    Failed
+}
+
+/// Owning handles for the two unbounded channels behind a memory pair.  The
+/// channels must stay alive while either endpoint is used, so `memory_pair`
+/// hands them to the caller and `release_memory` consumes them once both
+/// endpoints are closed.
+pub struct MemoryChannels {
+    c2s: std.sync.Channel<Vec<u8>>
+    s2c: std.sync.Channel<Vec<u8>>
+}
+
+/// Two connected in-memory endpoints plus the channel keepalive: `.0` is the
+/// client end, `.1` the server end.  Each direction has exactly one producer
+/// handle, so closing one end is observable as `Closed` on its peer.
+pub fn memory_pair() -> (WireLink, WireLink, MemoryChannels) {
+    let c2s = std.sync.Channel.unbounded<Vec<u8>>()
+    let s2c = std.sync.Channel.unbounded<Vec<u8>>()
+    let c2s_tx = std.sync.Channel.sink(c2s)
+    let s2c_tx = std.sync.Channel.sink(s2c)
+    let client_rx = std.sync.Channel.with_receiver(s2c, { r => std.sync.Receiver.share(r) })
+    let server_rx = std.sync.Channel.with_receiver(c2s, { r => std.sync.Receiver.share(r) })
+    let client = WireLink.Memory { tx: c2s_tx, rx: client_rx }
+    let server = WireLink.Memory { tx: s2c_tx, rx: server_rx }
+    (client, server, MemoryChannels { c2s: c2s, s2c: s2c })
+}
+
+/// Releases the two memory-pair channels.  Call after closing both endpoints.
+pub fn release_memory(move keep: MemoryChannels) -> () {
+    let MemoryChannels { c2s, s2c } = keep
+    std.sync.Channel.release(move c2s)
+    std.sync.Channel.release(move s2c)
+}

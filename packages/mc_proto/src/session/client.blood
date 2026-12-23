@@ -1,0 +1,488 @@
+namespace mc_proto
+
+@derive(Copy, Eq)
+pub enum SessionError {
+    BadHost
+    ConnectFailed
+    Transport
+    Protocol
+    IllegalTransition
+    HeartbeatTimeout
+    ConnectionClosed
+    Disconnected
+    EncryptionUnsupported
+    Cancelled
+}
+
+@derive(Copy, Eq)
+pub struct SessionReport {
+    pub final_phase: Phase
+    pub compression_on: bool
+    pub frames_sent: u64
+    pub frames_received: u64
+    pub keep_alives_answered: u64
+    pub pings_answered: u64
+    pub resource_packs_answered: u64
+    pub teleports_confirmed: u64
+}
+
+@derive(Copy, Eq)
+priv struct RuntimeState {
+    model: SessionState
+    comp: CompressionMode
+    sent: u64
+    received: u64
+    keep_alives: u64
+    pings: u64
+    resource_packs: u64
+    teleports: u64
+}
+
+priv enum FrameTry {
+    NeedMore
+    Complete { body: Vec<u8>, consumed: u64 }
+    Malformed { error: Error }
+}
+
+priv enum FrameRead {
+    Frame { body: Vec<u8>, rest: Vec<u8> }
+    Idle { rest: Vec<u8> }
+    Cancelled { rest: Vec<u8> }
+    Closed { rest: Vec<u8> }
+    Io { rest: Vec<u8> }
+    Malformed { rest: Vec<u8> }
+}
+
+fn frame_bytes(body: [u8], compression: CompressionMode) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    match compression {
+        .Off => put_frame(mut out, body),
+        .On { threshold } => put_compressed_frame(mut out, body, threshold),
+    }
+    out
+}
+
+fn try_extract_frame(pending: [u8], compression: CompressionMode) -> FrameTry {
+    if pending.len() == 0u64 { return FrameTry.NeedMore }
+    let head = try {
+        get_var_u32(pending, 0u64)?
+    } catch {
+        Error.Truncated { .. } => return FrameTry.NeedMore,
+        e => return FrameTry.Malformed { error: e },
+    }
+    let body_len = std.u32.to_u64(head.0)
+    if body_len > PACKET_MAX_BYTES {
+        return FrameTry.Malformed {
+            error: Error.FrameTooLarge { at: 0u64, len: body_len, limit: PACKET_MAX_BYTES },
+        }
+    }
+    let total = head.1 + body_len
+    if pending.len() < total { return FrameTry.NeedMore }
+    let decoded = try {
+        match compression {
+            .Off => get_frame(pending, 0u64, PACKET_MAX_BYTES)?,
+            .On { .. } => get_compressed_frame(pending, 0u64, PACKET_MAX_BYTES)?,
+        }
+    } catch {
+        e => return FrameTry.Malformed { error: e },
+    }
+    FrameTry.Complete { body: decoded.0, consumed: total }
+}
+
+fn read_arm(link: WireLink, buffered: [u8], compression: CompressionMode, poll_ns: u64) -> FrameRead needs { Wire, std.tasks.Tasks } {
+    let pending = Vec.new<u8>()
+    pending.push_bytes(buffered)
+    loop {
+        if std.tasks.scope_cancelled() {
+            return FrameRead.Cancelled { rest: pending }
+        }
+        match try_extract_frame(pending.slice(0u64, pending.len()), compression) {
+            .NeedMore => (),
+            .Malformed { .. } => return FrameRead.Malformed { rest: pending },
+            .Complete { body, consumed } => {
+                let len = pending.len()
+                let rest = pending.slice(consumed, len)
+                return FrameRead.Frame { body: body, rest: rest }
+            },
+        }
+        match Wire.recv(link, poll_ns, mut pending) {
+            .Data => (),
+            .Timeout => (),
+            .Closed => return FrameRead.Closed { rest: pending },
+            .Failed => return FrameRead.Io { rest: pending },
+        }
+    }
+}
+
+fn wait_arm(timeout_ns: u64) -> FrameRead needs { std.tasks.Tasks } {
+    let slept = try {
+        std.tasks.sleep(std.time.nanos(timeout_ns))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false
+    }
+    let _ignored = slept
+    FrameRead.Idle { rest: Vec.new<u8>() }
+}
+
+fn read_frame_raced(link: WireLink, buffered: [u8], compression: CompressionMode, timeout_ns: u64, poll_ns: u64) -> FrameRead needs { Wire, std.tasks.Tasks } {
+    race {
+        read_arm(link, buffered, compression, poll_ns),
+        wait_arm(timeout_ns),
+    }
+}
+
+fn do_action(rt: RuntimeState, action: SessionAction) -> RuntimeState fails { SessionError } {
+    match session_step(rt.model, action) {
+        Option.Some(next) => {
+            let out = rt
+            out.model = next
+            out
+        },
+        Option.None => fail SessionError.IllegalTransition,
+    }
+}
+
+fn note_sent(rt: RuntimeState) -> RuntimeState {
+    let out = rt
+    out.sent = rt.sent + 1u64
+    out
+}
+
+fn note_received(rt: RuntimeState) -> RuntimeState {
+    let out = rt
+    out.received = rt.received + 1u64
+    out
+}
+
+fn send_body(link: WireLink, rt: RuntimeState, body: Vec<u8>) -> RuntimeState needs { Wire } fails { SessionError } {
+    let frame = frame_bytes(body.slice(0u64, body.len()), rt.comp)
+    match Wire.send(link, frame.slice(0u64, frame.len())) {
+        .Sent => note_sent(rt),
+        .Closed => fail SessionError.ConnectionClosed,
+        .Failed => fail SessionError.Transport,
+    }
+}
+
+fn handle_login(link: WireLink, rt: RuntimeState, p: PacketView) -> RuntimeState needs { Wire } fails { SessionError } {
+    if p.id == std.u16.to_u32(PACKET_LOGIN_TO_CLIENT_COMPRESS_ID) {
+        let threshold = match packet_var_i32(p) {
+            Option.Some(v) => v,
+            Option.None => fail SessionError.Protocol,
+        }
+        let action = if threshold < 0i32 {
+            SessionAction.LoginCompressOff
+        } else if threshold == 0i32 {
+            SessionAction.LoginCompressZero
+        } else {
+            SessionAction.LoginCompressDefault
+        }
+        let r = do_action(rt, action)?
+        let out = r
+        out.comp = if threshold < 0i32 {
+            CompressionMode.Off
+        } else {
+            CompressionMode.On { threshold: std.i32.to_u64(threshold) }
+        }
+        out
+    } else if p.id == std.u16.to_u32(PACKET_LOGIN_TO_CLIENT_SUCCESS_ID) {
+        let r = do_action(rt, .RecvLoginSuccess)?
+        let r = send_body(link, r, encode_login_acknowledged())?
+        let r = do_action(r, .SendLoginAcknowledged)?
+        send_body(link, r, encode_config_settings())?
+    } else if p.id == std.u16.to_u32(PACKET_LOGIN_TO_CLIENT_LOGIN_PLUGIN_REQUEST_ID) {
+        let message_id = match packet_var_u32(p) {
+            Option.Some(v) => v,
+            Option.None => fail SessionError.Protocol,
+        }
+        let r = do_action(rt, .RecvLoginPluginRequest)?
+        let r = do_action(r, .SendLoginPluginResponse)?
+        send_body(link, r, encode_login_plugin_response(message_id))?
+    } else if p.id == std.u16.to_u32(PACKET_LOGIN_TO_CLIENT_COOKIE_REQUEST_ID) {
+        let key = match packet_string(p) {
+            Option.Some(v) => v,
+            Option.None => fail SessionError.Protocol,
+        }
+        let r = do_action(rt, .RecvLoginCookieRequest)?
+        let r = send_body(link, r, encode_cookie_response(PACKET_LOGIN_TO_SERVER_COOKIE_RESPONSE_ID, key))?
+        do_action(r, .SendLoginCookieResponse)?
+    } else if p.id == std.u16.to_u32(PACKET_LOGIN_TO_CLIENT_DISCONNECT_ID) {
+        let _closed = do_action(rt, .RecvLoginDisconnect)?
+        fail SessionError.Disconnected
+    } else if p.id == std.u16.to_u32(PACKET_LOGIN_TO_CLIENT_ENCRYPTION_BEGIN_ID) {
+        let _closed = do_action(rt, .RecvEncryptionBegin)?
+        fail SessionError.EncryptionUnsupported
+    } else {
+        rt
+    }
+}
+
+fn handle_config(link: WireLink, rt: RuntimeState, p: PacketView) -> RuntimeState needs { Wire } fails { SessionError } {
+    if p.id == std.u16.to_u32(PACKET_CONFIGURATION_TO_CLIENT_SELECT_KNOWN_PACKS_ID) {
+        let r = do_action(rt, .RecvConfigSelectKnownPacks)?
+        let r = send_body(link, r, encode_config_select_known_packs())?
+        do_action(r, .SendConfigSelectKnownPacks)?
+    } else if p.id == std.u16.to_u32(PACKET_CONFIGURATION_TO_CLIENT_KEEP_ALIVE_ID) {
+        let id = match packet_i64(p) {
+            Option.Some(v) => v,
+            Option.None => fail SessionError.Protocol,
+        }
+        let r = do_action(rt, .RecvConfigKeepAlive)?
+        let r = send_body(link, r, encode_config_keep_alive(id))?
+        let r = do_action(r, .SendConfigKeepAlive)?
+        let out = r
+        out.keep_alives = r.keep_alives + 1u64
+        out
+    } else if p.id == std.u16.to_u32(PACKET_CONFIGURATION_TO_CLIENT_PING_ID) {
+        let id = match packet_i32(p) {
+            Option.Some(v) => v,
+            Option.None => fail SessionError.Protocol,
+        }
+        let r = do_action(rt, .RecvConfigPing)?
+        let r = send_body(link, r, encode_config_pong(id))?
+        let r = do_action(r, .SendConfigPong)?
+        let out = r
+        out.pings = r.pings + 1u64
+        out
+    } else if p.id == std.u16.to_u32(PACKET_CONFIGURATION_TO_CLIENT_ADD_RESOURCE_PACK_ID) {
+        let uuid = match packet_uuid(p) {
+            Option.Some(v) => v,
+            Option.None => fail SessionError.Protocol,
+        }
+        let r = do_action(rt, .RecvConfigAddResourcePack)?
+        let r = send_body(link, r, encode_config_resource_pack_receive(uuid.slice(0u64, uuid.len()), 3u32))?
+        let r = do_action(r, .SendConfigResourcePackReceive)?
+        let out = r
+        out.resource_packs = r.resource_packs + 1u64
+        out
+    } else if p.id == std.u16.to_u32(PACKET_CONFIGURATION_TO_CLIENT_COOKIE_REQUEST_ID) {
+        let key = match packet_string(p) {
+            Option.Some(v) => v,
+            Option.None => fail SessionError.Protocol,
+        }
+        let r = do_action(rt, .RecvConfigCookieRequest)?
+        let r = send_body(link, r, encode_cookie_response(PACKET_CONFIGURATION_TO_SERVER_COOKIE_RESPONSE_ID, key))?
+        do_action(r, .SendConfigCookieResponse)?
+    } else if p.id == std.u16.to_u32(PACKET_CONFIGURATION_TO_CLIENT_FINISH_CONFIGURATION_ID) {
+        let r = do_action(rt, .RecvConfigFinish)?
+        let r = send_body(link, r, encode_config_finish())?
+        do_action(r, .SendConfigFinish)?
+    } else if p.id == std.u16.to_u32(PACKET_CONFIGURATION_TO_CLIENT_DISCONNECT_ID) {
+        let _closed = do_action(rt, .RecvConfigDisconnect)?
+        fail SessionError.Disconnected
+    } else if p.id == std.u16.to_u32(PACKET_CONFIGURATION_TO_CLIENT_REGISTRY_DATA_ID) {
+        do_action(rt, .RecvConfigRegistryData)?
+    } else if p.id == std.u16.to_u32(PACKET_CONFIGURATION_TO_CLIENT_TAGS_ID) {
+        do_action(rt, .RecvConfigTags)?
+    } else if p.id == std.u16.to_u32(PACKET_CONFIGURATION_TO_CLIENT_FEATURE_FLAGS_ID) {
+        do_action(rt, .RecvConfigFeatureFlags)?
+    } else if p.id == std.u16.to_u32(PACKET_CONFIGURATION_TO_CLIENT_CUSTOM_PAYLOAD_ID) {
+        do_action(rt, .RecvConfigCustomPayload)?
+    } else if p.id == std.u16.to_u32(PACKET_CONFIGURATION_TO_CLIENT_CODE_OF_CONDUCT_ID) {
+        send_body(link, rt, encode_config_accept_code_of_conduct())?
+    } else {
+        rt
+    }
+}
+
+fn handle_play(link: WireLink, rt: RuntimeState, p: PacketView) -> RuntimeState needs { Wire } fails { SessionError } {
+    if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_LOGIN_ID) {
+        do_action(rt, .RecvPlayLogin)?
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_KEEP_ALIVE_ID) {
+        let id = match packet_i64(p) {
+            Option.Some(v) => v,
+            Option.None => fail SessionError.Protocol,
+        }
+        let r = do_action(rt, .RecvPlayKeepAlive)?
+        let r = send_body(link, r, encode_play_keep_alive(id))?
+        let r = do_action(r, .SendPlayKeepAlive)?
+        let out = r
+        out.keep_alives = r.keep_alives + 1u64
+        out
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_PING_ID) {
+        let id = match packet_i32(p) {
+            Option.Some(v) => v,
+            Option.None => fail SessionError.Protocol,
+        }
+        let r = do_action(rt, .RecvPlayPing)?
+        let r = send_body(link, r, encode_play_pong(id))?
+        let r = do_action(r, .SendPlayPong)?
+        let out = r
+        out.pings = r.pings + 1u64
+        out
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_POSITION_ID) {
+        let teleport_id = match packet_var_u32(p) {
+            Option.Some(v) => v,
+            Option.None => fail SessionError.Protocol,
+        }
+        let r = do_action(rt, .RecvPlayPosition)?
+        let r = send_body(link, r, encode_play_teleport_confirm(teleport_id))?
+        let r = do_action(r, .SendPlayTeleportConfirm)?
+        let out = r
+        out.teleports = r.teleports + 1u64
+        out
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_START_CONFIGURATION_ID) {
+        let r = do_action(rt, .RecvPlayStartConfiguration)?
+        let r = send_body(link, r, encode_play_configuration_acknowledged())?
+        do_action(r, .SendPlayConfigAck)?
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_KICK_DISCONNECT_ID) {
+        let _closed = do_action(rt, .RecvPlayDisconnect)?
+        fail SessionError.Disconnected
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_COOKIE_REQUEST_ID) {
+        let key = match packet_string(p) {
+            Option.Some(v) => v,
+            Option.None => fail SessionError.Protocol,
+        }
+        send_body(link, rt, encode_cookie_response(PACKET_PLAY_TO_SERVER_COOKIE_RESPONSE_ID, key))?
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ADD_RESOURCE_PACK_ID) {
+        let uuid = match packet_uuid(p) {
+            Option.Some(v) => v,
+            Option.None => fail SessionError.Protocol,
+        }
+        let r = send_body(link, rt, encode_play_resource_pack_receive(uuid.slice(0u64, uuid.len()), 3u32))?
+        let out = r
+        out.resource_packs = r.resource_packs + 1u64
+        out
+    } else {
+        rt
+    }
+}
+
+fn handle_packet(link: WireLink, rt: RuntimeState, p: PacketView) -> RuntimeState needs { Wire } fails { SessionError } {
+    match rt.model.phase {
+        .Login => handle_login(link, rt, p)?,
+        .Configuration => handle_config(link, rt, p)?,
+        .Play => handle_play(link, rt, p)?,
+        .Handshaking => rt,
+        .Closed => rt,
+    }
+}
+
+fn drive_loop(link: WireLink, host: str, port: u16, username: str, heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>) -> RuntimeState needs { Wire, std.tasks.Tasks, std.sys.Clock } fails { SessionError } {
+    let rt = RuntimeState {
+        model: session_initial(),
+        comp: CompressionMode.Off,
+        sent: 0u64,
+        received: 0u64,
+        keep_alives: 0u64,
+        pings: 0u64,
+        resource_packs: 0u64,
+        teleports: 0u64,
+    }
+    let rt = send_body(link, rt, encode_handshake(host, port))?
+    let rt = do_action(rt, .SendHandshake)?
+    let uuid = offline_uuid(username)
+    let rt = send_body(link, rt, encode_login_start(username, uuid.slice(0u64, uuid.len())))?
+    let pending = Vec.new<u8>()
+    loop {
+        match max_frames {
+            Option.Some(limit) => if rt.received >= limit { return rt },
+            Option.None => (),
+        }
+        let now = std.sys.Clock.now()
+        let timeout_ns = match deadline {
+            Option.Some(dl) => {
+                if now >= dl { return rt }
+                let remaining = dl - now
+                if remaining < heartbeat_ns { remaining } else { heartbeat_ns }
+            },
+            Option.None => heartbeat_ns,
+        }
+        let raced = read_frame_raced(link, pending.slice(0u64, pending.len()), rt.comp, timeout_ns, 1_000_000u64)
+        match raced {
+            .Frame { body, rest } => {
+                let next_pending = rest
+                let p = match packet_view(move body) {
+                    Option.Some(v) => v,
+                    Option.None => fail SessionError.Protocol,
+                }
+                let next_rt = handle_packet(link, rt, p)?
+                rt = note_received(next_rt)
+                pending = next_pending
+            },
+            .Idle { rest } => {
+                let _gone = rest
+                match deadline {
+                    Option.Some(dl) => if std.sys.Clock.now() >= dl { return rt },
+                    Option.None => (),
+                }
+                let _closed = do_action(rt, .HeartbeatTimeout)?
+                fail SessionError.HeartbeatTimeout
+            },
+            .Cancelled { rest } => {
+                let _gone = rest
+                fail SessionError.Cancelled
+            },
+            .Closed { rest } => {
+                let _gone = rest
+                let _closed = do_action(rt, .PeerClosed)?
+                fail SessionError.ConnectionClosed
+            },
+            .Io { rest } => {
+                let _gone = rest
+                fail SessionError.Transport
+            },
+            .Malformed { rest } => {
+                let _gone = rest
+                fail SessionError.Protocol
+            },
+        }
+    }
+    rt
+}
+
+pub fn run_offline(host: str, port: u16, username: str, duration_ms: u64) -> SessionReport needs { Wire, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { SessionError } {
+    let ip = try {
+        std.sys.Ipv4Addr.parse(host)?
+    } catch {
+        _ => fail SessionError.BadHost
+    }
+    let fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.v4(ip, port), Option.None)?
+    } catch {
+        _ => fail SessionError.ConnectFailed
+    }
+    let nonblocking = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !nonblocking {
+        std.sys.Net.close_quiet(move fd)
+        fail SessionError.ConnectFailed
+    }
+    let link = WireLink.Tcp { fd: fd }
+    let deadline = std.sys.Clock.now() + duration_ms * 1_000_000u64
+    let heartbeat_ns = 30_000_000_000u64
+    let driven = try {
+        run_session(link, host, port, username, heartbeat_ns, Option.Some(deadline), Option.None)?
+    } catch {
+        e => {
+            Wire.close(move link)
+            fail e
+        }
+    }
+    Wire.close(move link)
+    driven
+}
+
+/// Drives one offline-mode session on an already connected transport endpoint
+/// without closing it: the caller keeps ownership of `link`. `heartbeat_ns`
+/// bounds the wait for the next server frame, `deadline` (an absolute
+/// `std.sys.Clock.now()` reading) bounds the whole session, and `max_frames`
+/// stops after that many server frames. `run_offline` and the memory-pair
+/// tests share this seam.
+pub fn run_session(link: WireLink, host: str, port: u16, username: str, heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>) -> SessionReport needs { Wire, std.tasks.Tasks, std.sys.Clock } fails { SessionError } {
+    let final_rt = drive_loop(link, host, port, username, heartbeat_ns, deadline, max_frames)?
+    SessionReport {
+        final_phase: final_rt.model.phase,
+        compression_on: match final_rt.comp { .Off => false, .On { .. } => true },
+        frames_sent: final_rt.sent,
+        frames_received: final_rt.received,
+        keep_alives_answered: final_rt.keep_alives,
+        pings_answered: final_rt.pings,
+        resource_packs_answered: final_rt.resource_packs,
+        teleports_confirmed: final_rt.teleports,
+    }
+}

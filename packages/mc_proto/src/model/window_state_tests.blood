@@ -1,0 +1,88 @@
+namespace mc_proto
+
+fn window_expect(state: WindowState, action: WindowAction) -> WindowState {
+    match window_step(state, action) {
+        Option.Some(next) => next,
+        Option.None => { assert false; state },
+    }
+}
+
+test "window state id echoes the last server value and never self-increments" {
+    let w = window_initial()
+    assert w.state_id == 0u8
+    assert w.echo_id == 0u8
+    assert window_violations(w).is_empty()
+    let w = window_expect(w, .ServerFull { state_id: 2u8, a: 1u8, b: 0u8 })
+    assert w.state_id == 2u8
+    assert w.echo_id == 2u8
+    assert w.last_click_id == NO_CLICK
+    let w = window_expect(w, .ClientClick)
+    assert w.last_click_id == 2u8
+    assert w.echo_id == 2u8
+    assert w.state_id == 2u8
+    let w = window_expect(w, .ClientClick)
+    assert w.last_click_id == 2u8
+    assert w.echo_id == 2u8
+    assert window_violations(w).is_empty()
+}
+
+test "server full and slot updates are authoritative over local predictions" {
+    let w = window_initial()
+    let w = window_expect(w, .ServerFull { state_id: 1u8, a: 1u8, b: 1u8 })
+    let w = window_expect(w, .ClientPredict { slot: 0u8, item: 0u8 })
+    assert w.pending
+    assert w.vis_a == 0u8
+    assert w.auth_a == 1u8
+    assert w.echo_id == 1u8
+    let w = window_expect(w, .ServerSlot { state_id: 2u8, slot: 0u8, item: 1u8 })
+    assert !w.pending
+    assert w.state_id == 2u8
+    assert w.echo_id == 2u8
+    assert w.vis_a == 1u8
+    assert w.auth_a == 1u8
+    assert window_violations(w).is_empty()
+    let w = window_expect(w, .ClientPredict { slot: 1u8, item: 0u8 })
+    assert w.pending
+    let w = window_expect(w, .ServerFull { state_id: 0u8, a: 1u8, b: 1u8 })
+    assert !w.pending
+    assert w.vis_b == 1u8
+    assert w.auth_b == 1u8
+    assert w.echo_id == 0u8
+    assert window_violations(w).is_empty()
+}
+
+test "window faults break the synchronization invariants" {
+    let w = window_initial()
+    match window_step_with(w, .ClientClick, .ClickIncrementsEcho) {
+        Option.Some(bad) => assert !window_violations(bad).is_empty(),
+        Option.None => assert false,
+    }
+    let w = window_expect(w, .ServerFull { state_id: 0u8, a: 0u8, b: 0u8 })
+    match window_step_with(w, .ServerFull { state_id: 2u8, a: 0u8, b: 0u8 }, .FullUpdateKeepsEcho) {
+        Option.Some(bad) => {
+            assert bad.state_id == 2u8
+            assert bad.echo_id == 0u8
+            assert !window_violations(bad).is_empty()
+        },
+        Option.None => assert false,
+    }
+    let predicted = window_expect(w, .ClientPredict { slot: 0u8, item: 1u8 })
+    match window_step_with(predicted, .ServerSlot { state_id: 1u8, slot: 0u8, item: 0u8 }, .SlotUpdateKeepsPrediction) {
+        Option.Some(bad) => {
+            assert !bad.pending
+            assert bad.vis_a == 1u8
+            assert bad.auth_a == 0u8
+            assert !window_violations(bad).is_empty()
+        },
+        Option.None => assert false,
+    }
+}
+
+test "window actions stay inside the finite domain" {
+    let w = window_initial()
+    assert window_step(w, .ServerFull { state_id: 3u8, a: 0u8, b: 0u8 }) is .None
+    assert window_step(w, .ServerSlot { state_id: 0u8, slot: 2u8, item: 0u8 }) is .None
+    assert window_step(w, .ClientPredict { slot: 0u8, item: 2u8 }) is .None
+    let actions = window_actions(w)
+    assert actions.len() > 0u64
+}

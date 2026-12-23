@@ -1,0 +1,132 @@
+namespace mc_proto
+
+fn expect_step(state: SessionState, action: SessionAction) -> SessionState {
+    match session_step(state, action) {
+        Option.Some(next) => next,
+        Option.None => { assert false; state },
+    }
+}
+
+fn until_configuration() -> SessionState {
+    let s = expect_step(session_initial(), .SendHandshake)
+    let s = expect_step(s, .RecvLoginSuccess)
+    expect_step(s, .SendLoginAcknowledged)
+}
+
+fn until_play() -> SessionState {
+    let s = until_configuration()
+    let s = expect_step(s, .RecvConfigFinish)
+    expect_step(s, .SendConfigFinish)
+}
+
+test "connection phase machine follows handshake login configuration play" {
+    let s = session_initial()
+    assert s.phase == Phase.Handshaking
+    assert session_violations(s).is_empty()
+    let s = expect_step(s, .SendHandshake)
+    assert s.phase == Phase.Login
+    let s = expect_step(s, .LoginCompressDefault)
+    assert s.compression == Compression.Enabled { threshold: 256u64 }
+    let s = expect_step(s, .RecvLoginSuccess)
+    assert s.phase == Phase.Login
+    assert s.login_success_seen
+    let s = expect_step(s, .SendLoginAcknowledged)
+    assert s.phase == Phase.Configuration
+    assert s.login_acknowledged
+    assert session_violations(s).is_empty()
+    let s = expect_step(s, .RecvConfigSelectKnownPacks)
+    let s = expect_step(s, .SendConfigSelectKnownPacks)
+    assert s.phase == Phase.Configuration
+    assert session_step(s, .RecvConfigFinish) is .Some(_)
+    let s = expect_step(s, .RecvConfigFinish)
+    assert session_violations(s).is_empty()
+    let s = expect_step(s, .SendConfigFinish)
+    assert s.phase == Phase.Play
+    assert !s.config_finish_received
+    assert session_violations(s).is_empty()
+    let s = expect_step(s, .RecvPlayLogin)
+    assert s.play_login_received
+    let s = expect_step(s, .RecvPlayKeepAlive)
+    let s = expect_step(s, .SendPlayKeepAlive)
+    assert session_violations(s).is_empty()
+}
+
+test "configuration rejects every play packet action" {
+    let config = until_configuration()
+    let play_actions = [
+        SessionAction.RecvPlayLogin,
+        SessionAction.RecvPlayKeepAlive,
+        SessionAction.SendPlayKeepAlive,
+        SessionAction.RecvPlayPing,
+        SessionAction.SendPlayPong,
+        SessionAction.RecvPlayPosition,
+        SessionAction.SendPlayTeleportConfirm,
+        SessionAction.RecvPlayStartConfiguration,
+        SessionAction.SendPlayConfigAck,
+        SessionAction.RecvPlayDisconnect,
+        SessionAction.SendHandshake,
+    ]
+    for action in play_actions {
+        assert session_step(config, action) is .None
+    }
+    // And the fault admits the play keep alive, producing an invariant breach.
+    match session_step_with(config, .SendPlayKeepAlive, .ConfigAcceptsPlayKeepAlive) {
+        Option.Some(bad) => assert !session_violations(bad).is_empty(),
+        Option.None => assert false,
+    }
+    match session_step_with(config, .SendPlayKeepAlive, .None) {
+        Option.Some(_) => assert false,
+        Option.None => assert true,
+    }
+}
+
+test "login acknowledgement requires login success and stays once" {
+    let login = expect_step(session_initial(), .SendHandshake)
+    assert session_step(login, .SendLoginAcknowledged) is .None
+    let done = expect_step(login, .RecvLoginSuccess)
+    assert session_step(done, .RecvLoginSuccess) is .None
+    let config = expect_step(done, .SendLoginAcknowledged)
+    assert config.phase == Phase.Configuration
+    assert session_violations(config).is_empty()
+}
+
+test "configuration finish requires server finish and play login gates play responses" {
+    let config = until_configuration()
+    assert session_step(config, .SendConfigFinish) is .None
+    let finished = expect_step(config, .RecvConfigFinish)
+    assert session_step(finished, .RecvConfigFinish) is .None
+    let play = expect_step(finished, .SendConfigFinish)
+    assert session_step(play, .RecvPlayKeepAlive) is .None
+    assert session_step(play, .SendPlayKeepAlive) is .None
+    let logged = expect_step(play, .RecvPlayLogin)
+    assert expect_step(logged, .RecvPlayKeepAlive).phase == Phase.Play
+    assert session_step(logged, .RecvPlayLogin) is .None
+}
+
+test "play start configuration returns to configuration and needs ack" {
+    let play = expect_step(until_play(), .RecvPlayLogin)
+    assert session_step(play, .SendPlayConfigAck) is .None
+    let requested = expect_step(play, .RecvPlayStartConfiguration)
+    assert session_step(requested, .RecvPlayStartConfiguration) is .None
+    let config = expect_step(requested, .SendPlayConfigAck)
+    assert config.phase == Phase.Configuration
+    assert session_violations(config).is_empty()
+    assert session_step(config, .SendConfigFinish) is .None
+}
+
+test "connection faults violate the model invariants" {
+    let login = expect_step(expect_step(session_initial(), .SendHandshake), .RecvLoginSuccess)
+    match session_step_with(login, .SendLoginAcknowledged, .AckSkipsConfiguration) {
+        Option.Some(bad) => {
+            assert bad.phase == Phase.Play
+            assert !session_violations(bad).is_empty()
+        },
+        Option.None => assert false,
+    }
+    let config = until_configuration()
+    let finished = expect_step(config, .RecvConfigFinish)
+    match session_step_with(finished, .SendConfigFinish, .ConfigFinishKeepsFlag) {
+        Option.Some(bad) => assert !session_violations(bad).is_empty(),
+        Option.None => assert false,
+    }
+}

@@ -1,0 +1,395 @@
+namespace mc_proto
+
+/// The protocol phases a client socket walks through.  Configuration is its
+/// own state in 26.1: play packets are only legal once Play has been entered.
+@derive(Copy, Eq, Hash)
+pub enum Phase {
+    Handshaking
+    Login
+    Configuration
+    Play
+    Closed
+}
+
+/// Outbound compression as the server last configured it.  A negative Login
+/// Compress threshold leaves compression off.
+@derive(Copy, Eq, Hash)
+pub enum Compression {
+    Disabled
+    Enabled { threshold: u64 }
+}
+
+/// Pure state of the connection state machine.  The runtime keeps one of these
+/// and the finite model enumerates the same transitions.
+@derive(Copy, Eq, Hash)
+pub struct SessionState {
+    pub phase: Phase
+    pub compression: Compression
+    pub login_success_seen: bool
+    pub login_acknowledged: bool
+    pub config_finish_received: bool
+    pub play_login_received: bool
+    pub play_reconfig_requested: bool
+}
+
+pub fn session_initial() -> SessionState {
+    SessionState {
+        phase: Phase.Handshaking
+        compression: Compression.Disabled
+        login_success_seen: false
+        login_acknowledged: false
+        config_finish_received: false
+        play_login_received: false
+        play_reconfig_requested: false
+    }
+}
+
+fn closed_state(state: SessionState) -> SessionState {
+    let next = state
+    next.phase = Phase.Closed
+    next.play_reconfig_requested = false
+    next
+}
+
+fn enter_configuration(state: SessionState) -> SessionState {
+    let next = state
+    next.phase = Phase.Configuration
+    next.login_acknowledged = true
+    next.config_finish_received = false
+    next.play_login_received = false
+    next.play_reconfig_requested = false
+    next
+}
+
+fn enter_play(state: SessionState) -> SessionState {
+    let next = state
+    next.phase = Phase.Play
+    next.config_finish_received = false
+    next.play_login_received = false
+    next.play_reconfig_requested = false
+    next
+}
+
+/// Every transition the finite model explores.  Runtime code calls the same
+/// semantic actions after decoding a packet.
+@derive(Copy, Eq, Hash)
+pub enum SessionAction {
+    SendHandshake
+    LoginCompressOff
+    LoginCompressZero
+    LoginCompressDefault
+    RecvLoginSuccess
+    SendLoginAcknowledged
+    RecvLoginPluginRequest
+    SendLoginPluginResponse
+    RecvLoginCookieRequest
+    SendLoginCookieResponse
+    RecvLoginDisconnect
+    RecvEncryptionBegin
+    RecvConfigSelectKnownPacks
+    SendConfigSelectKnownPacks
+    RecvConfigRegistryData
+    RecvConfigTags
+    RecvConfigFeatureFlags
+    RecvConfigCustomPayload
+    RecvConfigKeepAlive
+    SendConfigKeepAlive
+    RecvConfigPing
+    SendConfigPong
+    RecvConfigAddResourcePack
+    SendConfigResourcePackReceive
+    RecvConfigCookieRequest
+    SendConfigCookieResponse
+    RecvConfigFinish
+    SendConfigFinish
+    RecvConfigDisconnect
+    RecvPlayLogin
+    RecvPlayKeepAlive
+    SendPlayKeepAlive
+    RecvPlayPing
+    SendPlayPong
+    RecvPlayPosition
+    SendPlayTeleportConfirm
+    RecvPlayStartConfiguration
+    SendPlayConfigAck
+    RecvPlayDisconnect
+    HeartbeatTimeout
+    PeerClosed
+}
+
+/// One legal step.  A disabled action is rejected with None instead of
+/// silently returning the same state, so an illegal Play packet in
+/// Configuration cannot be mistaken for progress.
+pub fn session_step(state: SessionState, action: SessionAction) -> Option<SessionState> {
+    match state.phase {
+        Phase.Handshaking => match action {
+            .SendHandshake => {
+                let next = state
+                next.phase = Phase.Login
+                Option.Some(next)
+            },
+            _ => Option.None,
+        },
+        Phase.Login => match action {
+            .LoginCompressOff => {
+                let next = state
+                next.compression = Compression.Disabled
+                Option.Some(next)
+            },
+            .LoginCompressZero => {
+                let next = state
+                next.compression = Compression.Enabled { threshold: 0u64 }
+                Option.Some(next)
+            },
+            .LoginCompressDefault => {
+                let next = state
+                next.compression = Compression.Enabled { threshold: 256u64 }
+                Option.Some(next)
+            },
+            .RecvLoginSuccess => if state.login_success_seen {
+                Option.None
+            } else {
+                let next = state
+                next.login_success_seen = true
+                Option.Some(next)
+            },
+            .SendLoginAcknowledged => if state.login_success_seen && !state.login_acknowledged {
+                Option.Some(enter_configuration(state))
+            } else {
+                Option.None
+            },
+            .RecvLoginPluginRequest | .RecvLoginCookieRequest => Option.Some(state),
+            .SendLoginPluginResponse => if state.login_success_seen {
+                Option.None
+            } else {
+                Option.Some(state)
+            },
+            .SendLoginCookieResponse => if state.login_success_seen {
+                Option.None
+            } else {
+                Option.Some(state)
+            },
+            .RecvLoginDisconnect | .RecvEncryptionBegin | .HeartbeatTimeout | .PeerClosed => {
+                Option.Some(closed_state(state))
+            },
+            _ => Option.None,
+        },
+        Phase.Configuration => match action {
+            .RecvConfigSelectKnownPacks | .RecvConfigRegistryData | .RecvConfigTags
+            | .RecvConfigFeatureFlags | .RecvConfigCustomPayload => Option.Some(state),
+            .SendConfigSelectKnownPacks => Option.Some(state),
+            .RecvConfigKeepAlive => Option.Some(state),
+            .SendConfigKeepAlive => Option.Some(state),
+            .RecvConfigPing => Option.Some(state),
+            .SendConfigPong => Option.Some(state),
+            .RecvConfigAddResourcePack => Option.Some(state),
+            .SendConfigResourcePackReceive => Option.Some(state),
+            .RecvConfigCookieRequest => Option.Some(state),
+            .SendConfigCookieResponse => Option.Some(state),
+            .RecvConfigFinish => if state.config_finish_received {
+                Option.None
+            } else {
+                let next = state
+                next.config_finish_received = true
+                Option.Some(next)
+            },
+            .SendConfigFinish => if state.config_finish_received {
+                Option.Some(enter_play(state))
+            } else {
+                Option.None
+            },
+            .RecvConfigDisconnect | .HeartbeatTimeout | .PeerClosed => {
+                Option.Some(closed_state(state))
+            },
+            _ => Option.None,
+        },
+        Phase.Play => match action {
+            .RecvPlayLogin => if state.play_login_received {
+                Option.None
+            } else {
+                let next = state
+                next.play_login_received = true
+                Option.Some(next)
+            },
+            .RecvPlayKeepAlive | .RecvPlayPing | .RecvPlayPosition => if state.play_login_received {
+                Option.Some(state)
+            } else {
+                Option.None
+            },
+            .SendPlayKeepAlive | .SendPlayPong | .SendPlayTeleportConfirm => if state.play_login_received {
+                Option.Some(state)
+            } else {
+                Option.None
+            },
+            .RecvPlayStartConfiguration => if state.play_login_received && !state.play_reconfig_requested {
+                let next = state
+                next.play_reconfig_requested = true
+                Option.Some(next)
+            } else {
+                Option.None
+            },
+            .SendPlayConfigAck => if state.play_reconfig_requested {
+                Option.Some(enter_configuration(state))
+            } else {
+                Option.None
+            },
+            .RecvPlayDisconnect | .HeartbeatTimeout | .PeerClosed => {
+                Option.Some(closed_state(state))
+            },
+            _ => Option.None,
+        },
+        Phase.Closed => Option.None,
+    }
+}
+
+/// A deliberately broken variant used by the model tests: applying this fault
+/// must make the checked invariant fail.  Production code always passes
+/// SessionFault.None.
+@derive(Copy, Eq)
+pub enum SessionFault {
+    None
+    AckSkipsConfiguration
+    ConfigFinishKeepsFlag
+    ConfigAcceptsPlayKeepAlive
+}
+
+pub fn session_step_with(state: SessionState, action: SessionAction, fault: SessionFault) -> Option<SessionState> {
+    match fault {
+        .AckSkipsConfiguration => match action {
+            .SendLoginAcknowledged => if state.phase == Phase.Login && state.login_success_seen && !state.login_acknowledged {
+                let next = state
+                next.phase = Phase.Play
+                next.login_acknowledged = false
+                next.config_finish_received = false
+                Option.Some(next)
+            } else {
+                session_step(state, action)
+            },
+            _ => session_step(state, action),
+        },
+        .ConfigFinishKeepsFlag => match action {
+            .SendConfigFinish => if state.phase == Phase.Configuration && state.config_finish_received {
+                let next = state
+                next.phase = Phase.Play
+                next.config_finish_received = true
+                next.play_login_received = false
+                next.play_reconfig_requested = false
+                Option.Some(next)
+            } else {
+                session_step(state, action)
+            },
+            _ => session_step(state, action),
+        },
+        .ConfigAcceptsPlayKeepAlive => match action {
+            .SendPlayKeepAlive => if state.phase == Phase.Configuration {
+                // The broken client lets a Play response through while still in
+                // Configuration; record it the way a Play packet leaves a
+                // trace in Configuration so the invariant check can see it.
+                let next = state
+                next.play_login_received = true
+                Option.Some(next)
+            } else {
+                session_step(state, action)
+            },
+            _ => session_step(state, action),
+        },
+        .None => session_step(state, action),
+    }
+}
+
+/// Actions the model enumerates from a state.  Illegal actions are deliberately
+/// left in the list in the fault cases so verify.spec can catch them through
+/// the invariants below.
+pub fn session_actions(state: SessionState) -> Vec<SessionAction> {
+    let out = Vec.new<SessionAction>()
+    match state.phase {
+        Phase.Handshaking => out.push(.SendHandshake),
+        Phase.Login => {
+            out.push(.LoginCompressOff)
+            out.push(.LoginCompressZero)
+            out.push(.LoginCompressDefault)
+            out.push(.RecvLoginSuccess)
+            out.push(.SendLoginAcknowledged)
+            out.push(.RecvLoginPluginRequest)
+            out.push(.SendLoginPluginResponse)
+            out.push(.RecvLoginCookieRequest)
+            out.push(.SendLoginCookieResponse)
+            out.push(.RecvLoginDisconnect)
+            out.push(.RecvEncryptionBegin)
+            out.push(.HeartbeatTimeout)
+            out.push(.PeerClosed)
+        },
+        Phase.Configuration => {
+            out.push(.RecvConfigSelectKnownPacks)
+            out.push(.SendConfigSelectKnownPacks)
+            out.push(.RecvConfigRegistryData)
+            out.push(.RecvConfigTags)
+            out.push(.RecvConfigFeatureFlags)
+            out.push(.RecvConfigCustomPayload)
+            out.push(.RecvConfigKeepAlive)
+            out.push(.SendConfigKeepAlive)
+            out.push(.RecvConfigPing)
+            out.push(.SendConfigPong)
+            out.push(.RecvConfigAddResourcePack)
+            out.push(.SendConfigResourcePackReceive)
+            out.push(.RecvConfigCookieRequest)
+            out.push(.SendConfigCookieResponse)
+            out.push(.RecvConfigFinish)
+            out.push(.SendConfigFinish)
+            out.push(.RecvConfigDisconnect)
+            out.push(.HeartbeatTimeout)
+            out.push(.PeerClosed)
+            // Negative edges are offered to the model: a correct step rejects
+            // them, while the fault case admits one and breaks an invariant.
+            out.push(.SendPlayKeepAlive)
+        },
+        Phase.Play => {
+            out.push(.RecvPlayLogin)
+            out.push(.RecvPlayKeepAlive)
+            out.push(.SendPlayKeepAlive)
+            out.push(.RecvPlayPing)
+            out.push(.SendPlayPong)
+            out.push(.RecvPlayPosition)
+            out.push(.SendPlayTeleportConfirm)
+            out.push(.RecvPlayStartConfiguration)
+            out.push(.SendPlayConfigAck)
+            out.push(.RecvPlayDisconnect)
+            out.push(.HeartbeatTimeout)
+            out.push(.PeerClosed)
+        },
+        Phase.Closed => { },
+    }
+    out
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SessionInvariant {
+    PlayBeforeLoginAcknowledged
+    ConfigBeforeLoginAcknowledged
+    PlayBeforeConfigFinish
+    LoginAckWithoutSuccess
+    PlayPacketSentInConfiguration
+}
+
+/// Invariants every reachable state must satisfy.  Verify checks these after
+/// every explored state; the fault cases above are built to violate them.
+pub fn session_violations(state: SessionState) -> Vec<SessionInvariant> {
+    let out = Vec.new<SessionInvariant>()
+    if (state.phase == Phase.Play || state.phase == Phase.Configuration) && !state.login_acknowledged {
+        if state.phase == Phase.Play {
+            out.push(.PlayBeforeLoginAcknowledged)
+        } else {
+            out.push(.ConfigBeforeLoginAcknowledged)
+        }
+    }
+    if state.phase == Phase.Play && state.config_finish_received {
+        out.push(.PlayBeforeConfigFinish)
+    }
+    if state.login_acknowledged && !state.login_success_seen {
+        out.push(.LoginAckWithoutSuccess)
+    }
+    if state.phase == Phase.Configuration && state.play_login_received {
+        out.push(.PlayPacketSentInConfiguration)
+    }
+    out
+}

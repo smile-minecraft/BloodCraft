@@ -1,0 +1,372 @@
+namespace mc_proto
+
+/// Byte for byte equality check against a hand-computed golden vector.
+fn expect_bytes(got: [u8], want: [u8]) {
+    let n = want.len()
+    assert got.len() == n
+    let i = 0u64
+    let diffs = 0u64
+    while i < n {
+        if got[i] != want[i] {
+            diffs = diffs + 1u64
+        }
+        i = i + 1u64
+    }
+    assert diffs == 0u64
+}
+
+fn expect_sent(s: WireSend) {
+    match s {
+        .Sent => (),
+        _ => assert false,
+    }
+}
+
+fn expect_send_ok(s: WireSend) {
+    expect_sent(s)
+}
+
+/// Pull every byte already queued on `link` into `out`, stopping at the first
+/// non-Data outcome.
+fn drain_wire(link: WireLink) -> Vec<u8> needs { Wire } {
+    let out = Vec.new<u8>()
+    loop {
+        let chunk = Vec.new<u8>()
+        match Wire.recv(link, 1_000_000u64, mut chunk) {
+            .Data => out.push_bytes(chunk.slice(0u64, chunk.len())),
+            _ => return out,
+        }
+    }
+}
+
+fn attempt_session(link: WireLink, host: str, port: u16, user: str, heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>) -> Result<SessionReport, SessionError> needs { Wire, std.tasks.Tasks, std.sys.Clock } {
+    try {
+        Result.Ok { value: run_session(link, host, port, user, heartbeat_ns, deadline, max_frames)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}
+
+fn run_or_panic(link: WireLink, host: str, port: u16, user: str, heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>) -> SessionReport needs { Wire, std.tasks.Tasks, std.sys.Clock } {
+    match attempt_session(link, host, port, user, heartbeat_ns, deadline, max_frames) {
+        Result.Ok { value } => value,
+        Result.Err { .. } => {
+            assert false
+            SessionReport {
+                final_phase: Phase.Closed,
+                compression_on: false,
+                frames_sent: 0u64,
+                frames_received: 0u64,
+                keep_alives_answered: 0u64,
+                pings_answered: 0u64,
+                resource_packs_answered: 0u64,
+                teleports_confirmed: 0u64,
+            }
+        },
+    }
+}
+
+fn run_error(link: WireLink, host: str, port: u16, user: str, heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>) -> SessionError needs { Wire, std.tasks.Tasks, std.sys.Clock } {
+    let res: Option<SessionError> = try {
+        let _ = run_session(link, host, port, user, heartbeat_ns, deadline, max_frames)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    match res {
+        Option.Some(e) => e,
+        Option.None => {
+            assert false
+            SessionError.Cancelled
+        },
+    }
+}
+
+/// Decode one compressed-mode frame starting at `at`; returns the inflated
+/// body and whether the data-length field was non-zero (zlib on the wire).
+fn frame_len_at(input: [u8], at: u64) -> u64 {
+    let res: Result<u64, Error> = try {
+        Result.Ok { value: get_frame(input, at, PACKET_MAX_BYTES)?.1 }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match res {
+        Result.Ok { value } => value,
+        Result.Err { .. } => 0u64,
+    }
+}
+
+fn read_compressed_at(input: [u8], at: u64) -> Option<(Vec<u8>, bool)> {
+    let res: Result<(Vec<u8>, bool), Error> = try {
+        let (payload, _next) = get_frame(input, at, PACKET_MAX_BYTES)?
+        let (data_len, _adv) = get_var_u32(payload.slice(0u64, payload.len()), 0u64)?
+        let (body, _used) = get_compressed_frame(input, at, PACKET_MAX_BYTES)?
+        Result.Ok { value: (body, data_len != 0u32) }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match res {
+        Result.Ok { value } => Option.Some(value),
+        Result.Err { .. } => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hand-computed golden vectors.
+//
+// Every byte below was derived from tools/codegen/spec/26.1/protocol.json by
+// hand (VarInt = 7-bit little-endian groups, strings = VarInt length + UTF-8,
+// UUID = 16 raw bytes, i32/i64 = big-endian, offline UUID = MD5 of
+// "OfflinePlayer:<name>" with the v3 version/variant bits) and independently
+// of the Blood encoders in packets.blood.  Serverbound frames are those a
+// Folia 26.2 + ViaBackwards peer sends during an offline login with no
+// Set Compression (ViaBackwards does not enable compression), the clientbound
+// frames are what this client must answer with.
+// ---------------------------------------------------------------------------
+
+// Client -> server bootstrap: handshake (next state 2 = login) then login start.
+// handshake: [len 16, id 0, protocol 775 = 0x87 0x06, "localhost", port 25565 = 0x63 0xDD, next 2]
+// login start: [len 24, id 0, "Player", offline uuid]
+
+// Configuration settings default body (no frame prefix): id 0, "en_US", view
+// distance 10, chat flags 0, chat colors true, skin parts 127, main hand 1,
+// text filtering false, server listing true, particle status 0.
+
+fn queue_main_flow(server: WireLink) -> () needs { Wire } {
+    // S_login_plugin_request body=18 frame=19 bytes
+    expect_sent(Wire.send(server, [18u8, 4u8, 7u8, 15u8, 109u8, 105u8, 110u8, 101u8, 99u8, 114u8, 97u8, 102u8, 116u8, 58u8, 98u8, 114u8, 97u8, 110u8, 100u8]))
+    // S_login_cookie_request body=9 frame=10 bytes
+    expect_sent(Wire.send(server, [9u8, 5u8, 7u8, 115u8, 101u8, 115u8, 115u8, 105u8, 111u8, 110u8]))
+    // S_login_success body=25 frame=26 bytes
+    expect_sent(Wire.send(server, [25u8, 2u8, 160u8, 30u8, 56u8, 67u8, 229u8, 33u8, 57u8, 152u8, 149u8, 138u8, 244u8, 89u8, 128u8, 14u8, 77u8, 17u8, 6u8, 80u8, 108u8, 97u8, 121u8, 101u8, 114u8, 0u8]))
+    // S_select_known_packs body=2 frame=3 bytes
+    expect_sent(Wire.send(server, [2u8, 14u8, 0u8]))
+    // S_cfg_keep_alive body=9 frame=10 bytes
+    expect_sent(Wire.send(server, [9u8, 4u8, 17u8, 34u8, 51u8, 68u8, 85u8, 102u8, 119u8, 136u8]))
+    // S_cfg_ping body=5 frame=6 bytes
+    expect_sent(Wire.send(server, [5u8, 5u8, 1u8, 2u8, 3u8, 4u8]))
+    // S_cfg_add_resource_pack body=53 frame=54 bytes
+    expect_sent(Wire.send(server, [53u8, 9u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 32u8, 104u8, 116u8, 116u8, 112u8, 115u8, 58u8, 47u8, 47u8, 101u8, 120u8, 97u8, 109u8, 112u8, 108u8, 101u8, 46u8, 105u8, 110u8, 118u8, 97u8, 108u8, 105u8, 100u8, 47u8, 112u8, 97u8, 99u8, 107u8, 46u8, 122u8, 105u8, 112u8, 0u8, 1u8, 0u8]))
+    // S_cfg_cookie_request body=7 frame=8 bytes
+    expect_sent(Wire.send(server, [7u8, 0u8, 5u8, 112u8, 114u8, 101u8, 102u8, 115u8]))
+    // S_cfg_registry_data body=27 frame=28 bytes
+    expect_sent(Wire.send(server, [27u8, 7u8, 24u8, 109u8, 105u8, 110u8, 101u8, 99u8, 114u8, 97u8, 102u8, 116u8, 58u8, 100u8, 105u8, 109u8, 101u8, 110u8, 115u8, 105u8, 111u8, 110u8, 95u8, 116u8, 121u8, 112u8, 101u8, 0u8]))
+    // S_cfg_code_of_conduct body=9 frame=10 bytes
+    expect_sent(Wire.send(server, [9u8, 19u8, 7u8, 98u8, 101u8, 32u8, 110u8, 105u8, 99u8, 101u8]))
+    // S_cfg_finish body=1 frame=2 bytes
+    expect_sent(Wire.send(server, [1u8, 3u8]))
+    // S_play_login body=1 frame=2 bytes (payload is opaque to the offline client)
+    expect_sent(Wire.send(server, [1u8, 49u8]))
+    // S_play_keep_alive body=9 frame=10 bytes
+    expect_sent(Wire.send(server, [9u8, 44u8, 255u8, 237u8, 203u8, 169u8, 135u8, 101u8, 67u8, 34u8]))
+    // S_play_ping body=5 frame=6 bytes
+    expect_sent(Wire.send(server, [5u8, 61u8, 248u8, 164u8, 50u8, 235u8]))
+    // S_play_position body=62 frame=63 bytes (teleport id 7 then zeroed relative payload)
+    expect_sent(Wire.send(server, [62u8, 72u8, 7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]))
+    // S_play_add_resource_pack body=53 frame=54 bytes
+    expect_sent(Wire.send(server, [53u8, 81u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8, 104u8, 116u8, 116u8, 112u8, 115u8, 58u8, 47u8, 47u8, 101u8, 120u8, 97u8, 109u8, 112u8, 108u8, 101u8, 46u8, 105u8, 110u8, 118u8, 97u8, 108u8, 105u8, 100u8, 47u8, 112u8, 108u8, 97u8, 121u8, 46u8, 122u8, 105u8, 112u8, 0u8, 0u8, 0u8]))
+}
+
+fn expected_main_flow() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes([16u8, 0u8, 135u8, 6u8, 9u8, 108u8, 111u8, 99u8, 97u8, 108u8, 104u8, 111u8, 115u8, 116u8, 99u8, 221u8, 2u8, 24u8, 0u8, 6u8, 80u8, 108u8, 97u8, 121u8, 101u8, 114u8, 160u8, 30u8, 56u8, 67u8, 229u8, 33u8, 57u8, 152u8, 149u8, 138u8, 244u8, 89u8, 128u8, 14u8, 77u8, 17u8])
+    // login_plugin_response frame=4 bytes
+    out.push_bytes([3u8, 2u8, 7u8, 0u8])
+    // login_cookie_response frame=11 bytes
+    out.push_bytes([10u8, 4u8, 7u8, 115u8, 101u8, 115u8, 115u8, 105u8, 111u8, 110u8, 0u8])
+    // login_ack frame=2 bytes
+    out.push_bytes([1u8, 3u8])
+    // settings frame=16 bytes
+    out.push_bytes([15u8, 0u8, 5u8, 101u8, 110u8, 95u8, 85u8, 83u8, 10u8, 0u8, 1u8, 127u8, 1u8, 0u8, 1u8, 0u8])
+    // select_known_packs frame=23 bytes
+    out.push_bytes([22u8, 7u8, 1u8, 9u8, 109u8, 105u8, 110u8, 101u8, 99u8, 114u8, 97u8, 102u8, 116u8, 4u8, 99u8, 111u8, 114u8, 101u8, 4u8, 50u8, 54u8, 46u8, 49u8])
+    // cfg_keep_alive frame=10 bytes
+    out.push_bytes([9u8, 4u8, 17u8, 34u8, 51u8, 68u8, 85u8, 102u8, 119u8, 136u8])
+    // cfg_pong frame=6 bytes
+    out.push_bytes([5u8, 5u8, 1u8, 2u8, 3u8, 4u8])
+    // cfg_resource_pack_receive frame=19 bytes
+    out.push_bytes([18u8, 6u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 3u8])
+    // cfg_cookie_response frame=9 bytes
+    out.push_bytes([8u8, 1u8, 5u8, 112u8, 114u8, 101u8, 102u8, 115u8, 0u8])
+    // accept_code_of_conduct frame=2 bytes
+    out.push_bytes([1u8, 9u8])
+    // cfg_finish frame=2 bytes
+    out.push_bytes([1u8, 3u8])
+    // play_keep_alive frame=10 bytes
+    out.push_bytes([9u8, 28u8, 255u8, 237u8, 203u8, 169u8, 135u8, 101u8, 67u8, 34u8])
+    // play_pong frame=6 bytes
+    out.push_bytes([5u8, 45u8, 248u8, 164u8, 50u8, 235u8])
+    // teleport_confirm frame=3 bytes
+    out.push_bytes([2u8, 0u8, 7u8])
+    // play_resource_pack_receive frame=19 bytes
+    out.push_bytes([18u8, 49u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 3u8])
+    out
+}
+
+test "offline session walks handshake login configuration play with exact golden bytes" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks, Wire = Wire.Memory } {
+        let (client, server, keep) = memory_pair()
+        queue_main_flow(server)
+        let report = run_or_panic(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(16u64))
+        assert report.frames_received == 16u64
+        assert report.frames_sent == 17u64
+        assert report.keep_alives_answered == 2u64
+        assert report.pings_answered == 2u64
+        assert report.resource_packs_answered == 2u64
+        assert report.teleports_confirmed == 1u64
+        assert !report.compression_on
+        match report.final_phase {
+            .Play => (),
+            _ => assert false,
+        }
+        let got = drain_wire(server)
+        let want = expected_main_flow()
+        expect_bytes(got.slice(0u64, got.len()), want.slice(0u64, want.len()))
+        Wire.close(move client)
+        Wire.close(move server)
+        release_memory(move keep)
+    }
+}
+
+test "configuration phase cannot send a play packet even if a play id arrives early" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks, Wire = Wire.Memory } {
+        let (client, server, keep) = memory_pair()
+        // Login success, then a Play-phase KeepAlive id (44) while still in
+        // Configuration: the client must ignore it, not answer with the Play
+        // keep alive response (28).  Only after finish_configuration + play
+        // login does the real Play KeepAlive get answered.
+        expect_send_ok(Wire.send(server, [25u8, 2u8, 160u8, 30u8, 56u8, 67u8, 229u8, 33u8, 57u8, 152u8, 149u8, 138u8, 244u8, 89u8, 128u8, 14u8, 77u8, 17u8, 6u8, 80u8, 108u8, 97u8, 121u8, 101u8, 114u8, 0u8]))
+        expect_send_ok(Wire.send(server, [10u8, 44u8, 17u8, 34u8, 51u8, 68u8, 85u8, 102u8, 119u8, 136u8, 0u8]))
+        expect_send_ok(Wire.send(server, [1u8, 3u8]))
+        expect_send_ok(Wire.send(server, [1u8, 49u8]))
+        expect_send_ok(Wire.send(server, [9u8, 44u8, 255u8, 237u8, 203u8, 169u8, 135u8, 101u8, 67u8, 34u8]))
+        let report = run_or_panic(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(5u64))
+        assert report.frames_received == 5u64
+        assert report.frames_sent == 6u64
+        assert report.keep_alives_answered == 1u64
+        match report.final_phase {
+            .Play => (),
+            _ => assert false,
+        }
+        let got = drain_wire(server)
+        let out = Vec.new<u8>()
+        out.push_bytes([16u8, 0u8, 135u8, 6u8, 9u8, 108u8, 111u8, 99u8, 97u8, 108u8, 104u8, 111u8, 115u8, 116u8, 99u8, 221u8, 2u8, 24u8, 0u8, 6u8, 80u8, 108u8, 97u8, 121u8, 101u8, 114u8, 160u8, 30u8, 56u8, 67u8, 229u8, 33u8, 57u8, 152u8, 149u8, 138u8, 244u8, 89u8, 128u8, 14u8, 77u8, 17u8])
+        out.push_bytes([1u8, 3u8])
+        out.push_bytes([15u8, 0u8, 5u8, 101u8, 110u8, 95u8, 85u8, 83u8, 10u8, 0u8, 1u8, 127u8, 1u8, 0u8, 1u8, 0u8])
+        out.push_bytes([1u8, 3u8])
+        out.push_bytes([9u8, 28u8, 255u8, 237u8, 203u8, 169u8, 135u8, 101u8, 67u8, 34u8])
+        expect_bytes(got.slice(0u64, got.len()), out.slice(0u64, out.len()))
+        Wire.close(move client)
+        Wire.close(move server)
+        release_memory(move keep)
+    }
+}
+
+test "set compression at threshold 256 switches framing while keeping small bodies raw" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks, Wire = Wire.Memory } {
+        let (client, server, keep) = memory_pair()
+        // set compression threshold 256
+        expect_sent(Wire.send(server, [3u8, 3u8, 128u8, 2u8]))
+        // login success body is 25 bytes < 256: data length 0 + raw body
+        expect_sent(Wire.send(server, [26u8, 0u8, 2u8, 160u8, 30u8, 56u8, 67u8, 229u8, 33u8, 57u8, 152u8, 149u8, 138u8, 244u8, 89u8, 128u8, 14u8, 77u8, 17u8, 6u8, 80u8, 108u8, 97u8, 121u8, 101u8, 114u8, 0u8]))
+        // select known packs (empty array) likewise
+        expect_sent(Wire.send(server, [3u8, 0u8, 14u8, 0u8]))
+        let report = run_or_panic(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(3u64))
+        assert report.frames_received == 3u64
+        assert report.frames_sent == 5u64
+        assert report.compression_on
+        let got = drain_wire(server)
+        let out = Vec.new<u8>()
+        out.push_bytes([16u8, 0u8, 135u8, 6u8, 9u8, 108u8, 111u8, 99u8, 97u8, 108u8, 104u8, 111u8, 115u8, 116u8, 99u8, 221u8, 2u8, 24u8, 0u8, 6u8, 80u8, 108u8, 97u8, 121u8, 101u8, 114u8, 160u8, 30u8, 56u8, 67u8, 229u8, 33u8, 57u8, 152u8, 149u8, 138u8, 244u8, 89u8, 128u8, 14u8, 77u8, 17u8])
+        // login_ack: data length 0 + raw body [3]
+        out.push_bytes([2u8, 0u8, 3u8])
+        // settings: data length 0 + raw golden settings body
+        out.push_bytes([16u8, 0u8, 0u8, 5u8, 101u8, 110u8, 95u8, 85u8, 83u8, 10u8, 0u8, 1u8, 127u8, 1u8, 0u8, 1u8, 0u8])
+        // select known packs: data length 0 + raw body
+        out.push_bytes([23u8, 0u8, 7u8, 1u8, 9u8, 109u8, 105u8, 110u8, 101u8, 99u8, 114u8, 97u8, 102u8, 116u8, 4u8, 99u8, 111u8, 114u8, 101u8, 4u8, 50u8, 54u8, 46u8, 49u8])
+        expect_bytes(got.slice(0u64, got.len()), out.slice(0u64, out.len()))
+        Wire.close(move client)
+        Wire.close(move server)
+        release_memory(move keep)
+    }
+}
+
+test "set compression at threshold 1 zlib-compresses outbound bodies" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks, Wire = Wire.Memory } {
+        let (client, server, keep) = memory_pair()
+        // set compression threshold 1
+        expect_sent(Wire.send(server, [2u8, 3u8, 1u8]))
+        // login success compressed: outer len 34, data length 25 (uncompressed), then the 33-byte zlib stream
+        expect_sent(Wire.send(server, [34u8, 25u8, 120u8, 156u8, 99u8, 90u8, 32u8, 103u8, 225u8, 252u8, 84u8, 209u8, 114u8, 198u8, 212u8, 174u8, 47u8, 145u8, 13u8, 124u8, 190u8, 130u8, 108u8, 1u8, 57u8, 137u8, 149u8, 169u8, 69u8, 12u8, 0u8, 118u8, 249u8, 8u8, 222u8]))
+        let report = run_or_panic(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(2u64))
+        assert report.frames_received == 2u64
+        assert report.frames_sent == 4u64
+        assert report.compression_on
+        let got = drain_wire(server)
+        expect_bytes(got.slice(0u64, 42u64), [16u8, 0u8, 135u8, 6u8, 9u8, 108u8, 111u8, 99u8, 97u8, 108u8, 104u8, 111u8, 115u8, 116u8, 99u8, 221u8, 2u8, 24u8, 0u8, 6u8, 80u8, 108u8, 97u8, 121u8, 101u8, 114u8, 160u8, 30u8, 56u8, 67u8, 229u8, 33u8, 57u8, 152u8, 149u8, 138u8, 244u8, 89u8, 128u8, 14u8, 77u8, 17u8])
+        let at = 42u64
+        let ack = read_compressed_at(got.slice(0u64, got.len()), at)
+        match ack {
+            Option.Some(pair_ack) => {
+                expect_bytes(pair_ack.0.slice(0u64, pair_ack.0.len()), [3u8])
+                assert pair_ack.1
+                let advance = frame_len_at(got.slice(0u64, got.len()), at)
+                // get_frame reports the absolute next offset.
+                let settings_at = advance
+                let settings = read_compressed_at(got.slice(0u64, got.len()), settings_at)
+                match settings {
+                    Option.Some(pair_settings) => {
+                        expect_bytes(pair_settings.0.slice(0u64, pair_settings.0.len()), [0u8, 5u8, 101u8, 110u8, 95u8, 85u8, 83u8, 10u8, 0u8, 1u8, 127u8, 1u8, 0u8, 1u8, 0u8])
+                        assert pair_settings.1
+                    },
+                    Option.None => assert false,
+                }
+            },
+            Option.None => assert false,
+        }
+        Wire.close(move client)
+        Wire.close(move server)
+        release_memory(move keep)
+    }
+}
+
+test "play start_configuration re-enters configuration with a hand-computed ack" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks, Wire = Wire.Memory } {
+        let (client, server, keep) = memory_pair()
+        expect_sent(Wire.send(server, [25u8, 2u8, 160u8, 30u8, 56u8, 67u8, 229u8, 33u8, 57u8, 152u8, 149u8, 138u8, 244u8, 89u8, 128u8, 14u8, 77u8, 17u8, 6u8, 80u8, 108u8, 97u8, 121u8, 101u8, 114u8, 0u8]))
+        expect_sent(Wire.send(server, [1u8, 3u8]))
+        expect_sent(Wire.send(server, [1u8, 49u8]))
+        expect_sent(Wire.send(server, [1u8, 118u8]))
+        let report = run_or_panic(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(4u64))
+        assert report.frames_received == 4u64
+        match report.final_phase {
+            .Configuration => (),
+            _ => assert false,
+        }
+        let got = drain_wire(server)
+        let out = Vec.new<u8>()
+        out.push_bytes([16u8, 0u8, 135u8, 6u8, 9u8, 108u8, 111u8, 99u8, 97u8, 108u8, 104u8, 111u8, 115u8, 116u8, 99u8, 221u8, 2u8, 24u8, 0u8, 6u8, 80u8, 108u8, 97u8, 121u8, 101u8, 114u8, 160u8, 30u8, 56u8, 67u8, 229u8, 33u8, 57u8, 152u8, 149u8, 138u8, 244u8, 89u8, 128u8, 14u8, 77u8, 17u8])
+        out.push_bytes([1u8, 3u8])
+        out.push_bytes([15u8, 0u8, 5u8, 101u8, 110u8, 95u8, 85u8, 83u8, 10u8, 0u8, 1u8, 127u8, 1u8, 0u8, 1u8, 0u8])
+        out.push_bytes([1u8, 3u8])
+        out.push_bytes([1u8, 16u8])
+        expect_bytes(got.slice(0u64, got.len()), out.slice(0u64, out.len()))
+        Wire.close(move client)
+        Wire.close(move server)
+        release_memory(move keep)
+    }
+}
+
+test "silence past the heartbeat budget fails with a structured HeartbeatTimeout" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks, Wire = Wire.Memory } {
+        let (client, server, keep) = memory_pair()
+        let err = run_error(client, "localhost", 25565u16, "Player", 5_000_000u64, Option.None, Option.None)
+        match err {
+            .HeartbeatTimeout => (),
+            _ => assert false,
+        }
+        Wire.close(move client)
+        Wire.close(move server)
+        release_memory(move keep)
+    }
+}

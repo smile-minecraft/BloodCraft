@@ -1,0 +1,275 @@
+namespace mc_proto
+
+@derive(Copy, Eq)
+pub enum CompressionMode {
+    Off
+    On { threshold: u64 }
+}
+
+pub fn compression_from_model(c: Compression) -> CompressionMode {
+    match c {
+        .Disabled => CompressionMode.Off,
+        .Enabled { threshold } => CompressionMode.On { threshold: threshold },
+    }
+}
+
+/// A packet body starts with its VarInt packet id and includes all fields.
+pub fn encode_handshake(host: str, port: u16) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_HANDSHAKING_TO_SERVER_SET_PROTOCOL_ID))
+    put_var_u32(mut out, PROTOCOL_VERSION)
+    put_string(mut out, host)
+    put_u16(mut out, port)
+    put_var_u32(mut out, std.u8.to_u32(PROTOCOL_STATE_LOGIN))
+    out
+}
+
+pub fn encode_login_start(username: str, uuid: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_LOGIN_TO_SERVER_LOGIN_START_ID))
+    put_string(mut out, username)
+    out.push_bytes(uuid)
+    out
+}
+
+pub fn encode_login_acknowledged() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_LOGIN_TO_SERVER_LOGIN_ACKNOWLEDGED_ID))
+    out
+}
+
+pub fn encode_login_plugin_response(message_id: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_LOGIN_TO_SERVER_LOGIN_PLUGIN_RESPONSE_ID))
+    put_var_u32(mut out, message_id)
+    put_bool(mut out, false)
+    out
+}
+
+pub fn encode_cookie_response(packet_id: u16, key: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(packet_id))
+    put_string(mut out, key)
+    put_bool(mut out, false)
+    out
+}
+
+pub fn encode_config_settings() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_CONFIGURATION_TO_SERVER_SETTINGS_ID))
+    put_string(mut out, "en_US")
+    put_i8(mut out, 10i8)
+    put_var_i32(mut out, 0i32)
+    put_bool(mut out, true)
+    put_u8(mut out, 127u8)
+    put_var_i32(mut out, 1i32)
+    put_bool(mut out, false)
+    put_bool(mut out, true)
+    put_var_i32(mut out, 0i32)
+    out
+}
+
+pub fn encode_config_select_known_packs() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_CONFIGURATION_TO_SERVER_SELECT_KNOWN_PACKS_ID))
+    put_var_u32(mut out, 1u32)
+    put_string(mut out, "minecraft")
+    put_string(mut out, "core")
+    put_string(mut out, PROTOCOL_MINECRAFT_VERSION)
+    out
+}
+
+pub fn encode_config_keep_alive(id: i64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_CONFIGURATION_TO_SERVER_KEEP_ALIVE_ID))
+    put_i64(mut out, id)
+    out
+}
+
+pub fn encode_config_pong(id: i32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_CONFIGURATION_TO_SERVER_PONG_ID))
+    put_i32(mut out, id)
+    out
+}
+
+pub fn encode_config_resource_pack_receive(uuid: [u8], result: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_CONFIGURATION_TO_SERVER_RESOURCE_PACK_RECEIVE_ID))
+    out.push_bytes(uuid)
+    put_var_u32(mut out, result)
+    out
+}
+
+pub fn encode_config_finish() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_CONFIGURATION_TO_SERVER_FINISH_CONFIGURATION_ID))
+    out
+}
+
+pub fn encode_config_accept_code_of_conduct() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_CONFIGURATION_TO_SERVER_ACCEPT_CODE_OF_CONDUCT_ID))
+    out
+}
+
+pub fn encode_play_keep_alive(id: i64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_KEEP_ALIVE_ID))
+    put_i64(mut out, id)
+    out
+}
+
+pub fn encode_play_pong(id: i32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_PONG_ID))
+    put_i32(mut out, id)
+    out
+}
+
+pub fn encode_play_teleport_confirm(teleport_id: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_TELEPORT_CONFIRM_ID))
+    put_var_u32(mut out, teleport_id)
+    out
+}
+
+pub fn encode_play_configuration_acknowledged() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_CONFIGURATION_ACKNOWLEDGED_ID))
+    out
+}
+
+pub fn encode_play_resource_pack_receive(uuid: [u8], result: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_RESOURCE_PACK_RECEIVE_ID))
+    out.push_bytes(uuid)
+    put_var_u32(mut out, result)
+    out
+}
+
+pub fn offline_uuid(username: str) -> Vec<u8> {
+    let material = Vec.new<u8>()
+    material.push_bytes(std.bytes.of_str("OfflinePlayer:"))
+    material.push_bytes(std.bytes.of_str(username))
+    let digest = std.crypto.md5(material.slice(0u64, material.len()))
+    let out = Vec.new<u8>()
+    let i = 0u64
+    loop {
+        if i >= 16u64 { return out }
+        let b = digest[i]
+        let v = if i == 6u64 {
+            (b & 0x0fu8) | 0x30u8
+        } else if i == 8u64 {
+            (b & 0x3fu8) | 0x80u8
+        } else {
+            b
+        }
+        out.push(v)
+        i = i + 1u64
+    }
+    out
+}
+
+fn try_var_u32(input: [u8], at: u64) -> Result<(u32, u64), Error> {
+    try {
+        Result.Ok { value: get_var_u32(input, at)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}
+
+fn try_var_i32(input: [u8], at: u64) -> Result<(i32, u64), Error> {
+    try {
+        Result.Ok { value: get_var_i32(input, at)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}
+
+fn try_i64(input: [u8], at: u64) -> Result<(i64, u64), Error> {
+    try {
+        Result.Ok { value: get_i64(input, at)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}
+
+fn try_i32(input: [u8], at: u64) -> Result<(i32, u64), Error> {
+    try {
+        Result.Ok { value: get_i32(input, at)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}
+
+fn try_string(input: [u8], at: u64) -> Result<(str, u64), Error> {
+    try {
+        Result.Ok { value: get_string_default(input, at)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}
+
+fn try_bytes(input: [u8], at: u64, n: u64) -> Result<(Vec<u8>, u64), Error> {
+    try {
+        Result.Ok { value: get_bytes(input, at, n)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}
+
+pub struct PacketView {
+    pub id: u32
+    pub body: Vec<u8>
+    pub fields_at: u64
+}
+
+pub fn packet_view(move body: Vec<u8>) -> Option<PacketView> {
+    match try_var_u32(body.slice(0u64, body.len()), 0u64) {
+        Result.Ok { value: (id, fields_at) } => Option.Some(PacketView { id: id, body: body, fields_at: fields_at }),
+        Result.Err { .. } => Option.None,
+    }
+}
+
+pub fn packet_var_i32(p: PacketView) -> Option<i32> {
+    match try_var_i32(p.body.slice(0u64, p.body.len()), p.fields_at) {
+        Result.Ok { value: (v, _) } => Option.Some(v),
+        Result.Err { .. } => Option.None,
+    }
+}
+
+pub fn packet_var_u32(p: PacketView) -> Option<u32> {
+    match try_var_u32(p.body.slice(0u64, p.body.len()), p.fields_at) {
+        Result.Ok { value: (v, _) } => Option.Some(v),
+        Result.Err { .. } => Option.None,
+    }
+}
+
+pub fn packet_i64(p: PacketView) -> Option<i64> {
+    match try_i64(p.body.slice(0u64, p.body.len()), p.fields_at) {
+        Result.Ok { value: (v, _) } => Option.Some(v),
+        Result.Err { .. } => Option.None,
+    }
+}
+
+pub fn packet_i32(p: PacketView) -> Option<i32> {
+    match try_i32(p.body.slice(0u64, p.body.len()), p.fields_at) {
+        Result.Ok { value: (v, _) } => Option.Some(v),
+        Result.Err { .. } => Option.None,
+    }
+}
+
+pub fn packet_string(p: PacketView) -> Option<str> {
+    match try_string(p.body.slice(0u64, p.body.len()), p.fields_at) {
+        Result.Ok { value: (v, _) } => Option.Some(v),
+        Result.Err { .. } => Option.None,
+    }
+}
+
+pub fn packet_uuid(p: PacketView) -> Option<Vec<u8>> {
+    match try_bytes(p.body.slice(0u64, p.body.len()), p.fields_at, 16u64) {
+        Result.Ok { value: (v, _) } => Option.Some(v),
+        Result.Err { .. } => Option.None,
+    }
+}
