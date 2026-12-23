@@ -244,7 +244,7 @@ test "an observation tick is the core clock, not the sequence" {
         let before = monotonic_ms()
         assert before > 0u64
         assert frame_reserve(creator, RING_OBS) == SHM_OK
-        assert write_observation(creator, 1u64) == SHM_OK
+        assert write_observation(creator, 1u64, shm.ObservationSnapshot.empty()) == SHM_OK
         assert frame_commit(creator, RING_OBS) == SHM_OK
         let first = frame_get(peer, RING_OBS, OBS_WORD_TICK_MS)
         assert frame_get(peer, RING_OBS, OBS_WORD_SEQ) == 1u64
@@ -253,7 +253,7 @@ test "an observation tick is the core clock, not the sequence" {
         // sequence, this frame's tick would run away with it.
         let far = monotonic_ms() + 1000000000u64
         assert frame_reserve(creator, RING_OBS) == SHM_OK
-        assert write_observation(creator, far) == SHM_OK
+        assert write_observation(creator, far, shm.ObservationSnapshot.empty()) == SHM_OK
         assert frame_commit(creator, RING_OBS) == SHM_OK
         let second = frame_get(peer, RING_OBS, OBS_WORD_TICK_MS)
         assert frame_get(peer, RING_OBS, OBS_WORD_SEQ) == far
@@ -286,13 +286,220 @@ test "write_observation clears every reserved word" {
         }
         assert frame_abort(creator, RING_OBS) == SHM_OK
         assert frame_reserve(creator, RING_OBS) == SHM_OK
-        assert write_observation(creator, 3u64) == SHM_OK
+        assert write_observation(creator, 3u64, shm.ObservationSnapshot.empty()) == SHM_OK
         assert frame_commit(creator, RING_OBS) == SHM_OK
         assert ready(peer, RING_OBS) == 1i32
         let check = 0u32
         while check < OBS_RESERVED_WORDS {
             assert frame_get(peer, RING_OBS, OBS_WORD_RESERVED + check) == 0u64
             check = check + 1u32
+        }
+        assert frame_release(peer, RING_OBS) == SHM_OK
+        assert destroy_channel(peer) == SHM_OK
+        assert destroy_channel(creator) == SHM_OK
+    }
+}
+
+test "write_observation overwrites every word of a dirty observation slot" {
+    provide { Shm } {
+        let token = process_token(4255u32)
+        let creator = create_channel(token, 2u64, 2u64)
+        assert creator != 0u64
+        let peer = open_channel(token)
+        assert peer != 0u64
+
+        // Dirty all 152 words of the slot the next reservation hands out.
+        assert frame_reserve(creator, RING_OBS) == SHM_OK
+        let dirty = 0u32
+        while dirty < OBS_WORDS {
+            assert frame_put(creator, RING_OBS, dirty, 0xDEAD0000u64 + dirty.to_u64()) == SHM_OK
+            dirty = dirty + 1u32
+        }
+        assert frame_abort(creator, RING_OBS) == SHM_OK
+
+        let embedding: [i64; 16] = [424242i64; 16]
+        embedding[0] = 7i64
+        embedding[1] = -8i64
+        embedding[2] = 9i64
+        let entities: [shm.EntitySnapshot; 8] = [shm.EntitySnapshot.empty(); 8]
+        entities[0] = shm.EntitySnapshot {
+            id: 1001u64,
+            kind: -5i64,
+            flags: 5u64,
+            pos_x: -1000i64,
+            pos_y: 65000i64,
+            pos_z: 2000i64,
+            distance_milli: 1234i64,
+            health_milli: 19000i64,
+        }
+        entities[1] = shm.EntitySnapshot {
+            id: 1002u64,
+            kind: 42i64,
+            flags: 2u64,
+            pos_x: 500i64,
+            pos_y: 64000i64,
+            pos_z: -700i64,
+            distance_milli: 987i64,
+            health_milli: 15000i64,
+        }
+        // Rows past the counts hold sentinels that must not be published.
+        entities[2] = shm.EntitySnapshot {
+            id: 9002u64,
+            kind: 9002i64,
+            flags: 9002u64,
+            pos_x: 9002i64,
+            pos_y: 9002i64,
+            pos_z: 9002i64,
+            distance_milli: 9002i64,
+            health_milli: 9002i64,
+        }
+        let clusters: [shm.ClusterSnapshot; 8] = [shm.ClusterSnapshot.empty(); 8]
+        clusters[0] = shm.ClusterSnapshot {
+            center_x: 3000i64,
+            center_y: 65000i64,
+            center_z: -4000i64,
+            weight: 17u64,
+            kind: 9u64,
+            score_milli: 850i64,
+        }
+        clusters[1] = shm.ClusterSnapshot {
+            center_x: 9100i64,
+            center_y: 9100i64,
+            center_z: 9100i64,
+            weight: 9100u64,
+            kind: 9100u64,
+            score_milli: 9100i64,
+        }
+        let snapshot = shm.ObservationSnapshot {
+            pos_x: -111000i64,
+            pos_y: 64000i64,
+            pos_z: 222000i64,
+            yaw_milli: -45000i64,
+            pitch_milli: 15000i64,
+            vel_x: -500i64,
+            vel_y: 200i64,
+            vel_z: 300i64,
+            health_milli: 17500i64,
+            hunger_milli: 18000i64,
+            own_flags: 53u64,
+            dimension: 2u64,
+            entity_count: 2u64,
+            cluster_count: 1u64,
+            goal_dims: 3u64,
+            goal_hash: 0x9E3779B97F4A7C15u64,
+            goal_embedding: embedding,
+            entities: entities,
+            clusters: clusters,
+        }
+        let before = monotonic_ms()
+        assert frame_reserve(creator, RING_OBS) == SHM_OK
+        assert write_observation(creator, 777u64, snapshot) == SHM_OK
+        assert frame_commit(creator, RING_OBS) == SHM_OK
+        let after = monotonic_ms()
+        assert ready(peer, RING_OBS) == 1i32
+
+        // Word indexes are the SDK's observation field offsets; row strides
+        // match the fields ObservationView.entity() and .cluster() decode.
+        assert frame_get(peer, RING_OBS, 0u32) == 777u64
+        let tick = frame_get(peer, RING_OBS, 1u32)
+        assert tick >= before
+        assert tick <= after
+        assert tick != 777u64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 2u32)) == -111000i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 3u32)) == 64000i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 4u32)) == 222000i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 5u32)) == -45000i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 6u32)) == 15000i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 7u32)) == -500i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 8u32)) == 200i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 9u32)) == 300i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 10u32)) == 17500i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 11u32)) == 18000i64
+        assert frame_get(peer, RING_OBS, 12u32) == 53u64
+        assert frame_get(peer, RING_OBS, 13u32) == 2u64
+        assert frame_get(peer, RING_OBS, 14u32) == 2u64
+        assert frame_get(peer, RING_OBS, 15u32) == 1u64
+        assert frame_get(peer, RING_OBS, 16u32) == 3u64
+        assert frame_get(peer, RING_OBS, 17u32) == 0x9E3779B97F4A7C15u64
+
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 18u32)) == 7i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 19u32)) == -8i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 20u32)) == 9i64
+        let embed_word = OBS_WORD_GOAL_EMBEDDING + 3u32
+        let embed_end = OBS_WORD_GOAL_EMBEDDING + std.u64.to_u32(OBS_EMBEDDING_DIMS)
+        while embed_word < embed_end {
+            assert frame_get(peer, RING_OBS, embed_word) == 0u64
+            embed_word = embed_word + 1u32
+        }
+
+        assert frame_get(peer, RING_OBS, 34u32) == 1001u64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 35u32)) == -5i64
+        assert frame_get(peer, RING_OBS, 36u32) == 5u64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 37u32)) == -1000i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 38u32)) == 65000i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 39u32)) == 2000i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 40u32)) == 1234i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 41u32)) == 19000i64
+        assert frame_get(peer, RING_OBS, 42u32) == 1002u64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 43u32)) == 42i64
+        assert frame_get(peer, RING_OBS, 44u32) == 2u64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 45u32)) == 500i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 46u32)) == 64000i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 47u32)) == -700i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 48u32)) == 987i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 49u32)) == 15000i64
+        let entity_tail = 50u32
+        while entity_tail < OBS_WORD_CLUSTERS {
+            assert frame_get(peer, RING_OBS, entity_tail) == 0u64
+            entity_tail = entity_tail + 1u32
+        }
+
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 98u32)) == 3000i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 99u32)) == 65000i64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 100u32)) == -4000i64
+        assert frame_get(peer, RING_OBS, 101u32) == 17u64
+        assert frame_get(peer, RING_OBS, 102u32) == 9u64
+        assert std.u64.to_i64(frame_get(peer, RING_OBS, 103u32)) == 850i64
+        let cluster_tail = 104u32
+        while cluster_tail < OBS_WORD_RESERVED {
+            assert frame_get(peer, RING_OBS, cluster_tail) == 0u64
+            cluster_tail = cluster_tail + 1u32
+        }
+        let reserved = 0u32
+        while reserved < OBS_RESERVED_WORDS {
+            assert frame_get(peer, RING_OBS, OBS_WORD_RESERVED + reserved) == 0u64
+            reserved = reserved + 1u32
+        }
+        assert frame_release(peer, RING_OBS) == SHM_OK
+        assert destroy_channel(peer) == SHM_OK
+        assert destroy_channel(creator) == SHM_OK
+    }
+}
+
+test "an empty observation snapshot zeroes every other word of a dirty slot" {
+    provide { Shm } {
+        let token = process_token(4256u32)
+        let creator = create_channel(token, 2u64, 2u64)
+        assert creator != 0u64
+        let peer = open_channel(token)
+        assert peer != 0u64
+        assert frame_reserve(creator, RING_OBS) == SHM_OK
+        let dirty = 0u32
+        while dirty < OBS_WORDS {
+            assert frame_put(creator, RING_OBS, dirty, 0xBEEF0000u64 + dirty.to_u64()) == SHM_OK
+            dirty = dirty + 1u32
+        }
+        assert frame_abort(creator, RING_OBS) == SHM_OK
+        assert frame_reserve(creator, RING_OBS) == SHM_OK
+        assert write_observation(creator, 9u64, shm.ObservationSnapshot.empty()) == SHM_OK
+        assert frame_commit(creator, RING_OBS) == SHM_OK
+        assert ready(peer, RING_OBS) == 1i32
+        assert frame_get(peer, RING_OBS, OBS_WORD_SEQ) == 9u64
+        assert frame_get(peer, RING_OBS, OBS_WORD_TICK_MS) > 0u64
+        let word = OBS_WORD_POS_X
+        while word < OBS_WORDS {
+            assert frame_get(peer, RING_OBS, word) == 0u64
+            word = word + 1u32
         }
         assert frame_release(peer, RING_OBS) == SHM_OK
         assert destroy_channel(peer) == SHM_OK

@@ -1,0 +1,113 @@
+namespace shm
+
+/// One nearby entity row of McObservationFrame (8 words, mcbot_shm_entity).
+///
+/// Field order is word order: +0 id, +1 kind, +2 flags, +3..+5 position,
+/// +6 distance and +7 health. The SDK decodes the same row layout in
+/// ObservationView.entity().
+@derive(Copy)
+pub struct EntitySnapshot {
+    pub id: u64
+    pub kind: i64
+    pub flags: u64
+    pub pos_x: i64
+    pub pos_y: i64
+    pub pos_z: i64
+    pub distance_milli: i64
+    pub health_milli: i64
+}
+
+/// A zero entity row: no id, kind, flags, position, distance or health.
+pub fn EntitySnapshot.empty() -> EntitySnapshot {
+    EntitySnapshot {
+        id: 0u64,
+        kind: 0i64,
+        flags: 0u64,
+        pos_x: 0i64,
+        pos_y: 0i64,
+        pos_z: 0i64,
+        distance_milli: 0i64,
+        health_milli: 0i64,
+    }
+}
+
+/// One particle cluster row of McObservationFrame (6 words, mcbot_shm_cluster).
+///
+/// Field order is word order: +0..+2 center, +3 weight, +4 kind, +5 score.
+/// The SDK decodes the same row layout in ObservationView.cluster().
+@derive(Copy)
+pub struct ClusterSnapshot {
+    pub center_x: i64
+    pub center_y: i64
+    pub center_z: i64
+    pub weight: u64
+    pub kind: u64
+    pub score_milli: i64
+}
+
+/// A zero cluster row: no center, weight, kind or score.
+pub fn ClusterSnapshot.empty() -> ClusterSnapshot {
+    ClusterSnapshot {
+        center_x: 0i64,
+        center_y: 0i64,
+        center_z: 0i64,
+        weight: 0u64,
+        kind: 0u64,
+        score_milli: 0i64,
+    }
+}
+
+/// Everything one McObservationFrame carries besides seq, tick_ms and the
+/// reserved words, mirrored from mcbot_shm.h in frame word order.
+///
+/// entity_count, cluster_count and goal_dims bound the valid prefixes of
+/// entities, clusters and goal_embedding. The writer zeroes rows and embedding
+/// entries past those counts, so no stale frame word survives in a slot.
+/// A snapshot is borrowed by the frame writer, so it does not derive Copy.
+pub struct ObservationSnapshot {
+    pub pos_x: i64
+    pub pos_y: i64
+    pub pos_z: i64
+    pub yaw_milli: i64
+    pub pitch_milli: i64
+    pub vel_x: i64
+    pub vel_y: i64
+    pub vel_z: i64
+    pub health_milli: i64
+    pub hunger_milli: i64
+    pub own_flags: u64
+    pub dimension: u64
+    pub entity_count: u64
+    pub cluster_count: u64
+    pub goal_dims: u64
+    pub goal_hash: u64
+    pub goal_embedding: [i64; 16]
+    pub entities: [EntitySnapshot; 8]
+    pub clusters: [ClusterSnapshot; 8]
+}
+
+/// A snapshot of an empty frame: every field zero, so a tick with no gameplay
+/// state publishes a fully initialized observation instead of slot residue.
+pub fn ObservationSnapshot.empty() -> ObservationSnapshot {
+    ObservationSnapshot {
+        pos_x: 0i64,
+        pos_y: 0i64,
+        pos_z: 0i64,
+        yaw_milli: 0i64,
+        pitch_milli: 0i64,
+        vel_x: 0i64,
+        vel_y: 0i64,
+        vel_z: 0i64,
+        health_milli: 0i64,
+        hunger_milli: 0i64,
+        own_flags: 0u64,
+        dimension: 0u64,
+        entity_count: 0u64,
+        cluster_count: 0u64,
+        goal_dims: 0u64,
+        goal_hash: 0u64,
+        goal_embedding: [0i64; 16],
+        entities: [EntitySnapshot.empty(); 8],
+        clusters: [ClusterSnapshot.empty(); 8],
+    }
+}

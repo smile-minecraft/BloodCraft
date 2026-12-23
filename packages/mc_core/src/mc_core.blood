@@ -465,34 +465,105 @@ pub fn record_policy(channel: u64, seq: u64) -> i32 needs { Shm } {
     committed
 }
 
-/// Writes the frame words the channel itself owns in an observation: the
-/// sequence, the tick, the counts of the arrays the caller may fill and every
-/// reserved word. The tick is the core's monotonic clock, never the sequence:
+/// Writes one word of the observation frame the caller has reserved on the
+/// obs ring. Keeps the first error so the frame writer stops at the word the
+/// channel refused.
+fn put_observation_word(channel: u64, word: u32, value: u64, code: i32) -> i32 needs { Shm } {
+    if code == SHM_OK {
+        Shm.produce_put(channel, RING_OBS, word, value)
+    } else {
+        code
+    }
+}
+
+/// Writes every word of a McObservationFrame from the snapshot, so a slot
+/// that held an earlier frame cannot leak a stale field into the new
+/// observation. The tick is the core's monotonic clock, never the sequence:
 /// a policy that measures a latency from two observations needs a real clock.
-/// The gameplay fields (own state, entities, clusters, goal embedding) belong
-/// to the caller, which writes them with frame_put() between frame_reserve()
-/// and frame_commit().
-pub fn write_observation(channel: u64, seq: u64) -> i32 needs { Shm } {
+///
+/// Rows past entity_count and cluster_count and embedding entries past
+/// goal_dims are zeroed whatever the snapshot arrays hold, and every reserved
+/// word is zero. The caller reserves the slot with frame_reserve() first and
+/// publishes the frame with frame_commit().
+pub fn write_observation(channel: u64, seq: u64, snapshot: shm.ObservationSnapshot) -> i32 needs { Shm } {
     let tick = Shm.monotonic_ms()
-    let code = Shm.produce_put(channel, RING_OBS, OBS_WORD_SEQ, seq)
-    if code == SHM_OK {
-        code = Shm.produce_put(channel, RING_OBS, OBS_WORD_TICK_MS, tick)
+    let code = put_observation_word(channel, OBS_WORD_SEQ, seq, SHM_OK)
+    code = put_observation_word(channel, OBS_WORD_TICK_MS, tick, code)
+    code = put_observation_word(channel, OBS_WORD_POS_X, std.i64.to_u64(snapshot.pos_x), code)
+    code = put_observation_word(channel, OBS_WORD_POS_Y, std.i64.to_u64(snapshot.pos_y), code)
+    code = put_observation_word(channel, OBS_WORD_POS_Z, std.i64.to_u64(snapshot.pos_z), code)
+    code = put_observation_word(channel, OBS_WORD_YAW_MILLI, std.i64.to_u64(snapshot.yaw_milli), code)
+    code = put_observation_word(channel, OBS_WORD_PITCH_MILLI, std.i64.to_u64(snapshot.pitch_milli), code)
+    code = put_observation_word(channel, OBS_WORD_VEL_X, std.i64.to_u64(snapshot.vel_x), code)
+    code = put_observation_word(channel, OBS_WORD_VEL_Y, std.i64.to_u64(snapshot.vel_y), code)
+    code = put_observation_word(channel, OBS_WORD_VEL_Z, std.i64.to_u64(snapshot.vel_z), code)
+    code = put_observation_word(channel, OBS_WORD_HEALTH_MILLI, std.i64.to_u64(snapshot.health_milli), code)
+    code = put_observation_word(channel, OBS_WORD_HUNGER_MILLI, std.i64.to_u64(snapshot.hunger_milli), code)
+    code = put_observation_word(channel, OBS_WORD_OWN_FLAGS, snapshot.own_flags, code)
+    code = put_observation_word(channel, OBS_WORD_DIMENSION, snapshot.dimension, code)
+    code = put_observation_word(channel, OBS_WORD_ENTITY_COUNT, snapshot.entity_count, code)
+    code = put_observation_word(channel, OBS_WORD_CLUSTER_COUNT, snapshot.cluster_count, code)
+    code = put_observation_word(channel, OBS_WORD_GOAL_DIMS, snapshot.goal_dims, code)
+    code = put_observation_word(channel, OBS_WORD_GOAL_HASH, snapshot.goal_hash, code)
+
+    let dim = 0u64
+    while code == SHM_OK && dim < OBS_EMBEDDING_DIMS {
+        let value = if dim < snapshot.goal_dims {
+            std.i64.to_u64(snapshot.goal_embedding[dim])
+        } else {
+            0u64
+        }
+        code = put_observation_word(channel, OBS_WORD_GOAL_EMBEDDING + std.u64.to_u32(dim), value, code)
+        dim = dim + 1u64
     }
-    if code == SHM_OK {
-        code = Shm.produce_put(channel, RING_OBS, OBS_WORD_ENTITY_COUNT, 0u64)
+
+    let row = 0u64
+    while code == SHM_OK && row < OBS_ENTITIES {
+        let base = OBS_WORD_ENTITIES + std.u64.to_u32(row) * OBS_ENTITY_WORDS
+        if row < snapshot.entity_count {
+            let entity = snapshot.entities[row]
+            code = put_observation_word(channel, base, entity.id, code)
+            code = put_observation_word(channel, base + 1u32, std.i64.to_u64(entity.kind), code)
+            code = put_observation_word(channel, base + 2u32, entity.flags, code)
+            code = put_observation_word(channel, base + 3u32, std.i64.to_u64(entity.pos_x), code)
+            code = put_observation_word(channel, base + 4u32, std.i64.to_u64(entity.pos_y), code)
+            code = put_observation_word(channel, base + 5u32, std.i64.to_u64(entity.pos_z), code)
+            code = put_observation_word(channel, base + 6u32, std.i64.to_u64(entity.distance_milli), code)
+            code = put_observation_word(channel, base + 7u32, std.i64.to_u64(entity.health_milli), code)
+        } else {
+            let field = 0u32
+            while code == SHM_OK && field < OBS_ENTITY_WORDS {
+                code = put_observation_word(channel, base + field, 0u64, code)
+                field = field + 1u32
+            }
+        }
+        row = row + 1u64
     }
-    if code == SHM_OK {
-        code = Shm.produce_put(channel, RING_OBS, OBS_WORD_CLUSTER_COUNT, 0u64)
+
+    let cluster_row = 0u64
+    while code == SHM_OK && cluster_row < OBS_CLUSTERS {
+        let base = OBS_WORD_CLUSTERS + std.u64.to_u32(cluster_row) * OBS_CLUSTER_WORDS
+        if cluster_row < snapshot.cluster_count {
+            let cluster = snapshot.clusters[cluster_row]
+            code = put_observation_word(channel, base, std.i64.to_u64(cluster.center_x), code)
+            code = put_observation_word(channel, base + 1u32, std.i64.to_u64(cluster.center_y), code)
+            code = put_observation_word(channel, base + 2u32, std.i64.to_u64(cluster.center_z), code)
+            code = put_observation_word(channel, base + 3u32, cluster.weight, code)
+            code = put_observation_word(channel, base + 4u32, cluster.kind, code)
+            code = put_observation_word(channel, base + 5u32, std.i64.to_u64(cluster.score_milli), code)
+        } else {
+            let field = 0u32
+            while code == SHM_OK && field < OBS_CLUSTER_WORDS {
+                code = put_observation_word(channel, base + field, 0u64, code)
+                field = field + 1u32
+            }
+        }
+        cluster_row = cluster_row + 1u64
     }
-    if code == SHM_OK {
-        code = Shm.produce_put(channel, RING_OBS, OBS_WORD_GOAL_DIMS, 0u64)
-    }
-    if code == SHM_OK {
-        code = Shm.produce_put(channel, RING_OBS, OBS_WORD_GOAL_HASH, 0u64)
-    }
+
     let reserved = 0u32
     while code == SHM_OK && reserved < OBS_RESERVED_WORDS {
-        code = Shm.produce_put(channel, RING_OBS, OBS_WORD_RESERVED + reserved, 0u64)
+        code = put_observation_word(channel, OBS_WORD_RESERVED + reserved, 0u64, code)
         reserved = reserved + 1u32
     }
     code
@@ -529,7 +600,7 @@ pub fn core_tick(channel: u64, seq: u64, timeout_ms: u64) -> i32 needs { Shm } {
     }
     let published = 0i32
     if Shm.produce_reserve(channel, RING_OBS) == SHM_OK {
-        if write_observation(channel, seq) != SHM_OK {
+        if write_observation(channel, seq, shm.ObservationSnapshot.empty()) != SHM_OK {
             frame_abort(channel, RING_OBS)
         } else if Shm.produce_commit(channel, RING_OBS) == SHM_OK {
             published = 1i32
@@ -691,7 +762,7 @@ pub fn self_check() -> i32 needs { Shm, HostAbi } {
     let tick_before = Shm.monotonic_ms()
     let published = 0i32
     if Shm.produce_reserve(creator, RING_OBS) == SHM_OK {
-        if write_observation(creator, 41u64) != SHM_OK {
+        if write_observation(creator, 41u64, shm.ObservationSnapshot.empty()) != SHM_OK {
             frame_abort(creator, RING_OBS)
         } else {
             published = Shm.produce_commit(creator, RING_OBS)
