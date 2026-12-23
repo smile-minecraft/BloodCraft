@@ -1,0 +1,112 @@
+namespace mc_mcp
+
+/// Size of one stdin read chunk. Lines are assembled here, so a read never
+/// allocates more than this on top of the capped line buffer.
+const STDIO_CHUNK_BYTES: u64 = 4096u64
+
+/// Serves MCP over newline-delimited JSON-RPC on standard input and output
+/// with the default server policy. Returns 0 on a clean end of input and 2
+/// when reading or writing the transport fails.
+pub fn serve_stdio(options: ServerOptions) -> u8 needs { BotBackend, std.sys.Stdio } {
+    serve_stdio_with(TransportConfig { options })
+}
+
+/// Serves MCP over stdio with explicit transport limits and server options.
+/// Each input line is one JSON-RPC message; blank lines are ignored, malformed
+/// messages get a JSON-RPC parse error, and lines beyond the payload limit get
+/// an invalid-request error without growing the buffer further.
+pub fn serve_stdio_with(config: TransportConfig) -> u8 needs { BotBackend, std.sys.Stdio } {
+    let chunk = std.bytes.Bytes.with_capacity(STDIO_CHUNK_BYTES)
+    let line = std.bytes.Bytes.with_capacity(1024u64)
+    let discarding = false
+    loop {
+        chunk.clear()
+        let n = try {
+            std.sys.Stdio.read_in_max(mut chunk, STDIO_CHUNK_BYTES)?
+        } catch {
+            std.sys.IoError { .. } => {
+                return 2u8
+            }
+        }
+        if n == 0u64 {
+            if discarding {
+                let oversize = error_response(jsonrpc.RpcError.invalid_request_msg("payload exceeds maximum size"))
+                if !write_line(oversize.view_of()) {
+                    return 2u8
+                }
+            } else {
+                trim_trailing_cr(mut line)
+                if line.len() > 0u64 {
+                    if !answer_line(line, config) {
+                        return 2u8
+                    }
+                }
+            }
+            return 0u8
+        }
+        let bytes = chunk.view_of()
+        let at = 0u64
+        while at < bytes.len() {
+            let b = bytes[at]
+            if b == '\n' {
+                if discarding {
+                    discarding = false
+                    line.clear()
+                    let oversize = error_response(jsonrpc.RpcError.invalid_request_msg("payload exceeds maximum size"))
+                    if !write_line(oversize.view_of()) {
+                        return 2u8
+                    }
+                } else {
+                    trim_trailing_cr(mut line)
+                    if line.len() > 0u64 {
+                        if !answer_line(line, config) {
+                            return 2u8
+                        }
+                    }
+                    line.clear()
+                }
+            } else if !discarding {
+                if line.len() < config.limits.max_payload_bytes {
+                    line.push_byte(b)
+                } else if line.len() == config.limits.max_payload_bytes && b == '\r' {
+                    // The CR of a CRLF ending is not payload, so a line of
+                    // exactly max_payload_bytes still fits before it.
+                    line.push_byte(b)
+                } else {
+                    discarding = true
+                    line.clear()
+                }
+            }
+            at = at + 1u64
+        }
+    }
+}
+
+/// Drops the carriage return of a CRLF line ending before decoding.
+priv fn trim_trailing_cr(mut line: std.bytes.Bytes) {
+    if line.len() > 0u64 && line.byte(line.len() - 1u64) == '\r' {
+        line.truncate(line.len() - 1u64)
+    }
+}
+
+/// Handles one complete line and writes its response, if it has one. Returns
+/// false when the response could not be written.
+priv fn answer_line(line: std.bytes.Bytes, config: TransportConfig) -> bool needs { BotBackend, std.sys.Stdio } {
+    match handle_payload(line.view_of(), config) {
+        .None => true,
+        .Some(response) => write_line(response.view_of()),
+    }
+}
+
+/// Writes one response line to standard output.
+priv fn write_line(payload: [u8]) -> bool needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 1u64)
+    out.push_bytes(payload)
+    out.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(out.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

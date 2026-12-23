@@ -116,7 +116,7 @@ def module_table() -> dict[str, dict[str, object]]:
             **common,
             "root": "packages/mc_mcp",
             "namespaces": {"mc_core", "std", "jsonrpc"},
-            "deps": {"mc_core"},
+            "deps": {"mc_core", "jsonrpc"},
         },
         "packages/mc_render": {
             **common,
@@ -137,6 +137,12 @@ def module_table() -> dict[str, dict[str, object]]:
             "root": "tests/integration",
             "namespaces": {"mc_proto", "mc_core", "mc_mcp", "mc_render", "std"},
             "deps": {"mc_proto", "mc_core", "mc_mcp", "mc_render"},
+        },
+        "tests/mcp-e2e": {
+            **common,
+            "root": "tests/mcp-e2e",
+            "namespaces": {"mc_mcp", "std"},
+            "deps": {"mc_mcp"},
         },
         "sdk/python": {
             **common,

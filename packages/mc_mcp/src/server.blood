@@ -4,6 +4,7 @@ namespace mc_mcp
 pub const SERVER_INSTRUCTIONS: str = "Minecraft bot tools. tools/list shows only the lifecycle and observe categories by default; request more with tools/list params {\"category\": \"<name>\"} or {\"categories\": [\"<name>\", ...]}. Start with bot_spawn to get a bot_id."
 
 /// Server-side policy for one seam call.
+@derive(Copy, std.Eq)
 pub struct ServerOptions {
     /// Bot instances this server may hold at once.
     pub max_bots: u64 = MAX_BOT_INSTANCES

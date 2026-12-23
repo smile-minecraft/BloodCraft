@@ -1,0 +1,16 @@
+namespace mc_mcp_e2e
+
+test "the SSE transport binds loopback only" {
+    let addr = mc_mcp.sse_bind_addr(8765u16)
+    match addr {
+        std.sys.SocketAddr.V4 { ip, port } => {
+            assert ip == std.sys.Ipv4Addr.from_bits(0x7f00_0001u32)
+            assert port == 8765u16
+        }
+        _ => assert false
+    }
+}
+
+test "the SSE default port matches the CLI default" {
+    assert mc_mcp.SSE_DEFAULT_PORT == 8765u16
+}

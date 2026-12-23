@@ -1,0 +1,186 @@
+namespace mc_mcp
+
+/// Policy and codec limits for one MCP transport session. The server options
+/// drive the tool layer (bot cap, raw packet opt-in) and the jsonrpc options
+/// bound every incoming payload and batch.
+@derive(Copy, std.Eq)
+pub struct TransportConfig {
+    pub options: ServerOptions = ServerOptions {}
+    pub limits: jsonrpc.Options = jsonrpc.Options {}
+}
+
+/// Default transport policy: the server defaults plus jsonrpc's 16 MiB payload
+/// and 1024 item batch limits.
+pub fn TransportConfig.default() -> TransportConfig {
+    TransportConfig {
+        options: ServerOptions {},
+        limits: jsonrpc.Options {},
+    }
+}
+
+/// Returns a copy of `config` with the inbound payload limit replaced.
+pub fn TransportConfig.with_max_payload_bytes(config: TransportConfig, max_payload_bytes: u64) -> TransportConfig {
+    TransportConfig {
+        limits: config.limits.with_max_payload_bytes(max_payload_bytes),
+        ..config
+    }
+}
+
+/// One encoded JSON-RPC reply, before it is written to the transport.
+priv enum Reply {
+    Result { id: jsonrpc.Id, value: std.json.Value }
+    Failure { id: jsonrpc.Id, error: jsonrpc.RpcError }
+}
+
+/// Serializes one JSON-RPC error object with a null id into a response buffer.
+pub fn error_response(err: jsonrpc.RpcError) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(jsonrpc.Id.null(), err, mut out)
+    out
+}
+
+/// Maps a jsonrpc parse failure onto the protocol error a transport sends.
+priv fn rpc_error_of_parse(err: jsonrpc.Error) -> jsonrpc.RpcError {
+    match err.kind {
+        .ParseError => jsonrpc.RpcError.parse_error(),
+        .PayloadTooLarge => jsonrpc.RpcError.invalid_request_msg("payload exceeds maximum size"),
+        .BatchEmpty => jsonrpc.RpcError.invalid_request_msg("empty JSON-RPC batch"),
+        .BatchTooLarge => jsonrpc.RpcError.invalid_request_msg("batch exceeds maximum length"),
+        _ => jsonrpc.RpcError.invalid_request(),
+    }
+}
+
+/// Maps a tool-layer protocol failure onto its JSON-RPC error object. Tool
+/// execution failures never reach here; they answer as MCP tool results with
+/// isError set.
+priv fn rpc_error_of_tool(err: ToolError) -> jsonrpc.RpcError {
+    match err {
+        ToolError.UnknownMethod { method } => {
+            let data = std.json.object()
+            data.push("code", jstr(FAIL_METHOD_NOT_FOUND))
+            data.push("method", jstr(method))
+            jsonrpc.RpcError.with_data(jsonrpc.ERR_METHOD_NOT_FOUND, "method not found: ${method}", data.finish())
+        }
+        ToolError.BadParams { detail } => {
+            let data = std.json.object()
+            data.push("code", jstr(FAIL_INVALID_PARAMS))
+            data.push("detail", jstr(detail))
+            jsonrpc.RpcError.with_data(jsonrpc.ERR_INVALID_PARAMS, "invalid params: ${detail}", data.finish())
+        }
+        ToolError.UnknownTool { tool } => {
+            let data = std.json.object()
+            data.push("code", jstr(FAIL_UNKNOWN_TOOL))
+            data.push("tool", jstr(tool))
+            jsonrpc.RpcError.with_data(jsonrpc.ERR_INVALID_PARAMS, "unknown tool: ${tool}", data.finish())
+        }
+        ToolError.InvalidArgument { tool, field, detail } => {
+            let data = std.json.object()
+            data.push("code", jstr(FAIL_INVALID_ARGUMENT))
+            data.push("tool", jstr(tool))
+            data.push("field", jstr(field))
+            data.push("detail", jstr(detail))
+            jsonrpc.RpcError.with_data(
+                jsonrpc.ERR_INVALID_PARAMS,
+                "invalid argument ${field} for ${tool}: ${detail}",
+                data.finish(),
+            )
+        }
+        ToolError.Execution { tool, code, message } => {
+            let data = std.json.object()
+            data.push("code", jstr(code))
+            data.push("tool", jstr(tool))
+            jsonrpc.RpcError.with_data(jsonrpc.ERR_INTERNAL_ERROR, message.clone(), data.finish())
+        }
+    }
+}
+
+/// Dispatches one decoded JSON-RPC request and builds its reply. MCP tool
+/// execution failures stay tool results (`isError: true`), while protocol
+/// failures become JSON-RPC error objects.
+priv fn reply_of_request(request: jsonrpc.Request, options: ServerOptions) -> Reply needs { BotBackend } {
+    let jsonrpc.Request { id, method, params } = request
+    let raw_params = match params {
+        .None => "",
+        .Some(text) => text,
+    }
+    match dispatch(method, raw_params, options) {
+        .Ok(value) => Reply.Result { id: id.clone(), value },
+        .Err(ToolError.Execution { tool, code, message }) => Reply.Result {
+            id: id.clone(),
+            value: tool_failure(tool, code, message),
+        },
+        .Err(other) => Reply.Failure { id: id.clone(), error: rpc_error_of_tool(other) },
+    }
+}
+
+/// Turns one incoming item into a reply, or `.None` for a notification.
+priv fn reply_of_item(item: jsonrpc.IncomingItem, options: ServerOptions) -> Option<Reply> needs { BotBackend } {
+    match item {
+        jsonrpc.IncomingItem.Request { request } => .Some(reply_of_request(request, options)),
+        jsonrpc.IncomingItem.Notification { notification } => {
+            let _ = notification
+            .None
+        }
+        jsonrpc.IncomingItem.Invalid { id, error } => .Some(Reply.Failure { id: id.clone(), error: error.clone() }),
+    }
+}
+
+/// Appends one reply object to a JSON-RPC response buffer.
+priv fn append_reply(mut out: std.bytes.Bytes, reply: Reply) {
+    match reply {
+        Reply.Result { id, value } => jsonrpc.encode_result_into(id, value, mut out),
+        Reply.Failure { id, error } => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+/// Decodes one JSON-RPC payload (single request, notification, batch or
+/// malformed message), runs it through the MCP tool seam and returns the
+/// serialized response bytes. Notifications and notification-only batches
+/// return `.None` because JSON-RPC gives them no response.
+pub fn handle_payload(payload: [u8], config: TransportConfig) -> Option<std.bytes.Bytes> needs { BotBackend } {
+    let parsed: Result<jsonrpc.Incoming, jsonrpc.Error> = try {
+        .Ok(jsonrpc.parse_incoming_bytes_with(payload, config.limits)?)
+    } catch {
+        err => .Err(err),
+    }
+    let incoming = match parsed {
+        .Ok(value) => value,
+        .Err(err) => {
+            return .Some(error_response(rpc_error_of_parse(err)))
+        }
+    }
+    match incoming {
+        jsonrpc.Incoming.Single { item } => match reply_of_item(item, config.options) {
+            .None => .None,
+            .Some(reply) => {
+                let out = std.bytes.Bytes.new()
+                append_reply(mut out, reply)
+                .Some(out)
+            }
+        },
+        jsonrpc.Incoming.Batch { items } => {
+            let body = std.bytes.Bytes.new()
+            let count = 0u64
+            for item in items {
+                match reply_of_item(item, config.options) {
+                    .None => (),
+                    .Some(reply) => {
+                        if count > 0u64 {
+                            body.push_byte(',')
+                        }
+                        append_reply(mut body, reply)
+                        count = count + 1u64
+                    }
+                }
+            }
+            if count == 0u64 {
+                return .None
+            }
+            let out = std.bytes.Bytes.new()
+            out.push_byte('[')
+            out.push_bytes(body.view_of())
+            out.push_byte(']')
+            .Some(out)
+        }
+    }
+}

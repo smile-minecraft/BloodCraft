@@ -60,7 +60,7 @@ export CFLAGS MCBOT_CFLAGS MACOSX_DEPLOYMENT_TARGET SHM_LIBS
 
 .PHONY: all verify dirs toolchain ffi-thin-lib ffi-thin-dylib codegen codegen-check unittest \
         c-warnings dep-matrix blood-check blood-warnings blood-test build smoke \
-        incremental shm-contract shm-roundtrip shm-asan clean
+        incremental shm-contract shm-roundtrip shm-asan build-mcp-e2e mcp-e2e clean
 
 all: verify
 
@@ -166,10 +166,21 @@ clean:
 	@rm -rf $(BUILD) $(ROOT)/.tmp $(ROOT)/.blood $(ROOT)/packages/*/native
 	@printf 'clean: removed build, .tmp, .blood and packages/*/native\n'
 
+# --- MCP transport end-to-end tests (phase 6) -------------------------------
+# A dedicated server binary runs the real stdio and SSE transports against a
+# deterministic backend; the Python tests are ordinary JSON-RPC/HTTP clients.
+E2E_MCP := $(BIN)/mcp-e2e
+
+build-mcp-e2e: dirs ffi-thin-lib
+	@$(BLOOD) build mc_mcp_e2e.main -o $(E2E_MCP)
+
+mcp-e2e: build-mcp-e2e
+	@$(PYTHON) -m unittest discover -s tests/mcp-e2e -t tests/mcp-e2e -p 'test_*.py'
+
 # --- cross-process shared-memory round trip (phase 0 acceptance) ------------
 # These gates add themselves to verify as a second prerequisite list, so the
 # verify rule above keeps its own line untouched.
-verify: shm-contract shm-roundtrip shm-asan
+verify: shm-contract shm-roundtrip shm-asan mcp-e2e
 
 # The layout contract needs no shared memory: it compares the numbers Python
 # mirrors with the ones this build was compiled with.

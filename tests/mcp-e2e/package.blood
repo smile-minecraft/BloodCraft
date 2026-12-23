@@ -1,0 +1,6 @@
+Package {
+    name: "mc_mcp_e2e"
+    version: "0.1.0"
+    src: "src"
+    deps: [Dep { name: "mc_mcp" }]
+}

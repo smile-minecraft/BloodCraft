@@ -1,0 +1,518 @@
+namespace mc_mcp
+
+/// Default port the SSE transport listens on when the operator does not pick one.
+pub const SSE_DEFAULT_PORT: u16 = 8765u16
+
+/// 127.0.0.1 in big-endian bit form, matching std.sys.Ipv4Addr.
+const SSE_LOOPBACK_BITS: u32 = 0x7f00_0001u32
+const SSE_MAX_HEADER_BYTES: u64 = 16384u64
+const SSE_READ_CHUNK: u64 = 4096u64
+const SSE_IO_TIMEOUT_MS: u64 = 1000u64
+const SSE_SESSION_BYTES: u64 = 16u64
+
+/// The address the SSE transport binds: loopback only unless a caller dials
+/// this server through a local tunnel. There is deliberately no option to
+/// bind a public interface.
+pub fn sse_bind_addr(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SSE_LOOPBACK_BITS), port)
+}
+
+/// One blocking HTTP server exposing MCP over the SSE transport. It accepts
+/// one SSE stream and answers POST messages on separate connections while the
+/// stream stays open; a new stream replaces the previous one.
+pub struct SseServer {
+    priv listener: i32
+    priv session: i32
+    priv session_id: str
+    priv port: u16
+    priv config: TransportConfig
+}
+
+/// One HTTP request read from a connection.
+priv enum HttpRead {
+    Ok {
+        method: str,
+        path: str,
+        query: str,
+        body: std.bytes.Bytes,
+        host: str,
+        origin: str,
+        content_type: str,
+    }
+    TooLarge
+    Bad
+}
+
+/// Opens the loopback listener for an SSE MCP transport. Port 0 lets the OS
+/// pick a free port; `local_port` reports the bound port.
+pub fn SseServer.open(port: u16, config: TransportConfig) -> SseServer needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(sse_bind_addr(port), std.sys.ListenOptions {})?
+    let port_result: Result<u16, std.sys.IoError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        err => .Err(err),
+    }
+    let raw = std.os.into_raw(move listener)
+    match port_result {
+        .Ok(bound) => SseServer {
+            listener: raw,
+            session: -1i32,
+            session_id: "",
+            port: bound,
+            config,
+        },
+        .Err(err) => {
+            close_fd(raw)
+            fail err
+        }
+    }
+}
+
+/// Port the listener is bound to.
+pub fn SseServer.local_port(s: SseServer) -> u16 {
+    s.port
+}
+
+/// Closes the listener and any open SSE stream.
+pub fn SseServer.close(move s: SseServer) needs { std.sys.Net } {
+    if s.session >= 0i32 {
+        close_fd(s.session)
+    }
+    close_fd(s.listener)
+}
+
+/// Serves until the listener fails; the CLI entry point for `mcbot mcp --transport sse`.
+pub fn SseServer.serve(mut s: SseServer) needs { BotBackend, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    loop {
+        if !s.accept_one() {
+            break
+        }
+    }
+}
+
+/// Accepts and handles one connection. Returns false when accepting fails.
+pub fn SseServer.accept_one(mut s: SseServer) -> bool needs { BotBackend, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let l = std.os.from_raw(s.listener)
+    let next: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(l)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _ = std.os.into_raw(move l)
+    match next {
+        .None => false,
+        .Some(client) => {
+            let cfd = std.os.into_raw(move client)
+            let keep = handle_connection(mut s, cfd)
+            if !keep {
+                close_fd(cfd)
+            }
+            true
+        }
+    }
+}
+
+/// Reads one request and routes it. Returns true only for an accepted SSE
+/// stream, whose socket the server keeps in `session`.
+priv fn handle_connection(mut s: SseServer, cfd: i32) -> bool needs { BotBackend, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match read_http_request(cfd, s.config.limits.max_payload_bytes) {
+        .Bad => reject(cfd, 400u16, "Bad Request", "malformed HTTP request"),
+        .TooLarge => reject(cfd, 413u16, "Payload Too Large", "payload exceeds maximum size"),
+        .Ok { method, path, query, body, host, origin, content_type } => {
+            route_http(mut s, cfd, method, path, query, body, host, origin, content_type)
+        }
+    }
+}
+
+/// Routes one parsed HTTP request to the SSE stream, the message endpoint, or
+/// an error status.
+priv fn route_http(
+    mut s: SseServer,
+    cfd: i32,
+    method: str,
+    path: str,
+    query: str,
+    body: std.bytes.Bytes,
+    host: str,
+    origin: str,
+    content_type: str,
+) -> bool needs { BotBackend, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !host_allowed(host, s.port) {
+        return reject(cfd, 403u16, "Forbidden", "request host not allowed")
+    }
+    if !origin_allowed(origin, s.port) {
+        return reject(cfd, 403u16, "Forbidden", "request origin not allowed")
+    }
+    if method == "GET" && path == "/sse" {
+        return open_stream(mut s, cfd)
+    }
+    if method == "POST" && path == "/message" {
+        accept_message(mut s, cfd, query, content_type, body)
+        return false
+    }
+    if method == "GET" || method == "POST" {
+        let empty: [u8] = ""
+        let _ = write_http(cfd, 404u16, "Not Found", "text/plain", empty)
+        return false
+    }
+    reject(cfd, 405u16, "Method Not Allowed", "method not allowed")
+}
+
+/// Whether `host` is one of the loopback names the SSE server answers to.
+priv fn host_allowed(host: str, port: u16) -> bool {
+    let a = std.text.Builder.with_capacity(32u64)
+    a.push_str("127.0.0.1:")
+    a.push_u64(port.to_u64())
+    let loopback = a.finish()
+    let b = std.text.Builder.with_capacity(32u64)
+    b.push_str("localhost:")
+    b.push_u64(port.to_u64())
+    let local = b.finish()
+    host == loopback || host == local
+}
+
+/// Whether `origin` is absent (a non-browser local client) or one of the
+/// loopback http origins. `Origin: null` and every foreign origin are refused.
+priv fn origin_allowed(origin: str, port: u16) -> bool {
+    if origin.len() == 0u64 {
+        return true
+    }
+    let a = std.text.Builder.with_capacity(40u64)
+    a.push_str("http://127.0.0.1:")
+    a.push_u64(port.to_u64())
+    let loopback = a.finish()
+    let b = std.text.Builder.with_capacity(40u64)
+    b.push_str("http://localhost:")
+    b.push_u64(port.to_u64())
+    let local = b.finish()
+    origin == loopback || origin == local
+}
+
+/// Whether a POST body declares the JSON content type MCP requires.
+priv fn is_json_content_type(value: str) -> bool {
+    value == "application/json" || value.starts_with("application/json;")
+}
+
+/// Whether `query` names the current stream's session id.
+priv fn session_matches(query: str, session_id: str) -> bool {
+    let b = std.text.Builder.with_capacity(48u64)
+    b.push_str("sessionId=")
+    b.push_str(session_id)
+    let expected = b.finish()
+    query == expected
+}
+
+/// Writes a JSON-RPC error response with `status` and answers false so an
+/// error branch can return it directly.
+priv fn reject(cfd: i32, status: u16, reason: str, message: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let err = error_response(jsonrpc.RpcError.invalid_request_msg(message.clone()))
+    let _ = write_http(cfd, status, reason, "application/json", err.view_of())
+    false
+}
+
+/// Opens the persistent SSE stream and sends the endpoint event naming the
+/// POST path for messages. Each stream gets a fresh random session id.
+priv fn open_stream(mut s: SseServer, cfd: i32) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let generated: Option<str> = try {
+        .Some(std.text.to_hex(std.sys.Random.bytes(SSE_SESSION_BYTES)?))
+    } catch {
+        std.os.Errno { code: _ } => .None,
+    }
+    let session_id = match generated {
+        .None => {
+            let _ = reject(cfd, 500u16, "Internal Server Error", "cannot generate session id")
+            return false
+        }
+        .Some(value) => value,
+    }
+    if s.session >= 0i32 {
+        close_fd(s.session)
+        s.session = -1i32
+        s.session_id = ""
+    }
+    let head = std.text.Builder.with_capacity(320u64)
+    head.push_str("HTTP/1.1 200 OK\r\n")
+    head.push_str("Content-Type: text/event-stream\r\n")
+    head.push_str("Cache-Control: no-cache\r\n")
+    head.push_str("Connection: keep-alive\r\n\r\n")
+    head.push_str("event: endpoint\ndata: /message?sessionId=")
+    head.push_str(session_id)
+    head.push_str("\n\n")
+    if net_send(cfd, head.view_of()) {
+        s.session = cfd
+        s.session_id = session_id
+        true
+    } else {
+        false
+    }
+}
+
+/// Handles one POSTed JSON-RPC message, sending its response over the open SSE
+/// stream and acknowledging the POST with 202 Accepted. The session and stream
+/// are validated before any tool runs.
+priv fn accept_message(
+    mut s: SseServer,
+    cfd: i32,
+    query: str,
+    content_type: str,
+    body: std.bytes.Bytes,
+) -> bool needs { BotBackend, std.sys.Net, std.sys.Poll } {
+    if s.session < 0i32 || s.session_id.len() == 0u64 {
+        let _ = reject(cfd, 400u16, "Bad Request", "no active SSE stream")
+        return false
+    }
+    if !session_matches(query, s.session_id) {
+        let _ = reject(cfd, 403u16, "Forbidden", "invalid session id")
+        return false
+    }
+    if !is_json_content_type(content_type) {
+        let _ = reject(cfd, 415u16, "Unsupported Media Type", "Content-Type must be application/json")
+        return false
+    }
+    let parsed: Result<jsonrpc.Incoming, jsonrpc.Error> = try {
+        .Ok(jsonrpc.parse_incoming_bytes_with(body.view_of(), s.config.limits)?)
+    } catch {
+        err => .Err(err),
+    }
+    match parsed {
+        .Err(err) => {
+            let failure = error_response(rpc_error_of_parse(err))
+            let _ = write_http(cfd, 400u16, "Bad Request", "application/json", failure.view_of())
+        }
+        .Ok(_) => {
+            let reply = handle_payload(body.view_of(), s.config)
+            match reply {
+                .None => {
+                    let empty: [u8] = ""
+                    let _ = write_http(cfd, 202u16, "Accepted", "text/plain", empty)
+                }
+                .Some(response) => {
+                    let event = std.bytes.Bytes.with_capacity(response.len() + 32u64)
+                    event.push_str("event: message\ndata: ")
+                    event.push_bytes(response.view_of())
+                    event.push_str("\n\n")
+                    if net_send(s.session, event.view_of()) {
+                        let empty: [u8] = ""
+                        let _ = write_http(cfd, 202u16, "Accepted", "text/plain", empty)
+                    } else {
+                        close_fd(s.session)
+                        s.session = -1i32
+                        s.session_id = ""
+                        let _ = reject(cfd, 400u16, "Bad Request", "SSE stream closed")
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Reads HTTP headers up to the blank line and the declared body, bounded by
+/// `max_body` bytes for the body and SSE_MAX_HEADER_BYTES for the headers.
+priv fn read_http_request(fd_raw: i32, max_body: u64) -> HttpRead needs { std.sys.Net, std.sys.Poll } {
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    let sep: [u8] = "\r\n\r\n"
+    let head_end = 0u64
+    let have_header = false
+    while !have_header {
+        let view = buf.view_of()
+        let at = std.bytes.find(view, 0u64, view.len(), sep)
+        if at < view.len() {
+            head_end = at
+            have_header = true
+        } else if buf.len() > SSE_MAX_HEADER_BYTES {
+            return .Bad
+        } else {
+            match net_recv(fd_raw, mut buf, SSE_READ_CHUNK) {
+                .None => return .Bad,
+                .Some(n) => {
+                    if n == 0u64 {
+                        return .Bad
+                    }
+                }
+            }
+        }
+    }
+    let header_text = try {
+        std.bytes.to_str(buf.view_of()[0u64..head_end])?
+    } catch {
+        std.Malformed { .. } => return .Bad,
+    }
+    let lines = std.text.lines(header_text)
+    if lines.len() == 0u64 {
+        return .Bad
+    }
+    let parts = std.text.split(lines[0], " ")
+    if parts.len() < 3u64 {
+        return .Bad
+    }
+    let method = parts[0].clone()
+    let target = parts[1]
+    let path_at = std.text.find_sub_in(target, 0u64, target.len(), "?")
+    let path = match path_at {
+        .Some(at) => target[0u64..at].clone(),
+        .None => target.clone(),
+    }
+    let query = match path_at {
+        .Some(at) => target[at + 1u64..target.len()].clone(),
+        .None => target[0u64..0u64].clone(),
+    }
+    let content_length = 0u64
+    let host: str = ""
+    let origin: str = ""
+    let content_type: str = ""
+    let i = 1u64
+    while i < lines.len() {
+        let line = lines[i]
+        let colon = std.text.find_sub_in(line, 0u64, line.len(), ":")
+        match colon {
+            .Some(at) => {
+                let name = std.text.ascii_lower_str(std.text.trim(line[0u64..at]))
+                let value = std.text.ascii_lower_str(std.text.trim(line[at + 1u64..line.len()]))
+                if name == "host" {
+                    host = value
+                } else if name == "origin" {
+                    origin = value
+                } else if name == "content-type" {
+                    content_type = value
+                } else if name == "content-length" {
+                    let parsed = try {
+                        std.text.parse_u64(value)?
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => return .Bad,
+                    }
+                    content_length = parsed
+                }
+            }
+            .None => (),
+        }
+        i = i + 1u64
+    }
+    if content_length > max_body {
+        return .TooLarge
+    }
+    let body_start = head_end + 4u64
+    let need = body_start + content_length
+    while buf.len() < need {
+        match net_recv(fd_raw, mut buf, SSE_READ_CHUNK) {
+            .None => return .Bad,
+            .Some(n) => {
+                if n == 0u64 {
+                    return .Bad
+                }
+            }
+        }
+    }
+    let body = std.bytes.Bytes.with_capacity(content_length)
+    let view = buf.view_of()
+    body.push_bytes(view[body_start..need])
+    HttpRead.Ok {
+        method,
+        path,
+        query,
+        body,
+        host,
+        origin,
+        content_type,
+    }
+}
+
+/// Writes one complete HTTP/1.1 response with Content-Length and closes the
+/// connection header so clients know no keep-alive follows.
+priv fn write_http(fd_raw: i32, status: u16, reason: str, content_type: str, body: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let head = std.text.Builder.with_capacity(160u64)
+    head.push_str("HTTP/1.1 ")
+    head.push_u64(status.to_u64())
+    head.push_str(" ")
+    head.push_str(reason)
+    head.push_str("\r\nContent-Type: ")
+    head.push_str(content_type)
+    head.push_str("\r\nContent-Length: ")
+    head.push_u64(body.len())
+    head.push_str("\r\nConnection: close\r\n\r\n")
+    let out = std.bytes.Bytes.with_capacity(head.len() + body.len())
+    out.push_bytes(head.view_of())
+    out.push_bytes(body)
+    net_send(fd_raw, out.view_of())
+}
+
+/// Waits at most SSE_IO_TIMEOUT_MS for `fd_raw` to become readable or
+/// writable, so a half-open request or an unread stream cannot stall the
+/// single-threaded accept loop.
+priv fn wait_ready(fd_raw: i32, writable: bool, timeout_ms: u64) -> bool needs { std.sys.Poll } {
+    let opened: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match opened {
+        .None => false,
+        .Some(queue) => {
+            let p = queue
+            let interest = if writable {
+                std.sys.Interest.of(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            let token = std.sys.Token { raw: fd_raw.to_u64() + 1u64 }
+            let registered: bool = try {
+                std.sys.Poll.register(mut p, fd_raw, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let ready: bool = if !registered {
+                false
+            } else {
+                let events = Vec.with_capacity(std.sys.POLL_BATCH)
+                try {
+                    let n = std.sys.Poll.wait(mut p, mut events, .Some(timeout_ms * 1_000_000u64))?
+                    n > 0u64
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            std.sys.Poll.close(mut p) ?? ()
+            ready
+        }
+    }
+}
+
+/// One `std.sys.Net` write of all of `bytes` on raw `fd`, bounded by the
+/// transport's IO timeout.
+priv fn net_send(fd_raw: i32, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !wait_ready(fd_raw, true, SSE_IO_TIMEOUT_MS) {
+        return false
+    }
+    let f = std.os.from_raw(fd_raw)
+    let ok: bool = try {
+        std.sys.Net.send(f, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+/// One `std.sys.Net` read onto the end of `into`; `.None` when the read times
+/// out or fails.
+priv fn net_recv(fd_raw: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    if !wait_ready(fd_raw, false, SSE_IO_TIMEOUT_MS) {
+        return .None
+    }
+    let f = std.os.from_raw(fd_raw)
+    let got: Option<u64> = try {
+        .Some(std.sys.Net.recv_upto(f, mut into, max_bytes)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// Closes raw `fd` through `std.sys.Net`; a descriptor already gone is not an error.
+priv fn close_fd(fd_raw: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd_raw)
+    std.sys.Net.close_quiet(move f)
+}
