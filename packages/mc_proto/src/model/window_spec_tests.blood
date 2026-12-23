@@ -1,0 +1,104 @@
+namespace mc_proto
+
+/// Finite model over the product window state id synchronisation: the server
+/// owns the state id, the client echoes it and never invents one.  Transitions
+/// and invariants are the production functions in window_state.blood.
+@derive(Copy)
+pub struct WindowModel {
+    pub fault: WindowFault
+}
+
+fn window_invariant_name(inv: WindowInvariant) -> str {
+    match inv {
+        WindowInvariant.EchoMatchesLastServerStateId => "echo-matches-last-server-state-id",
+        WindowInvariant.VisibleSlotMatchesAuthorityWithoutPrediction => "visible-slot-matches-authority-without-prediction",
+    }
+}
+
+impl verify.Model<WindowState, WindowAction> for WindowModel {
+    fn init(_m: Self, mut out: Vec<WindowState>) {
+        out.push(window_initial())
+    }
+    fn actions(_m: Self, s: WindowState, mut out: Vec<WindowAction>) {
+        for action in window_actions(s) {
+            out.push(action)
+        }
+    }
+    fn step(m: Self, s: WindowState, a: WindowAction) -> Option<WindowState> {
+        match m.fault {
+            WindowFault.None => window_step(s, a),
+            _ => window_step_with(s, a, m.fault),
+        }
+    }
+    fn check(_m: Self, s: WindowState, mut broken: Vec<verify.FailureId>) {
+        for inv in window_violations(s) {
+            broken.push(verify.FailureId.invariant(
+                "window",
+                verify.FailureKind.Custom(window_invariant_name(inv)),
+            ))
+        }
+    }
+}
+
+test "window state id synchronisation is exhaustively proved" {
+    let explored = verify.spec<WindowModel, WindowState, WindowAction>(WindowModel { fault: WindowFault.None })
+        .try_explore(.{ name: "window" })
+    explored.verdict.assert_proved()
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert states > 10u64
+        assert edges > states
+        assert depth >= 2u32
+    } else {
+        assert false
+    }
+}
+
+test "client incrementing the state id is caught by the proof" {
+    let mutant = verify.spec<WindowModel, WindowState, WindowAction>(WindowModel { fault: WindowFault.ClickIncrementsEcho })
+        .try_explore(.{ name: "window" })
+        .verdict
+    verify.breaks(
+        "client increments state id",
+        mutant,
+        op: Option.Some("window"),
+        kind: Option.Some(verify.FailureKind.Custom("echo-matches-last-server-state-id")),
+    ).assert_caught()
+}
+
+test "server update ignoring the echo is caught by the proof" {
+    let mutant = verify.spec<WindowModel, WindowState, WindowAction>(WindowModel { fault: WindowFault.FullUpdateKeepsEcho })
+        .try_explore(.{ name: "window" })
+        .verdict
+    verify.breaks(
+        "full update keeps echo",
+        mutant,
+        op: Option.Some("window"),
+        kind: Option.Some(verify.FailureKind.Custom("echo-matches-last-server-state-id")),
+    ).assert_caught()
+}
+
+test "server slot update keeping a prediction is caught by the proof" {
+    let mutant = verify.spec<WindowModel, WindowState, WindowAction>(WindowModel { fault: WindowFault.SlotUpdateKeepsPrediction })
+        .try_explore(.{ name: "window" })
+        .verdict
+    verify.breaks(
+        "slot update keeps prediction",
+        mutant,
+        op: Option.Some("window"),
+        kind: Option.Some(verify.FailureKind.Custom("visible-slot-matches-authority-without-prediction")),
+    ).assert_caught()
+}
+
+test "a single slot update keeps the prediction the server did not correct" {
+    let predicted = match window_step(window_initial(), WindowAction.ClientPredict { slot: 1u8, item: 1u8 }) {
+        Option.Some(next) => next,
+        Option.None => { assert false; window_initial() },
+    }
+    let synced = match window_step(predicted, WindowAction.ServerSlot { state_id: 1u8, slot: 0u8, item: 0u8 }) {
+        Option.Some(next) => next,
+        Option.None => { assert false; predicted },
+    }
+    assert synced.vis_b == 1u8
+    assert synced.auth_b == 1u8
+    assert !synced.pending
+}

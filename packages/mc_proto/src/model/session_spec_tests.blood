@@ -1,0 +1,117 @@
+namespace mc_proto
+
+/// Finite model over the product connection state machine.  Every transition
+/// and every invariant comes straight from session_state.blood; this struct
+/// only selects whether the production table or one of its fault tables is
+/// used, so the proof exercises the same code the runtime calls.
+@derive(Copy)
+pub struct SessionModel {
+    pub fault: SessionFault
+}
+
+fn session_invariant_name(inv: SessionInvariant) -> str {
+    match inv {
+        SessionInvariant.PlayBeforeLoginAcknowledged => "play-before-login-acknowledged",
+        SessionInvariant.ConfigBeforeLoginAcknowledged => "config-before-login-acknowledged",
+        SessionInvariant.PlayBeforeConfigFinish => "play-before-config-finish",
+        SessionInvariant.LoginAckWithoutSuccess => "login-ack-without-success",
+        SessionInvariant.PlayPacketSentInConfiguration => "play-packet-sent-in-configuration",
+    }
+}
+
+impl verify.Model<SessionState, SessionAction> for SessionModel {
+    fn init(_m: Self, mut out: Vec<SessionState>) {
+        out.push(session_initial())
+    }
+    fn actions(_m: Self, s: SessionState, mut out: Vec<SessionAction>) {
+        for action in session_actions(s) {
+            out.push(action)
+        }
+    }
+    fn step(m: Self, s: SessionState, a: SessionAction) -> Option<SessionState> {
+        match m.fault {
+            SessionFault.None => session_step(s, a),
+            _ => session_step_with(s, a, m.fault),
+        }
+    }
+    fn check(_m: Self, s: SessionState, mut broken: Vec<verify.FailureId>) {
+        for inv in session_violations(s) {
+            broken.push(verify.FailureId.invariant(
+                "session",
+                verify.FailureKind.Custom(session_invariant_name(inv)),
+            ))
+        }
+    }
+}
+
+test "connection state machine is exhaustively proved" {
+    let explored = verify.spec<SessionModel, SessionState, SessionAction>(SessionModel { fault: SessionFault.None })
+        .try_explore(.{ name: "session" })
+    explored.verdict.assert_proved()
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert states > 10u64
+        assert edges > states
+        assert depth >= 4u32
+    } else {
+        assert false
+    }
+}
+
+test "configuration cannot send a play packet in the model" {
+    let config = SessionModel { fault: SessionFault.None }
+    let state = session_initial()
+    let state = match session_step(state, .SendHandshake) {
+        Option.Some(next) => next,
+        Option.None => { assert false; state },
+    }
+    let state = match session_step(state, .RecvLoginSuccess) {
+        Option.Some(next) => next,
+        Option.None => { assert false; state },
+    }
+    let state = match session_step(state, .SendLoginAcknowledged) {
+        Option.Some(next) => next,
+        Option.None => { assert false; state },
+    }
+    assert state.phase == Phase.Configuration
+    let actions = session_actions(state)
+    assert actions.contains(.SendPlayKeepAlive)
+    assert verify.Model.step(config, state, SessionAction.SendPlayKeepAlive) is Option.None
+    assert verify.Model.step(config, state, SessionAction.RecvPlayLogin) is Option.None
+    assert verify.Model.step(config, state, SessionAction.SendPlayConfigAck) is Option.None
+}
+
+test "configuration play fault is caught by the proof" {
+    let mutant = verify.spec<SessionModel, SessionState, SessionAction>(SessionModel { fault: SessionFault.ConfigAcceptsPlayKeepAlive })
+        .try_explore(.{ name: "session" })
+        .verdict
+    verify.breaks(
+        "config accepts play keep alive",
+        mutant,
+        op: Option.Some("session"),
+        kind: Option.Some(verify.FailureKind.Custom("play-packet-sent-in-configuration")),
+    ).assert_caught()
+}
+
+test "login ack skipping configuration is caught by the proof" {
+    let mutant = verify.spec<SessionModel, SessionState, SessionAction>(SessionModel { fault: SessionFault.AckSkipsConfiguration })
+        .try_explore(.{ name: "session" })
+        .verdict
+    verify.breaks(
+        "login ack skips configuration",
+        mutant,
+        op: Option.Some("session"),
+        kind: Option.Some(verify.FailureKind.Custom("play-before-login-acknowledged")),
+    ).assert_caught()
+}
+
+test "configuration finish keeping its flag is caught by the proof" {
+    let mutant = verify.spec<SessionModel, SessionState, SessionAction>(SessionModel { fault: SessionFault.ConfigFinishKeepsFlag })
+        .try_explore(.{ name: "session" })
+        .verdict
+    verify.breaks(
+        "config finish keeps flag",
+        mutant,
+        op: Option.Some("session"),
+        kind: Option.Some(verify.FailureKind.Custom("play-before-config-finish")),
+    ).assert_caught()
+}

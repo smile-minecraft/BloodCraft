@@ -95,7 +95,12 @@ def module_table() -> dict[str, dict[str, object]]:
     common = {"namespaces": set(), "paths": set(), "python": set(), "libs": set(), "deps": set()}
     return {
         "ffi-thin": {**common, "root": "ffi-thin"},
-        "packages/mc_proto": {**common, "root": "packages/mc_proto", "namespaces": {"std", "verify"}},
+        "packages/mc_proto": {
+            **common,
+            "root": "packages/mc_proto",
+            "namespaces": {"std", "verify"},
+            "deps": {"verify"},
+        },
         "packages/mc_core": {
             **common,
             "root": "packages/mc_core",

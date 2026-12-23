@@ -7,8 +7,11 @@ pub const WINDOW_ITEM_VALUES: u8 = 2u8
 
 /// Finite state of the client-side window synchronisation rules:
 /// the client never invents a state id, it echoes the last server-provided
-/// id on clicks, and every server full or single-slot update is authoritative
-/// (it replaces the state id and clears any optimistic local slot display).
+/// id on clicks, and every server update is authoritative for what it names.
+/// A full update replaces every slot. A single-slot update replaces the named
+/// slot only: the server resends just the slots that differ from what the
+/// client claimed, so the other predictions stand as agreed, the same way
+/// mc_core's `apply_slot` keeps them.
 @derive(Copy, Eq, Hash)
 pub struct WindowState {
     pub state_id: u8
@@ -82,11 +85,13 @@ pub fn window_step_with(state: WindowState, action: WindowAction, fault: WindowF
                 if fault != WindowFault.SlotUpdateKeepsPrediction {
                     next.vis_a = item
                 }
+                next.auth_b = next.vis_b
             } else {
                 next.auth_b = item
                 if fault != WindowFault.SlotUpdateKeepsPrediction {
                     next.vis_b = item
                 }
+                next.auth_a = next.vis_a
             }
             next.pending = false
             Option.Some(next)
