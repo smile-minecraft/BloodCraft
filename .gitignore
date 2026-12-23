@@ -1,0 +1,65 @@
+# Internal development documents and specifications (never commit or push)
+.project-doc/
+
+# Local agent and workflow state
+.smilework/
+.ultrawork/
+.workbee/
+.honeycomb/
+
+# Blood local build store and caches
+.blood/
+
+# C / Rust / native build outputs
+/build/
+/dist/
+/target/
+/bin/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.out
+*.dSYM/
+
+# Python SDK / codegen caches and wheels
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+*.whl
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local test servers, traces, databases, and secrets
+*.jar
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+*.trace
+.env
+.env.*
+!.env.example
+
+# Never commit copyrighted Minecraft client assets
+.minecraft/
+minecraft-assets/
+
+# Scratch files and OS/editor artifacts
+.tmp/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
