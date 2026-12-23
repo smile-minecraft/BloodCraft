@@ -7,7 +7,8 @@
 #
 #   make verify          every Phase 0 gate (scripts/verify.sh execs this)
 #   make toolchain       the toolchain pin and ABI lock check (+ self-test)
-#   make codegen         regenerate packages/mc_proto/src/generated.blood
+#   make codegen         regenerate packages/mc_proto/src/generated.blood and
+#                        the snapshot tables in packages/mc_proto/src/generated/
 #   make blood-check     blood check the whole workspace
 #   make blood-test      run the Blood tests of every workspace member
 #   make build           build build/bin/mcbot
@@ -111,11 +112,13 @@ $(BUILD)/ffi-thin/obj/%.o: $(ROOT)/ffi-thin/src/%.c | dirs
 # --- codegen -----------------------------------------------------------------
 codegen: dirs
 	@$(PYTHON) -m codegen --out packages/mc_proto/src/generated.blood
+	@$(PYTHON) -m codegen --snapshot tools/codegen/spec/26.1 --generated packages/mc_proto/src/generated
 
 codegen-check:
 	@$(PYTHON) -m codegen --check
+	@$(PYTHON) -m codegen --snapshot tools/codegen/spec/26.1 --generated packages/mc_proto/src/generated --check
 
-# --- Python unit tests (frame generator + SDK ABI contract) ------------------
+# --- Python unit tests (codegen + SDK ABI contract) --------------------------
 unittest:
 	@$(PYTHON) -m unittest discover -s tools/codegen/tests -t tools/codegen/tests
 	@$(PYTHON) -m unittest discover -s sdk/python/tests -t sdk/python/tests

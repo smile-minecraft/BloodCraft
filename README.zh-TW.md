@@ -21,7 +21,7 @@ packages/mc_mcp/     MCP 介面用的 JSON-RPC 信封
 packages/mc_render/  對打包快照的唯讀視圖
 packages/mc_cli/     `mcbot` 執行檔，entry `mc_cli.main`
 sdk/python/          Python SDK 骨架（第零階段只做 ABI 契約）
-tools/codegen/       框表 → Blood 常數（僅 Python 標準庫）
+tools/codegen/       框表與 minecraft-data 快照 → Blood 表格（僅 Python 標準庫）
 tests/integration/   跨套件相依方向的煙霧測試
 ```
 

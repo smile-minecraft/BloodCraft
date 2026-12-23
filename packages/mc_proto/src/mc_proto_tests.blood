@@ -22,3 +22,121 @@ test "unknown kinds are rejected" {
     let stray = Frame { kind: 99u16, payload: 0u64 }
     assert !is_known(stray)
 }
+
+fn proto_test_name(blob: str, off: u32, len: u16) -> str {
+    let part: view str = blob[off..(off + len.to_u32())]
+    part.clone()
+}
+
+fn proto_test_find_packet(state: u8, direction: u8, name: str) -> u32 {
+    let index = 0u32
+    while index < mc_proto.PACKET_COUNT {
+        let entry = mc_proto.PACKETS[index]
+        if entry.state == state && entry.direction == direction {
+            if proto_test_name(mc_proto.PROTOCOL_STRINGS, entry.name_off, entry.name_len) == name {
+                return index
+            }
+        }
+        index = index + 1u32
+    }
+    0xFFFFFFFFu32
+}
+
+fn proto_test_find_block(name: str) -> u32 {
+    let index = 0u32
+    while index < mc_proto.BLOCK_COUNT {
+        let entry = mc_proto.BLOCK_STATE_RANGES[index]
+        if proto_test_name(mc_proto.BLOCK_NAMES, entry.name_off, entry.name_len) == name {
+            return index
+        }
+        index = index + 1u32
+    }
+    0xFFFFFFFFu32
+}
+
+test "generated packet dispatch matches the 26.1 snapshot" {
+    assert mc_proto.PROTOCOL_VERSION == 775u32
+    assert mc_proto.PROTOCOL_MINECRAFT_VERSION == "26.1"
+    assert mc_proto.PACKET_COUNT == 257u32
+    assert mc_proto.PACKET_COUNT_HANDSHAKING_TO_SERVER == 2u32
+    assert mc_proto.PACKET_COUNT_PLAY_TO_CLIENT == 141u32
+    assert mc_proto.PACKET_COUNT_PLAY_TO_SERVER == 69u32
+    assert mc_proto.PACKET_COUNT_LOGIN_TO_SERVER == 5u32
+    assert mc_proto.PACKET_STATUS_TO_CLIENT_SERVER_INFO_ID == 0u16
+    assert mc_proto.PACKET_LOGIN_TO_SERVER_LOGIN_START_ID == 0u16
+    assert mc_proto.PACKET_LOGIN_TO_CLIENT_SUCCESS_ID == 2u16
+    assert mc_proto.PACKET_CONFIGURATION_TO_CLIENT_DISCONNECT_ID == 2u16
+    assert mc_proto.PACKET_PLAY_TO_CLIENT_SPAWN_ENTITY_ID == 1u16
+    assert mc_proto.PACKET_PLAY_TO_CLIENT_KEEP_ALIVE_ID == 44u16
+    assert mc_proto.PACKET_PLAY_TO_SERVER_TELEPORT_CONFIRM_ID == 0u16
+}
+
+test "generated packet table and schema expose keep_alive" {
+    let index = proto_test_find_packet(
+        mc_proto.PROTOCOL_STATE_PLAY,
+        mc_proto.PROTOCOL_DIRECTION_TO_CLIENT,
+        "keep_alive",
+    )
+    assert index != 0xFFFFFFFFu32
+    let packet = mc_proto.PACKETS[index]
+    assert packet.id == 44u16
+    let root = mc_proto.TYPE_NODES[packet.node]
+    assert root.kind == mc_proto.TYPE_KIND_CONTAINER
+    assert root.b == 1u32
+    let field = mc_proto.TYPE_FIELDS[root.a]
+    assert field.flags == 0u8
+    assert proto_test_name(mc_proto.PROTOCOL_STRINGS, field.name_off, field.name_len) == "keepAliveId"
+    let field_type = mc_proto.TYPE_NODES[field.node]
+    assert field_type.kind == mc_proto.TYPE_KIND_PRIMITIVE
+    assert field_type.prim == mc_proto.TYPE_PRIM_I64
+}
+
+test "generated block state ranges match the 26.1 snapshot" {
+    assert mc_proto.BLOCK_COUNT == 1168u32
+    assert mc_proto.BLOCK_STATE_COUNT == 29873u32
+    assert mc_proto.MAX_BLOCK_STATE_ID == 29872u16
+    let stone = proto_test_find_block("stone")
+    assert stone != 0xFFFFFFFFu32
+    let stone_range = mc_proto.BLOCK_STATE_RANGES[stone]
+    assert stone_range.block == 1u16
+    assert stone_range.min_state == 1u16
+    assert stone_range.max_state == 1u16
+    assert stone_range.default_state == 1u16
+    let water_range = mc_proto.BLOCK_STATE_RANGES[proto_test_find_block("water")]
+    assert water_range.block == 35u16
+    assert water_range.min_state == 86u16
+    assert water_range.max_state == 101u16
+    assert water_range.default_state == 86u16
+    let log_range = mc_proto.BLOCK_STATE_RANGES[proto_test_find_block("oak_log")]
+    assert log_range.block == 49u16
+    assert log_range.min_state == 136u16
+    assert log_range.max_state == 138u16
+    assert log_range.default_state == 137u16
+    let stairs_range = mc_proto.BLOCK_STATE_RANGES[proto_test_find_block("oak_stairs")]
+    assert stairs_range.min_state == 3907u16
+    assert stairs_range.max_state == 3986u16
+    assert stairs_range.default_state == 3918u16
+}
+
+test "generated entity and particle ids match the 26.1 snapshot" {
+    assert mc_proto.ENTITY_TYPE_COUNT == 157u32
+    assert mc_proto.ENTITY_TYPES[0u32].name_len == 11u16
+    assert proto_test_name(mc_proto.ENTITY_NAMES, mc_proto.ENTITY_TYPES[0u32].name_off, 11u16) == "acacia_boat"
+    let pig = mc_proto.ENTITY_TYPES[100u32]
+    assert pig.id == 100u16
+    assert pig.internal_id == 100u16
+    assert proto_test_name(mc_proto.ENTITY_NAMES, pig.name_off, pig.name_len) == "pig"
+    let creeper = mc_proto.ENTITY_TYPES[32u32]
+    assert proto_test_name(mc_proto.ENTITY_NAMES, creeper.name_off, creeper.name_len) == "creeper"
+
+    assert mc_proto.PARTICLE_TYPE_COUNT == 117u32
+    let angry = mc_proto.PARTICLE_TYPES[0u32]
+    assert angry.id == 0u16
+    assert proto_test_name(mc_proto.PARTICLE_NAMES, angry.name_off, angry.name_len) == "angry_villager"
+    let flame = mc_proto.PARTICLE_TYPES[32u32]
+    assert proto_test_name(mc_proto.PARTICLE_NAMES, flame.name_off, flame.name_len) == "flame"
+    let heart = mc_proto.PARTICLE_TYPES[45u32]
+    assert proto_test_name(mc_proto.PARTICLE_NAMES, heart.name_off, heart.name_len) == "heart"
+    let explosion = mc_proto.PARTICLE_TYPES[23u32]
+    assert proto_test_name(mc_proto.PARTICLE_NAMES, explosion.name_off, explosion.name_len) == "explosion"
+}

@@ -229,6 +229,19 @@ is committed so `blood check` works without running Python first, and
 `pub const NAME: u16 = 1u16`; string interpolation in Blood is `$name` for a bare
 name and `${expr}` for anything else.
 
+The same generator renders the pinned minecraft-data snapshot in
+`tools/codegen/spec/26.1/` (protocol 775, Minecraft 26.1; files are verified
+against `SHA256SUMS` before rendering, see `NOTICE.md` for the MIT attribution)
+into `packages/mc_proto/src/generated/{protocol,blocks,entities,particles}.blood`.
+`python3 -m codegen --snapshot tools/codegen/spec/26.1 --generated
+packages/mc_proto/src/generated --check` fails on missing, extra or stale files,
+and `make codegen` / `make codegen-check` drive both generators. Packet ids are
+emitted both as `PACKET_<STATE>_<DIRECTION>_<NAME>_ID` constants and as a
+dispatch table; packet field types live in an indexed schema graph
+(`TYPE_NODES`, `TYPE_FIELDS`, `TYPE_BRANCHES`, `TYPE_MAPPINGS`, ...) so the
+module stays pure data and compiles warning-free. Block states are one compact
+`min_state..max_state` range per block rather than one symbol per state.
+
 ## Gate layout
 
 `scripts/verify.sh` execs `make verify`; every gate is a Make target so a local

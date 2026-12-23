@@ -21,7 +21,7 @@ packages/mc_mcp/     JSON-RPC envelopes for the MCP surface
 packages/mc_render/  read-only views over packed snapshots
 packages/mc_cli/     the `mcbot` binary, entry `mc_cli.main`
 sdk/python/          Python SDK skeleton (ABI contract only in Phase 0)
-tools/codegen/       frame table -> Blood constants (Python stdlib only)
+tools/codegen/       frame table + minecraft-data snapshot -> Blood tables (Python stdlib only)
 tests/integration/   cross-package smoke of the dependency direction
 ```
 
