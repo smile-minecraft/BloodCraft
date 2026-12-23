@@ -12,8 +12,7 @@ test "responses keep their id and payload" {
     assert result_of(text)? == "ok"
 }
 
-test "the tool table stays declared" {
+test "the registry declares every tool once" {
     let names = tool_names()
-    assert names[0] == "mcbot.version"
-    assert names[1] == "mcbot.self_check"
+    assert names.len() == 23u64
 }

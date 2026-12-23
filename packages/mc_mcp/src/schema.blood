@@ -1,0 +1,449 @@
+namespace mc_mcp
+
+/// The type and bounds of one tool parameter. The same spec drives both the
+/// published JSON Schema and the strict validation, so the two cannot drift.
+@derive(Copy)
+pub enum FieldType {
+    /// A string with a byte length between min and max.
+    Str { min: u64, max: u64 }
+    /// A JSON integer in min..=max (fractions and exponents refused).
+    Int { min: i64, max: i64 }
+    /// A finite JSON number in min..=max.
+    Num { min: f64, max: f64 }
+    Bool
+    /// A string limited to the listed choices.
+    Choice
+    /// Any JSON object (additionalProperties allowed).
+    Object
+    /// An object with integer x, y and z inside the world bounds.
+    BlockPos
+}
+
+/// One parameter of a tool.
+pub struct ParamSpec {
+    pub name: str
+    pub description: str
+    pub ty: FieldType
+    pub choices: Vec<str>
+    pub required: bool
+    pub default_value: Option<std.json.Value>
+}
+
+/// An optional string parameter with a default.
+priv fn opt_str(name: str, description: str, min: u64, max: u64, default: str) -> ParamSpec {
+    let p = blank(name, description, FieldType.Str { min: min, max: max })
+    p.default_value = .Some(jstr(default))
+    p
+}
+
+/// A required string parameter.
+priv fn req_str(name: str, description: str, min: u64, max: u64) -> ParamSpec {
+    let p = blank(name, description, FieldType.Str { min: min, max: max })
+    p.required = true
+    p
+}
+
+/// A required integer parameter.
+priv fn req_int(name: str, description: str, min: i64, max: i64) -> ParamSpec {
+    let p = blank(name, description, FieldType.Int { min: min, max: max })
+    p.required = true
+    p
+}
+
+/// An optional integer parameter with a default.
+priv fn opt_int(name: str, description: str, min: i64, max: i64, default: i64) -> ParamSpec {
+    let p = blank(name, description, FieldType.Int { min: min, max: max })
+    p.default_value = .Some(ji64(default))
+    p
+}
+
+/// An optional integer parameter with no default; the handler decides.
+priv fn maybe_int(name: str, description: str, min: i64, max: i64) -> ParamSpec {
+    blank(name, description, FieldType.Int { min: min, max: max })
+}
+
+/// A required number parameter.
+priv fn req_num(name: str, description: str, min: f64, max: f64) -> ParamSpec {
+    let p = blank(name, description, FieldType.Num { min: min, max: max })
+    p.required = true
+    p
+}
+
+/// An optional number parameter with a default.
+priv fn opt_num(name: str, description: str, min: f64, max: f64, default: f64) -> ParamSpec {
+    let p = blank(name, description, FieldType.Num { min: min, max: max })
+    p.default_value = .Some(jf64(default))
+    p
+}
+
+/// An optional boolean parameter with a default.
+priv fn opt_bool(name: str, description: str, default: bool) -> ParamSpec {
+    let p = blank(name, description, FieldType.Bool)
+    p.default_value = .Some(jbool(default))
+    p
+}
+
+/// A required string parameter limited to choices.
+priv fn req_choice(name: str, description: str, choices: Vec<str>) -> ParamSpec {
+    let p = blank(name, description, FieldType.Choice)
+    p.choices = choices.clone()
+    p.required = true
+    p
+}
+
+/// An optional string parameter limited to choices.
+priv fn opt_choice(name: str, description: str, choices: Vec<str>, default: str) -> ParamSpec {
+    let p = blank(name, description, FieldType.Choice)
+    p.choices = choices.clone()
+    p.default_value = .Some(jstr(default))
+    p
+}
+
+/// A required block position parameter.
+priv fn req_block_pos(name: str, description: str) -> ParamSpec {
+    let p = blank(name, description, FieldType.BlockPos)
+    p.required = true
+    p
+}
+
+/// An optional JSON object parameter defaulting to {}.
+priv fn opt_object(name: str, description: str) -> ParamSpec {
+    let p = blank(name, description, FieldType.Object)
+    p.default_value = .Some(empty_object())
+    p
+}
+
+/// A parameter with no requirement and no default, ready to refine.
+priv fn blank(name: str, description: str, ty: FieldType) -> ParamSpec {
+    ParamSpec {
+        name: name.clone(),
+        description: description.clone(),
+        ty: ty,
+        choices: Vec.new<str>(),
+        required: false,
+        default_value: .None,
+    }
+}
+
+/// A fresh Vec holding one choice list given as a literal.
+priv fn choices(items: [str]) -> Vec<str> {
+    let v = Vec.new<str>()
+    let i = 0u64
+    while i < items.len() {
+        v.push(items[i].clone())
+        i = i + 1u64
+    }
+    v
+}
+
+/// Builds the JSON Schema of an input object from the parameter specs.
+pub fn schema_for(params: Vec<ParamSpec>) -> std.json.Value {
+    let props = std.json.object()
+    let required = std.buf.new<std.json.Value>()
+    for p in params {
+        let key = p.name.clone()
+        let schema = schema_of(p)
+        props.push(key, schema)
+        if p.required {
+            required.push(jstr(p.name))
+        }
+    }
+    let o = std.json.object()
+    o.push("type", jstr("object"))
+    o.push("properties", props.finish())
+    o.push("required", std.json.Value.List { items: required })
+    o.push("additionalProperties", jbool(false))
+    o.finish()
+}
+
+/// Builds the JSON Schema of one parameter.
+priv fn schema_of(p: ParamSpec) -> std.json.Value {
+    let o = std.json.object()
+    o.push("description", jstr(p.description))
+    match p.ty {
+        FieldType.Str { min, max } => {
+            o.push("type", jstr("string"))
+            o.push("minLength", ju64(min))
+            o.push("maxLength", ju64(max))
+        }
+        FieldType.Int { min, max } => {
+            o.push("type", jstr("integer"))
+            o.push("minimum", ji64(min))
+            o.push("maximum", ji64(max))
+        }
+        FieldType.Num { min, max } => {
+            o.push("type", jstr("number"))
+            o.push("minimum", jf64(min))
+            o.push("maximum", jf64(max))
+        }
+        FieldType.Bool => {
+            o.push("type", jstr("boolean"))
+        }
+        FieldType.Choice => {
+            o.push("type", jstr("string"))
+            let items = std.buf.new<std.json.Value>()
+            let i = 0u64
+            while i < p.choices.len() {
+                items.push(jstr(p.choices[i]))
+                i = i + 1u64
+            }
+            o.push("enum", std.json.Value.List { items: items })
+        }
+        FieldType.Object => {
+            o.push("type", jstr("object"))
+        }
+        FieldType.BlockPos => {
+            o.push("type", jstr("object"))
+            o.push("properties", block_pos_properties())
+            let req = std.buf.new<std.json.Value>()
+            req.push(jstr("x"))
+            req.push(jstr("y"))
+            req.push(jstr("z"))
+            o.push("required", std.json.Value.List { items: req })
+            o.push("additionalProperties", jbool(false))
+        }
+    }
+    match p.default_value {
+        .Some(v) => {
+            o.push("default", v)
+        }
+        .None => {}
+    }
+    o.finish()
+}
+
+/// JSON Schema properties of a block position.
+priv fn block_pos_properties() -> std.json.Value {
+    let props = std.json.object()
+    props.push("x", int_bounds(WORLD_MIN_XZ, WORLD_MAX_XZ))
+    props.push("y", int_bounds(WORLD_MIN_Y, WORLD_MAX_Y))
+    props.push("z", int_bounds(WORLD_MIN_XZ, WORLD_MAX_XZ))
+    props.finish()
+}
+
+/// JSON Schema of an integer with bounds.
+priv fn int_bounds(min: i64, max: i64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", jstr("integer"))
+    o.push("minimum", ji64(min))
+    o.push("maximum", ji64(max))
+    o.finish()
+}
+
+/// Validates arguments against the tool's parameter specs and returns a new
+/// object with every validated argument and every default filled in. Unknown
+/// keys, missing required arguments, wrong types and out-of-range values all
+/// fail with InvalidArgument.
+pub fn validate_arguments(tool: str, params: Vec<ParamSpec>, args: std.json.Value) -> Result<std.json.Value, ToolError> {
+    if !args.is_object() {
+        return .Err(invalid_argument(tool, "arguments", "must be a JSON object"))
+    }
+    let keys = object_keys(args)
+    let k = 0u64
+    while k < keys.len() {
+        if !has_param(params, keys[k]) {
+            let field = keys[k].clone()
+            return .Err(invalid_argument(tool, field, "unknown parameter"))
+        }
+        k = k + 1u64
+    }
+    let out = std.json.object()
+    for p in params {
+        let present = match std.json.Value.get_view(args, p.name) {
+            .Some(_) => true,
+            .None => false,
+        }
+        if present {
+            let given = std.json.Value.get(args, p.name) ?? std.json.Value.Null
+            let checked = check_field(tool, p, given)
+            match checked {
+                .Ok(v) => {
+                    out.push(p.name.clone(), v)
+                }
+                .Err(e) => {
+                    return .Err(e)
+                }
+            }
+        } else if p.required {
+            let field = p.name.clone()
+            return .Err(invalid_argument(tool, field, "is required"))
+        } else {
+            match p.default_value {
+                .Some(d) => {
+                    out.push(p.name.clone(), d)
+                }
+                .None => {}
+            }
+        }
+    }
+    .Ok(out.finish())
+}
+
+/// Whether the parameter list declares a parameter with this name.
+priv fn has_param(params: Vec<ParamSpec>, name: str) -> bool {
+    let i = 0u64
+    while i < params.len() {
+        if params[i].name == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Checks one given value against its parameter spec.
+priv fn check_field(tool: str, p: ParamSpec, given: std.json.Value) -> Result<std.json.Value, ToolError> {
+    match p.ty {
+        FieldType.Str { min, max } => {
+            match given.as_str() {
+                .Some(s) => {
+                    let n = s.len()
+                    if n < min {
+                        let field = p.name.clone()
+                        return .Err(invalid_argument(tool, field, "must be at least ${min} characters long"))
+                    }
+                    if n > max {
+                        let field = p.name.clone()
+                        return .Err(invalid_argument(tool, field, "must be at most ${max} characters long"))
+                    }
+                    .Ok(given.clone())
+                }
+                .None => {
+                    let field = p.name.clone()
+                    .Err(invalid_argument(tool, field, "must be a string"))
+                }
+            }
+        }
+        FieldType.Int { min, max } => {
+            match given.as_i64() {
+                .Some(n) => {
+                    if n < min || n > max {
+                        let field = p.name.clone()
+                        return .Err(invalid_argument(tool, field, "must be between ${min} and ${max}"))
+                    }
+                    .Ok(given.clone())
+                }
+                .None => {
+                    let field = p.name.clone()
+                    .Err(invalid_argument(tool, field, "must be an integer"))
+                }
+            }
+        }
+        FieldType.Num { min, max } => {
+            match given.as_f64() {
+                .Some(x) => {
+                    if x < min || x > max {
+                        let field = p.name.clone()
+                        return .Err(invalid_argument(tool, field, "must be between ${min} and ${max}"))
+                    }
+                    .Ok(given.clone())
+                }
+                .None => {
+                    let field = p.name.clone()
+                    .Err(invalid_argument(tool, field, "must be a number"))
+                }
+            }
+        }
+        FieldType.Bool => {
+            if given.is_bool() {
+                .Ok(given.clone())
+            } else {
+                let field = p.name.clone()
+                .Err(invalid_argument(tool, field, "must be a boolean"))
+            }
+        }
+        FieldType.Choice => {
+            match given.as_str() {
+                .Some(s) => {
+                    if !text_in(p.choices, s) {
+                        let field = p.name.clone()
+                        return .Err(invalid_argument(tool, field, "must be one of the listed choices"))
+                    }
+                    .Ok(given.clone())
+                }
+                .None => {
+                    let field = p.name.clone()
+                    .Err(invalid_argument(tool, field, "must be a string"))
+                }
+            }
+        }
+        FieldType.Object => {
+            if given.is_object() {
+                .Ok(given.clone())
+            } else {
+                let field = p.name.clone()
+                .Err(invalid_argument(tool, field, "must be a JSON object"))
+            }
+        }
+        FieldType.BlockPos => {
+            let field = p.name.clone()
+            check_block_pos(tool, field, given)
+        }
+    }
+}
+
+/// Checks an x/y/z object against the world bounds, refusing extra keys.
+priv fn check_block_pos(tool: str, field: str, given: std.json.Value) -> Result<std.json.Value, ToolError> {
+    if !given.is_object() {
+        return .Err(invalid_argument(tool, field, "must be an object with x, y and z"))
+    }
+    let keys = object_keys(given)
+    let k = 0u64
+    while k < keys.len() {
+        let key = keys[k]
+        if !(key == "x" || key == "y" || key == "z") {
+            let where = nested_field(field, key)
+            return .Err(invalid_argument(tool, where, "unknown coordinate"))
+        }
+        k = k + 1u64
+    }
+    let xr = check_coord(tool, field, given, "x", WORLD_MIN_XZ, WORLD_MAX_XZ)
+    match xr {
+        .Err(e) => {
+            return .Err(e)
+        }
+        .Ok(_) => {}
+    }
+    let yr = check_coord(tool, field, given, "y", WORLD_MIN_Y, WORLD_MAX_Y)
+    match yr {
+        .Err(e) => {
+            return .Err(e)
+        }
+        .Ok(_) => {}
+    }
+    let zr = check_coord(tool, field, given, "z", WORLD_MIN_XZ, WORLD_MAX_XZ)
+    match zr {
+        .Err(e) => {
+            return .Err(e)
+        }
+        .Ok(_) => {}
+    }
+    .Ok(given.clone())
+}
+
+/// Checks one coordinate member of a block position.
+priv fn check_coord(tool: str, field: str, given: std.json.Value, coord: str, min: i64, max: i64) -> Result<i64, ToolError> {
+    let where = nested_field(field, coord)
+    let present = match std.json.Value.get_view(given, coord) {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !present {
+        return .Err(invalid_argument(tool, where, "is required"))
+    }
+    let v = std.json.Value.get(given, coord) ?? std.json.Value.Null
+    match v.as_i64() {
+        .Some(n) => {
+            if n < min || n > max {
+                return .Err(invalid_argument(tool, where, "must be between ${min} and ${max}"))
+            }
+            .Ok(n)
+        }
+        .None => .Err(invalid_argument(tool, where, "must be an integer")),
+    }
+}
+
+/// Joins an outer parameter name and a nested member name.
+priv fn nested_field(outer: str, inner: str) -> str {
+    "${outer}.${inner}"
+}

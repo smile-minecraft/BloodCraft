@@ -1,0 +1,373 @@
+namespace mc_mcp
+
+/// Instructions the server hands MCP clients in initialize.
+pub const SERVER_INSTRUCTIONS: str = "Minecraft bot tools. tools/list shows only the lifecycle and observe categories by default; request more with tools/list params {\"category\": \"<name>\"} or {\"categories\": [\"<name>\", ...]}. Start with bot_spawn to get a bot_id."
+
+/// Server-side policy for one seam call.
+pub struct ServerOptions {
+    /// Bot instances this server may hold at once.
+    pub max_bots: u64 = MAX_BOT_INSTANCES
+    /// Explicit opt-in for bot_raw_packet; off unless the operator sets it.
+    pub raw_packet: bool = false
+}
+
+/// The transport seam: a JSON-RPC method name and the raw params text go in,
+/// the JSON-RPC 2.0 response text comes out. Default policy applies: the bot
+/// cap is MAX_BOT_INSTANCES and bot_raw_packet stays disabled.
+pub fn handle(method: str, params: str) -> str needs { BotBackend } {
+    handle_with(method, params, ServerOptions {})
+}
+
+/// The transport seam with explicit server options (bot cap, raw packet
+/// opt-in).
+pub fn handle_with(method: str, params: str, options: ServerOptions) -> str needs { BotBackend } {
+    handle_id(method, params, options, 0u64)
+}
+
+/// The transport seam with the caller request id echoed in the envelope.
+/// Notification methods (notifications/...) return "" because JSON-RPC sends
+/// no reply for them.
+pub fn handle_id(method: str, params: str, options: ServerOptions, id: u64) -> str needs { BotBackend } {
+    if std.text.starts_with(method, "notifications/") {
+        return ""
+    }
+    match dispatch(method, params, options) {
+        .Ok(result) => ok_envelope(id, result),
+        .Err(err) => error_envelope(id, err),
+    }
+}
+
+/// Routes one non-notification method to its handler.
+priv fn dispatch(method: str, params: str, options: ServerOptions) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    if method == "initialize" {
+        return .Ok(initialize_result(params))
+    }
+    if method == "ping" {
+        return .Ok(empty_object())
+    }
+    if method == "tools/list" {
+        return list_tools(params)
+    }
+    if method == "tools/call" {
+        return call_tool(params, options)
+    }
+    .Err(ToolError.UnknownMethod { method: method.clone() })
+}
+
+/// initialize: reports protocol, capabilities and server info. Tolerates any
+/// params object and echoes the client protocol version when supported.
+priv fn initialize_result(params: str) -> std.json.Value {
+    let protocol_version = requested_protocol(params)
+    let tools_caps = std.json.object()
+    tools_caps.push("listChanged", jbool(false))
+    let caps = std.json.object()
+    caps.push("tools", tools_caps.finish())
+    let info = std.json.object()
+    info.push("name", jstr(SERVER_NAME))
+    info.push("version", jstr(SERVER_VERSION))
+    let o = std.json.object()
+    o.push("protocolVersion", jstr(protocol_version))
+    o.push("capabilities", caps.finish())
+    o.push("serverInfo", info.finish())
+    o.push("instructions", jstr(SERVER_INSTRUCTIONS))
+    o.finish()
+}
+
+/// The protocol revision to answer initialize with.
+priv fn requested_protocol(params: str) -> str {
+    let text = std.text.trim(params)
+    if text.len() == 0u64 || text == "null" {
+        return MCP_PROTOCOL.clone()
+    }
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+    let asked = member_text(parsed, "protocolVersion")
+    if supported_protocol(asked) {
+        asked
+    } else {
+        MCP_PROTOCOL.clone()
+    }
+}
+
+/// Whether the server speaks a protocol revision a client asked for.
+priv fn supported_protocol(version: str) -> bool {
+    version == "2024-11-05" || version == "2025-03-26" || version == "2025-06-18"
+}
+
+/// Parses a params text; empty and null mean an empty object.
+priv fn parse_params(params: str) -> Result<std.json.Value, ToolError> {
+    let text = std.text.trim(params)
+    if text.len() == 0u64 || text == "null" {
+        return .Ok(empty_object())
+    }
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            return .Err(ToolError.BadParams { detail: "params is not valid JSON" })
+        }
+    }
+    .Ok(parsed)
+}
+
+/// tools/list: exposes the entry categories by default and expands one
+/// category at a time (or several) through params. Also lists every category
+/// with its tool count and whether it is exposed in this response.
+priv fn list_tools(params: str) -> Result<std.json.Value, ToolError> {
+    let parsed = parse_params(params)?
+    if !parsed.is_object() {
+        return .Err(ToolError.BadParams { detail: "tools/list params must be a JSON object" })
+    }
+    let show = exposed_categories(parsed)?
+    let summary = category_summary(show)
+    let tools = std.buf.new<std.json.Value>()
+    for spec in tool_specs() {
+        if text_in(show, spec.category) {
+            tools.push(tool_descriptor(spec))
+        }
+    }
+    let o = std.json.object()
+    o.push("tools", std.json.Value.List { items: tools })
+    o.push("categories", summary)
+    .Ok(o.finish())
+}
+
+/// Which categories a tools/list call exposes: the entry categories plus the
+/// ones named in params.
+priv fn exposed_categories(params: std.json.Value) -> Result<Vec<str>, ToolError> {
+    let keys = object_keys(params)
+    let k = 0u64
+    while k < keys.len() {
+        let key = keys[k]
+        if !(key == "category" || key == "categories" || key == "_meta") {
+            let detail = "unknown tools/list parameter: ${key}"
+            return .Err(ToolError.BadParams { detail: detail })
+        }
+        k = k + 1u64
+    }
+    let has_one = match std.json.Value.get_view(params, "category") {
+        .Some(_) => true,
+        .None => false,
+    }
+    let has_many = match std.json.Value.get_view(params, "categories") {
+        .Some(_) => true,
+        .None => false,
+    }
+    if has_one && has_many {
+        return .Err(ToolError.BadParams { detail: "provide either category or categories, not both" })
+    }
+    let show = entry_categories()
+    if has_one {
+        let one = member(params, "category")
+        let name = one.as_str() ?? ""
+        if !category_known(name) {
+            let detail = "unknown category: ${name}"
+            return .Err(ToolError.BadParams { detail: detail })
+        }
+        if !text_in(show, name) {
+            show.push(name.clone())
+        }
+    }
+    if has_many {
+        let many = member(params, "categories")
+        match many {
+            std.json.Value.List { items } => {
+                let view = std.buf.view_of(items)
+                let i = 0u64
+                while i < view.len() {
+                    let item = view[i].as_str() ?? ""
+                    if !category_known(item) {
+                        let detail = "unknown category: ${item}"
+                        return .Err(ToolError.BadParams { detail: detail })
+                    }
+                    if !text_in(show, item) {
+                        show.push(item.clone())
+                    }
+                    i = i + 1u64
+                }
+            }
+            _ => {
+                return .Err(ToolError.BadParams { detail: "categories must be an array of category names" })
+            }
+        }
+    }
+    .Ok(show)
+}
+
+/// Builds the category summary list for a tools/list result.
+priv fn category_summary(show: Vec<str>) -> std.json.Value {
+    let specs = tool_specs()
+    let names = category_names()
+    let list = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < names.len() {
+        let name = names[i]
+        let entry = std.json.object()
+        entry.push("name", jstr(name))
+        entry.push("exposed", jbool(text_in(show, name)))
+        entry.push("toolCount", ju64(count_category(specs, name)))
+        list.push(entry.finish())
+        i = i + 1u64
+    }
+    std.json.Value.List { items: list }
+}
+
+/// How many tools of the registry sit in one category.
+priv fn count_category(specs: Vec<ToolSpec>, category: str) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < specs.len() {
+        if specs[i].category == category {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+/// Builds one MCP tool descriptor from its registry spec.
+priv fn tool_descriptor(spec: ToolSpec) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", jstr(spec.name))
+    o.push("description", jstr(spec.description))
+    o.push("inputSchema", schema_for(spec.params))
+    o.finish()
+}
+
+/// tools/call: looks the tool up, validates arguments strictly, runs it and
+/// wraps the result. Execution failures come back as a tool result carrying
+/// isError: true; protocol failures leave as a JSON-RPC error.
+priv fn call_tool(params: str, options: ServerOptions) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let parsed = parse_params(params)?
+    if !parsed.is_object() {
+        return .Err(ToolError.BadParams { detail: "tools/call params must be a JSON object" })
+    }
+    let keys = object_keys(parsed)
+    let k = 0u64
+    while k < keys.len() {
+        let key = keys[k]
+        if !(key == "name" || key == "arguments" || key == "_meta") {
+            let detail = "unknown tools/call parameter: ${key}"
+            return .Err(ToolError.BadParams { detail: detail })
+        }
+        k = k + 1u64
+    }
+    let name = member_text(parsed, "name")
+    if name.len() == 0u64 {
+        return .Err(ToolError.BadParams { detail: "tools/call requires a string name" })
+    }
+    let spec = match find_tool(name) {
+        .Some(s) => s,
+        .None => {
+            return .Err(ToolError.UnknownTool { tool: name.clone() })
+        }
+    }
+    let raw_args = member(parsed, "arguments")
+    let arguments = if raw_args.is_null() {
+        empty_object()
+    } else {
+        raw_args
+    }
+    let normalized = validate_arguments(spec.name, spec.params, arguments)?
+    let payload = run_tool(spec.name, normalized, options)?
+    .Ok(tool_success(spec.name, payload))
+}
+
+/// Wraps a successful tool payload in the MCP tools/call result shape.
+priv fn tool_success(tool: str, payload: std.json.Value) -> std.json.Value {
+    let structured = std.json.object()
+    structured.push("ok", jbool(true))
+    structured.push("tool", jstr(tool))
+    structured.push("result", payload)
+    tool_result(structured.finish(), false)
+}
+
+/// Wraps an execution failure in the MCP tools/call result shape with
+/// isError: true and a structured error object.
+priv fn tool_failure(tool: str, code: str, message: str) -> std.json.Value {
+    let error = std.json.object()
+    error.push("code", jstr(code))
+    error.push("message", jstr(message))
+    let structured = std.json.object()
+    structured.push("ok", jbool(false))
+    structured.push("tool", jstr(tool))
+    structured.push("error", error.finish())
+    tool_result(structured.finish(), true)
+}
+
+/// Builds content, structuredContent and isError around a structured payload.
+priv fn tool_result(structured: std.json.Value, is_error: bool) -> std.json.Value {
+    let copy = copy_json(structured)
+    let text = std.json.Value.encode(copy)
+    let item = std.json.object()
+    item.push("type", jstr("text"))
+    item.push("text", jstr(text))
+    let items = std.buf.new<std.json.Value>()
+    items.push(item.finish())
+    let o = std.json.object()
+    o.push("content", std.json.Value.List { items: items })
+    o.push("structuredContent", structured)
+    o.push("isError", jbool(is_error))
+    o.finish()
+}
+
+/// Answers a successful call with a JSON-RPC result envelope.
+priv fn ok_envelope(id: u64, result: std.json.Value) -> str {
+    let o = std.json.object()
+    o.push("jsonrpc", jstr(protocol()))
+    o.push("id", ju64(id))
+    o.push("result", result)
+    std.json.Value.encode(o.finish())
+}
+
+/// Answers a failure: protocol failures become a JSON-RPC error object,
+/// execution failures become a tools/call result with isError: true.
+priv fn error_envelope(id: u64, err: ToolError) -> str {
+    match err {
+        ToolError.UnknownMethod { method } => {
+            let data = std.json.object()
+            data.push("code", jstr(FAIL_METHOD_NOT_FOUND))
+            data.push("method", jstr(method))
+            rpc_error(id, -32601i64, "method not found: ${method}", data.finish())
+        }
+        ToolError.BadParams { detail } => {
+            let data = std.json.object()
+            data.push("code", jstr(FAIL_INVALID_PARAMS))
+            data.push("detail", jstr(detail))
+            rpc_error(id, -32602i64, "invalid params: ${detail}", data.finish())
+        }
+        ToolError.UnknownTool { tool } => {
+            let data = std.json.object()
+            data.push("code", jstr(FAIL_UNKNOWN_TOOL))
+            data.push("tool", jstr(tool))
+            rpc_error(id, -32602i64, "unknown tool: ${tool}", data.finish())
+        }
+        ToolError.InvalidArgument { tool, field, detail } => {
+            let data = std.json.object()
+            data.push("code", jstr(FAIL_INVALID_ARGUMENT))
+            data.push("tool", jstr(tool))
+            data.push("field", jstr(field))
+            data.push("detail", jstr(detail))
+            rpc_error(id, -32602i64, "invalid argument ${field} for ${tool}: ${detail}", data.finish())
+        }
+        ToolError.Execution { tool, code, message } => {
+            ok_envelope(id, tool_failure(tool, code, message))
+        }
+    }
+}
+
+/// Builds a JSON-RPC error envelope with a structured data object.
+priv fn rpc_error(id: u64, code: i64, message: str, data: std.json.Value) -> str {
+    let error = std.json.object()
+    error.push("code", ji64(code))
+    error.push("message", jstr(message))
+    error.push("data", data)
+    let o = std.json.object()
+    o.push("jsonrpc", jstr(protocol()))
+    o.push("id", ju64(id))
+    o.push("error", error.finish())
+    std.json.Value.encode(o.finish())
+}

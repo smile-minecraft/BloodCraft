@@ -1,0 +1,449 @@
+namespace mc_mcp
+
+/// Category exposed by default for bot lifecycle tools.
+pub const CATEGORY_LIFECYCLE: str = "lifecycle"
+/// Category exposed by default for bot observation tools.
+pub const CATEGORY_OBSERVE: str = "observe"
+/// Category for world query tools.
+pub const CATEGORY_QUERY: str = "query"
+/// Category for movement tools.
+pub const CATEGORY_MOVEMENT: str = "movement"
+/// Category for build and interaction tools.
+pub const CATEGORY_BUILD: str = "build"
+/// Category for item and trade tools.
+pub const CATEGORY_ITEM: str = "item"
+/// Category for combat tools.
+pub const CATEGORY_COMBAT: str = "combat"
+/// Category for chat tools.
+pub const CATEGORY_SOCIAL: str = "social"
+/// Category for debug and protocol tools.
+pub const CATEGORY_DEBUG: str = "debug"
+/// Category for policy and goal tools.
+pub const CATEGORY_POLICY: str = "policy"
+/// Category for event waiting tools.
+pub const CATEGORY_EVENT: str = "event"
+
+/// One tool of the registry. The parameter specs drive both strict argument
+/// validation and the published inputSchema.
+pub struct ToolSpec {
+    pub name: str
+    pub description: str
+    pub category: str
+    pub params: Vec<ParamSpec>
+}
+
+/// Every category name in listing order.
+pub fn category_names() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("lifecycle")
+    v.push("observe")
+    v.push("query")
+    v.push("movement")
+    v.push("build")
+    v.push("item")
+    v.push("combat")
+    v.push("social")
+    v.push("debug")
+    v.push("policy")
+    v.push("event")
+    v
+}
+
+/// Categories a tools/list without expansion exposes.
+pub fn entry_categories() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("lifecycle")
+    v.push("observe")
+    v
+}
+
+/// Whether a category name exists.
+pub fn category_known(name: str) -> bool {
+    text_in(category_names(), name)
+}
+
+/// Every tool of the server in stable order.
+pub fn tool_specs() -> Vec<ToolSpec> {
+    let v = Vec.new<ToolSpec>()
+    v.push(spec_bot_spawn())
+    v.push(spec_bot_disconnect())
+    v.push(spec_bot_observe())
+    v.push(spec_bot_query_blocks())
+    v.push(spec_bot_query_entities())
+    v.push(spec_bot_query_particles())
+    v.push(spec_bot_render_view())
+    v.push(spec_bot_move_to())
+    v.push(spec_bot_look_at())
+    v.push(spec_bot_dig())
+    v.push(spec_bot_place())
+    v.push(spec_bot_interact())
+    v.push(spec_bot_craft())
+    v.push(spec_bot_inventory())
+    v.push(spec_bot_trade())
+    v.push(spec_bot_attack())
+    v.push(spec_bot_use_item())
+    v.push(spec_bot_chat())
+    v.push(spec_bot_raw_packet())
+    v.push(spec_bot_start_trace())
+    v.push(spec_bot_set_policy_mode())
+    v.push(spec_bot_set_goal())
+    v.push(spec_bot_wait_event())
+    v
+}
+
+/// Every tool name in stable order.
+pub fn tool_names() -> Vec<str> {
+    let names = Vec.new<str>()
+    for spec in tool_specs() {
+        names.push(spec.name.clone())
+    }
+    names
+}
+
+/// Looks a tool up by name.
+pub fn find_tool(name: str) -> Option<ToolSpec> {
+    for spec in tool_specs() {
+        if spec.name == name {
+            return .Some(spec.clone())
+        }
+    }
+    .None
+}
+
+/// The bot_id parameter every bot-scoped tool takes.
+priv fn bot_id_param() -> ParamSpec {
+    req_int("bot_id", "Bot instance id returned by bot_spawn.", 1i64, MAX_SAFE_INTEGER)
+}
+
+/// The face parameter of dig and place.
+priv fn face_param() -> ParamSpec {
+    opt_choice("face", "Block face the action points at.", choices(["up", "down", "north", "south", "east", "west"]), "up")
+}
+
+/// The hand parameter of place and use_item.
+priv fn hand_param() -> ParamSpec {
+    opt_choice("hand", "Hand holding the item.", choices(["main", "off"]), "main")
+}
+
+/// Builds one tool spec.
+priv fn make_spec(name: str, description: str, category: str, params: Vec<ParamSpec>) -> ToolSpec {
+    ToolSpec {
+        name: name.clone(),
+        description: description.clone(),
+        category: category.clone(),
+        params: params.clone(),
+    }
+}
+
+priv fn spec_bot_spawn() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(req_str("host", "Server address the bot connects to (1-255 characters).", 1u64, 255u64))
+    ps.push(opt_int("port", "Server port.", 1i64, 65535i64, 25565i64))
+    ps.push(req_str("username", "Player name the bot joins as (1-16 characters).", 1u64, 16u64))
+    ps.push(opt_choice("auth", "Account authentication mode.", choices(["offline", "microsoft"]), "offline"))
+    make_spec(
+        "bot_spawn",
+        "Spawn a bot connected to a Minecraft server and return its bot id. Refused with bot_limit_reached once the server holds its bot cap.",
+        "lifecycle",
+        ps,
+    )
+}
+
+priv fn spec_bot_disconnect() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(opt_str("reason", "Optional reason recorded with the disconnect.", 0u64, 255u64, ""))
+    make_spec(
+        "bot_disconnect",
+        "Disconnect a bot and free its slot under the bot cap.",
+        "lifecycle",
+        ps,
+    )
+}
+
+priv fn spec_bot_observe() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    make_spec(
+        "bot_observe",
+        "Observe the bot position, health, held item and nearby entities in one snapshot.",
+        "observe",
+        ps,
+    )
+}
+
+priv fn spec_bot_query_blocks() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(req_block_pos("from", "First corner of the block box (inclusive)."))
+    ps.push(req_block_pos("to", "Opposite corner of the block box (inclusive); the box spans at most 64 blocks per axis and 4096 blocks in total."))
+    make_spec(
+        "bot_query_blocks",
+        "Query the blocks inside a box of the bot loaded world view.",
+        "query",
+        ps,
+    )
+}
+
+priv fn spec_bot_query_entities() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(opt_num("radius", "Search radius in blocks.", 0.5f64, 128.0f64, 16.0f64))
+    ps.push(opt_int("limit", "Maximum entities to return.", 1i64, 256i64, 32i64))
+    make_spec(
+        "bot_query_entities",
+        "Query entities within a radius around the bot.",
+        "query",
+        ps,
+    )
+}
+
+priv fn spec_bot_query_particles() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(opt_num("radius", "Search radius in blocks.", 0.5f64, 64.0f64, 16.0f64))
+    ps.push(opt_int("limit", "Maximum particles to return.", 1i64, 512i64, 64i64))
+    make_spec(
+        "bot_query_particles",
+        "Query particles currently visible around the bot.",
+        "query",
+        ps,
+    )
+}
+
+priv fn spec_bot_render_view() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(opt_num("yaw", "Horizontal look angle in degrees.", -180.0f64, 180.0f64, 0.0f64))
+    ps.push(opt_num("pitch", "Vertical look angle in degrees.", -90.0f64, 90.0f64, 0.0f64))
+    ps.push(opt_int("width", "Image width in pixels.", 16i64, 640i64, 128i64))
+    ps.push(opt_int("height", "Image height in pixels.", 16i64, 360i64, 72i64))
+    make_spec(
+        "bot_render_view",
+        "Render the bot view at the given angles and resolution into a structured frame.",
+        "query",
+        ps,
+    )
+}
+
+priv fn spec_bot_move_to() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(req_num("x", "Target world x coordinate.", -29999984.0f64, 29999984.0f64))
+    ps.push(req_num("y", "Target world y coordinate.", -2048.0f64, 2048.0f64))
+    ps.push(req_num("z", "Target world z coordinate.", -29999984.0f64, 29999984.0f64))
+    ps.push(opt_bool("sprint", "Whether to sprint while moving.", false))
+    make_spec(
+        "bot_move_to",
+        "Walk the bot to a world position (x, y, z).",
+        "movement",
+        ps,
+    )
+}
+
+priv fn spec_bot_look_at() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(req_num("x", "World x coordinate to look at.", -29999984.0f64, 29999984.0f64))
+    ps.push(req_num("y", "World y coordinate to look at.", -2048.0f64, 2048.0f64))
+    ps.push(req_num("z", "World z coordinate to look at.", -29999984.0f64, 29999984.0f64))
+    make_spec(
+        "bot_look_at",
+        "Turn the bot to look at a world position (x, y, z).",
+        "movement",
+        ps,
+    )
+}
+
+priv fn spec_bot_dig() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(req_int("x", "Block x coordinate.", WORLD_MIN_XZ, WORLD_MAX_XZ))
+    ps.push(req_int("y", "Block y coordinate.", WORLD_MIN_Y, WORLD_MAX_Y))
+    ps.push(req_int("z", "Block z coordinate.", WORLD_MIN_XZ, WORLD_MAX_XZ))
+    ps.push(face_param())
+    make_spec(
+        "bot_dig",
+        "Dig the block at a world coordinate with the held tool.",
+        "build",
+        ps,
+    )
+}
+
+priv fn spec_bot_place() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(req_int("x", "Block x coordinate to place against.", WORLD_MIN_XZ, WORLD_MAX_XZ))
+    ps.push(req_int("y", "Block y coordinate to place against.", WORLD_MIN_Y, WORLD_MAX_Y))
+    ps.push(req_int("z", "Block z coordinate to place against.", WORLD_MIN_XZ, WORLD_MAX_XZ))
+    ps.push(face_param())
+    ps.push(hand_param())
+    make_spec(
+        "bot_place",
+        "Place the held item against the given face of a block coordinate.",
+        "build",
+        ps,
+    )
+}
+
+priv fn spec_bot_interact() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(opt_choice("target", "What to interact with.", choices(["block", "entity"]), "block"))
+    ps.push(req_int("x", "Block x coordinate to interact with.", WORLD_MIN_XZ, WORLD_MAX_XZ))
+    ps.push(req_int("y", "Block y coordinate to interact with.", WORLD_MIN_Y, WORLD_MAX_Y))
+    ps.push(req_int("z", "Block z coordinate to interact with.", WORLD_MIN_XZ, WORLD_MAX_XZ))
+    ps.push(maybe_int("entity_id", "Entity id; required when target is entity and refused for block.", 1i64, MAX_SAFE_INTEGER))
+    ps.push(hand_param())
+    make_spec(
+        "bot_interact",
+        "Right-click a block or an entity with the bot hand.",
+        "build",
+        ps,
+    )
+}
+
+priv fn spec_bot_craft() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(req_str("item", "Item id to craft, for example minecraft:crafting_table.", 1u64, 128u64))
+    ps.push(opt_int("count", "How many to craft.", 1i64, 64i64, 1i64))
+    ps.push(opt_bool("table", "Whether a crafting table must be used.", false))
+    make_spec(
+        "bot_craft",
+        "Craft an item from the bot inventory.",
+        "item",
+        ps,
+    )
+}
+
+priv fn spec_bot_inventory() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    make_spec(
+        "bot_inventory",
+        "Read the bot inventory slots and the selected hotbar slot.",
+        "observe",
+        ps,
+    )
+}
+
+priv fn spec_bot_trade() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(req_int("entity_id", "Villager entity id to trade with.", 1i64, MAX_SAFE_INTEGER))
+    ps.push(req_int("index", "Trade offer index in the villager offer list.", 0i64, 63i64))
+    ps.push(opt_int("count", "How many times to run the offer.", 1i64, 64i64, 1i64))
+    make_spec(
+        "bot_trade",
+        "Run a villager trade offer from the bot inventory.",
+        "item",
+        ps,
+    )
+}
+
+priv fn spec_bot_attack() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(req_int("entity_id", "Entity id to attack.", 1i64, MAX_SAFE_INTEGER))
+    ps.push(opt_bool("critical", "Whether to jump for a critical hit.", false))
+    make_spec(
+        "bot_attack",
+        "Attack an entity with the held item.",
+        "combat",
+        ps,
+    )
+}
+
+priv fn spec_bot_use_item() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(opt_choice("action", "Whether to start or release using the held item.", choices(["use", "release"]), "use"))
+    ps.push(hand_param())
+    make_spec(
+        "bot_use_item",
+        "Start or release using the bot held item.",
+        "item",
+        ps,
+    )
+}
+
+priv fn spec_bot_chat() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(req_str("message", "Chat message to send (1-256 characters).", 1u64, 256u64))
+    make_spec(
+        "bot_chat",
+        "Send a chat message as the bot.",
+        "social",
+        ps,
+    )
+}
+
+priv fn spec_bot_raw_packet() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(req_str("packet", "Raw protocol packet name, for example teleport_confirm.", 1u64, 128u64))
+    ps.push(opt_object("payload", "JSON object payload carried by the raw packet."))
+    make_spec(
+        "bot_raw_packet",
+        "Send a raw protocol packet. Refused with raw_packet_disabled unless the server operator enabled raw packets explicitly.",
+        "debug",
+        ps,
+    )
+}
+
+priv fn spec_bot_start_trace() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(opt_str("label", "Trace label stored with the recording.", 1u64, 64u64, "trace"))
+    ps.push(opt_int("duration_ticks", "How many ticks to record.", 1i64, 72000i64, 200i64))
+    make_spec(
+        "bot_start_trace",
+        "Start recording a protocol and decision trace for the bot.",
+        "debug",
+        ps,
+    )
+}
+
+priv fn spec_bot_set_policy_mode() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(req_choice(
+        "mode",
+        "Who steers the bot: manual (tool calls only), assist (policy advises, tool calls override) or policy (policy steers alone).",
+        choices(["manual", "assist", "policy"]),
+    ))
+    make_spec(
+        "bot_set_policy_mode",
+        "Switch who steers the bot between manual tool calls, the policy as advisor and the policy alone.",
+        "policy",
+        ps,
+    )
+}
+
+priv fn spec_bot_set_goal() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(req_str("goal", "Goal text handed to the policy (1-512 characters).", 1u64, 512u64))
+    ps.push(opt_choice("priority", "Ordering hint for the goal.", choices(["low", "normal", "high"]), "normal"))
+    make_spec(
+        "bot_set_goal",
+        "Set the goal the policy pursues for the bot.",
+        "policy",
+        ps,
+    )
+}
+
+priv fn spec_bot_wait_event() -> ToolSpec {
+    let ps = Vec.new<ParamSpec>()
+    ps.push(bot_id_param())
+    ps.push(req_str("event", "Event name to wait for, for example chat, damage or trade.", 1u64, 64u64))
+    ps.push(opt_int("timeout_ms", "Maximum time to wait in milliseconds.", 0i64, 60000i64, 5000i64))
+    make_spec(
+        "bot_wait_event",
+        "Wait until the bot observes a named event or the timeout passes.",
+        "event",
+        ps,
+    )
+}

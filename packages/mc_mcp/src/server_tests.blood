@@ -1,0 +1,1030 @@
+namespace mc_mcp
+
+// ---------------------------------------------------------------------------
+// Test helpers: a fake backend with deterministic payloads, JSON readers and
+// argument tables.
+// ---------------------------------------------------------------------------
+
+priv fn json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? empty_object()
+}
+
+priv fn envelope(text: str) -> std.json.Value {
+    json(text)
+}
+
+priv fn call_result(text: str) -> std.json.Value {
+    member(envelope(text), "result")
+}
+
+priv fn call_error(text: str) -> std.json.Value {
+    member(envelope(text), "error")
+}
+
+priv fn structured(text: str) -> std.json.Value {
+    member(call_result(text), "structuredContent")
+}
+
+priv fn call_params(name: str, args: std.json.Value) -> str {
+    let o = std.json.object()
+    o.push("name", jstr(name))
+    o.push("arguments", args)
+    std.json.Value.encode(o.finish())
+}
+
+priv fn content_text(result: std.json.Value) -> str {
+    let content = member(result, "content")
+    match content {
+        std.json.Value.List { items } => {
+            let view = std.buf.view_of(items)
+            if view.len() == 0u64 {
+                ""
+            } else {
+                member_text(view[0], "text")
+            }
+        }
+        _ => "",
+    }
+}
+
+priv fn pos_value(p: BlockPos) -> std.json.Value {
+    let o = std.json.object()
+    o.push("x", ji64(p.x))
+    o.push("y", ji64(p.y))
+    o.push("z", ji64(p.z))
+    o.finish()
+}
+
+priv fn face_text(f: Face) -> str {
+    if f == Face.Down {
+        "down"
+    } else if f == Face.North {
+        "north"
+    } else if f == Face.South {
+        "south"
+    } else if f == Face.East {
+        "east"
+    } else if f == Face.West {
+        "west"
+    } else {
+        "up"
+    }
+}
+
+priv fn hand_text(h: Hand) -> str {
+    if h == Hand.Off {
+        "off"
+    } else {
+        "main"
+    }
+}
+
+priv fn target_text(t: InteractTarget) -> str {
+    if t == InteractTarget.Entity {
+        "entity"
+    } else {
+        "block"
+    }
+}
+
+priv fn action_text(a: UseAction) -> str {
+    if a == UseAction.Release {
+        "release"
+    } else {
+        "use"
+    }
+}
+
+priv fn mode_text(m: PolicyMode) -> str {
+    if m == PolicyMode.Assist {
+        "assist"
+    } else if m == PolicyMode.Policy {
+        "policy"
+    } else {
+        "manual"
+    }
+}
+
+priv fn priority_text(p: Priority) -> str {
+    if p == Priority.Low {
+        "low"
+    } else if p == Priority.High {
+        "high"
+    } else {
+        "normal"
+    }
+}
+
+priv fn auth_text(a: AuthMode) -> str {
+    if a == AuthMode.Microsoft {
+        "microsoft"
+    } else {
+        "offline"
+    }
+}
+
+/// A backend that answers every operation deterministically and echoes the
+/// typed arguments it received. bot_count reports the configured live count
+/// so tests can drive the instance cap; bot id 999999 answers unknown_bot.
+priv fn fake_base(op: str, bot: u64) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("op", jstr(op))
+    o.push("bot", ju64(bot))
+    o
+}
+
+layer FakeBackend(count: u64): BotBackend {
+    fn bot_count() -> u64 fails { BackendFailure } {
+        count
+    }
+    fn spawn(_spec: SpawnSpec) -> u64 fails { BackendFailure } {
+        count + 1u64
+    }
+    fn disconnect(bot: u64, reason: str) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_disconnect", bot)
+        o.push("reason", jstr(reason))
+        o.finish()
+    }
+    fn observe(bot: u64) -> std.json.Value fails { BackendFailure } {
+        if bot == 999999u64 {
+            fail BackendFailure {
+                code: "unknown_bot",
+                message: "no bot ${bot}",
+            }
+        }
+        let o = fake_base("bot_observe", bot)
+        o.finish()
+    }
+    fn query_blocks(bot: u64, from: BlockPos, to: BlockPos) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_query_blocks", bot)
+        o.push("from", pos_value(from))
+        o.push("to", pos_value(to))
+        o.finish()
+    }
+    fn query_entities(bot: u64, radius: f64, limit: u64) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_query_entities", bot)
+        o.push("radius", jf64(radius))
+        o.push("limit", ju64(limit))
+        o.finish()
+    }
+    fn query_particles(bot: u64, radius: f64, limit: u64) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_query_particles", bot)
+        o.push("radius", jf64(radius))
+        o.push("limit", ju64(limit))
+        o.finish()
+    }
+    fn render_view(bot: u64, yaw: f64, pitch: f64, width: u64, height: u64) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_render_view", bot)
+        o.push("yaw", jf64(yaw))
+        o.push("pitch", jf64(pitch))
+        o.push("width", ju64(width))
+        o.push("height", ju64(height))
+        o.finish()
+    }
+    fn move_to(bot: u64, x: f64, y: f64, z: f64, sprint: bool) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_move_to", bot)
+        o.push("x", jf64(x))
+        o.push("y", jf64(y))
+        o.push("z", jf64(z))
+        o.push("sprint", jbool(sprint))
+        o.finish()
+    }
+    fn look_at(bot: u64, x: f64, y: f64, z: f64) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_look_at", bot)
+        o.push("x", jf64(x))
+        o.push("y", jf64(y))
+        o.push("z", jf64(z))
+        o.finish()
+    }
+    fn dig(bot: u64, at: BlockPos, face: Face) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_dig", bot)
+        o.push("at", pos_value(at))
+        o.push("face", jstr(face_text(face)))
+        o.finish()
+    }
+    fn place(bot: u64, at: BlockPos, face: Face, hand: Hand) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_place", bot)
+        o.push("at", pos_value(at))
+        o.push("face", jstr(face_text(face)))
+        o.push("hand", jstr(hand_text(hand)))
+        o.finish()
+    }
+    fn interact(bot: u64, at: BlockPos, target: InteractTarget, entity: u64, hand: Hand) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_interact", bot)
+        o.push("at", pos_value(at))
+        o.push("target", jstr(target_text(target)))
+        o.push("entity", ju64(entity))
+        o.push("hand", jstr(hand_text(hand)))
+        o.finish()
+    }
+    fn craft(bot: u64, item: str, count: u64, table: bool) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_craft", bot)
+        o.push("item", jstr(item))
+        o.push("count", ju64(count))
+        o.push("table", jbool(table))
+        o.finish()
+    }
+    fn inventory(bot: u64) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_inventory", bot)
+        o.finish()
+    }
+    fn trade(bot: u64, entity: u64, index: u64, count: u64) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_trade", bot)
+        o.push("entity", ju64(entity))
+        o.push("index", ju64(index))
+        o.push("count", ju64(count))
+        o.finish()
+    }
+    fn attack(bot: u64, entity: u64, critical: bool) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_attack", bot)
+        o.push("entity", ju64(entity))
+        o.push("critical", jbool(critical))
+        o.finish()
+    }
+    fn use_item(bot: u64, hand: Hand, action: UseAction) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_use_item", bot)
+        o.push("hand", jstr(hand_text(hand)))
+        o.push("action", jstr(action_text(action)))
+        o.finish()
+    }
+    fn chat(bot: u64, message: str) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_chat", bot)
+        o.push("message", jstr(message))
+        o.finish()
+    }
+    fn raw_packet(bot: u64, packet: str, payload: std.json.Value) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_raw_packet", bot)
+        o.push("packet", jstr(packet))
+        o.push("payload", payload)
+        o.finish()
+    }
+    fn start_trace(bot: u64, label: str, duration_ticks: u64) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_start_trace", bot)
+        o.push("label", jstr(label))
+        o.push("duration_ticks", ju64(duration_ticks))
+        o.finish()
+    }
+    fn set_policy_mode(bot: u64, mode: PolicyMode) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_set_policy_mode", bot)
+        o.push("mode", jstr(mode_text(mode)))
+        o.finish()
+    }
+    fn set_goal(bot: u64, goal: str, priority: Priority) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_set_goal", bot)
+        o.push("goal", jstr(goal))
+        o.push("priority", jstr(priority_text(priority)))
+        o.finish()
+    }
+    fn wait_event(bot: u64, event: str, timeout_ms: u64) -> std.json.Value fails { BackendFailure } {
+        let o = fake_base("bot_wait_event", bot)
+        o.push("event", jstr(event))
+        o.push("timeout_ms", ju64(timeout_ms))
+        o.finish()
+    }
+}
+
+/// The smallest valid arguments for one tool, as JSON text.
+priv fn minimal_args(name: str) -> str {
+    if name == "bot_spawn" {
+        "{\"host\":\"localhost\",\"username\":\"Bot\"}"
+    } else if name == "bot_query_blocks" {
+        "{\"bot_id\":1,\"from\":{\"x\":0,\"y\":0,\"z\":0},\"to\":{\"x\":1,\"y\":1,\"z\":1}}"
+    } else if name == "bot_move_to" {
+        "{\"bot_id\":1,\"x\":1.5,\"y\":64,\"z\":-2.5}"
+    } else if name == "bot_look_at" {
+        "{\"bot_id\":1,\"x\":10,\"y\":64,\"z\":10}"
+    } else if name == "bot_dig" {
+        "{\"bot_id\":1,\"x\":1,\"y\":2,\"z\":3}"
+    } else if name == "bot_place" {
+        "{\"bot_id\":1,\"x\":1,\"y\":2,\"z\":3}"
+    } else if name == "bot_interact" {
+        "{\"bot_id\":1,\"x\":1,\"y\":2,\"z\":3}"
+    } else if name == "bot_craft" {
+        "{\"bot_id\":1,\"item\":\"minecraft:crafting_table\"}"
+    } else if name == "bot_trade" {
+        "{\"bot_id\":1,\"entity_id\":5,\"index\":0}"
+    } else if name == "bot_attack" {
+        "{\"bot_id\":1,\"entity_id\":5}"
+    } else if name == "bot_use_item" {
+        "{\"bot_id\":1}"
+    } else if name == "bot_chat" {
+        "{\"bot_id\":1,\"message\":\"hello\"}"
+    } else if name == "bot_raw_packet" {
+        "{\"bot_id\":1,\"packet\":\"teleport_confirm\"}"
+    } else if name == "bot_start_trace" {
+        "{\"bot_id\":1}"
+    } else if name == "bot_set_policy_mode" {
+        "{\"bot_id\":1,\"mode\":\"assist\"}"
+    } else if name == "bot_set_goal" {
+        "{\"bot_id\":1,\"goal\":\"gather wood\"}"
+    } else if name == "bot_wait_event" {
+        "{\"bot_id\":1,\"event\":\"chat\"}"
+    } else {
+        "{\"bot_id\":1}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// initialize, ping, notifications, unknown methods
+// ---------------------------------------------------------------------------
+
+test "initialize reports capabilities, server info and echoes a supported protocol" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let text = handle(
+            "initialize",
+            "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}",
+        )
+        let result = call_result(text)
+        assert member_text(result, "protocolVersion") == "2025-03-26"
+        let caps = member(result, "capabilities")
+        let tools_cap = member(caps, "tools")
+        assert !member_bool(tools_cap, "listChanged")
+        let info = member(result, "serverInfo")
+        assert member_text(info, "name") == "mcbot"
+        assert member_text(info, "version") == "0.1.0"
+        assert member_text(result, "instructions").len() > 0u64
+    }
+}
+
+test "initialize falls back to the latest protocol and tolerates empty params" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let a = call_result(handle("initialize", ""))
+        assert member_text(a, "protocolVersion") == "2025-06-18"
+        let b = call_result(handle("initialize", "{\"protocolVersion\":\"1999-01-01\"}"))
+        assert member_text(b, "protocolVersion") == "2025-06-18"
+        let c = call_result(handle("initialize", "not json"))
+        assert member_text(c, "protocolVersion") == "2025-06-18"
+    }
+}
+
+test "ping answers an empty object and the id is echoed" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let text = handle_id("ping", "", ServerOptions {}, 42u64)
+        let env = envelope(text)
+        assert member_u64(env, "id") == 42u64
+        assert member_text(env, "jsonrpc") == "2.0"
+        assert member(env, "result").is_object()
+    }
+}
+
+test "notifications get no response body" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        assert handle("notifications/initialized", "") == ""
+    }
+}
+
+test "unknown methods fail with method_not_found" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let text = handle("tools/unknown", "{}")
+        let err_obj = member(envelope(text), "error")
+        assert member_i64(err_obj, "code") == -32601i64
+        let data = member(err_obj, "data")
+        assert member_text(data, "code") == "method_not_found"
+        assert member_text(data, "method") == "tools/unknown"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tools/list and progressive exposure
+// ---------------------------------------------------------------------------
+
+test "tools/list exposes only the entry categories by default" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let text = handle("tools/list", "")
+        let result = call_result(text)
+        let tools = member(result, "tools")
+        assert std.json.Value.len(tools) == 4u64
+        let names = tool_names_of(tools)
+        assert names[0] == "bot_spawn"
+        assert names[1] == "bot_disconnect"
+        assert names[2] == "bot_observe"
+        assert names[3] == "bot_inventory"
+        let cats = member(result, "categories")
+        assert std.json.Value.len(cats) == 11u64
+        assert category_exposed(cats, "lifecycle")
+        assert category_exposed(cats, "observe")
+        assert !category_exposed(cats, "query")
+        assert !category_exposed(cats, "debug")
+        assert category_count(cats, "query") == 4u64
+        assert category_count(cats, "build") == 3u64
+        assert category_count(cats, "debug") == 2u64
+        assert total_tools(cats) == 23u64
+    }
+}
+
+test "tools/list expands one category at a time" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let text = handle("tools/list", "{\"category\":\"query\"}")
+        let result = call_result(text)
+        let tools = member(result, "tools")
+        assert std.json.Value.len(tools) == 8u64
+        let names = tool_names_of(tools)
+        assert has_name(names, "bot_query_blocks")
+        assert has_name(names, "bot_render_view")
+        assert !has_name(names, "bot_dig")
+        let cats = member(result, "categories")
+        assert category_exposed(cats, "query")
+        assert !category_exposed(cats, "build")
+    }
+}
+
+test "tools/list expands several categories together" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let text = handle("tools/list", "{\"categories\":[\"query\",\"build\"]}")
+        let result = call_result(text)
+        let tools = member(result, "tools")
+        assert std.json.Value.len(tools) == 11u64
+        let names = tool_names_of(tools)
+        assert has_name(names, "bot_dig")
+        assert has_name(names, "bot_query_blocks")
+        assert !has_name(names, "bot_attack")
+    }
+}
+
+test "tools/list can expand every category to the full tool table" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let text = handle(
+            "tools/list",
+            "{\"categories\":[\"query\",\"movement\",\"build\",\"item\",\"combat\",\"social\",\"debug\",\"policy\",\"event\"]}",
+        )
+        let result = call_result(text)
+        let tools = member(result, "tools")
+        assert std.json.Value.len(tools) == 23u64
+        let names = tool_names_of(tools)
+        let i = 0u64
+        let expected = tool_names()
+        while i < expected.len() {
+            assert has_name(names, expected[i])
+            i = i + 1u64
+        }
+    }
+}
+
+test "tools/list rejects unknown categories and malformed params" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let bad_cat = handle("tools/list", "{\"category\":\"nether\"}")
+        let e1 = call_error(bad_cat)
+        assert member_i64(e1, "code") == -32602i64
+        assert member_text(member(e1, "data"), "code") == "invalid_params"
+        let bad_many = handle("tools/list", "{\"categories\":[\"query\",\"nether\"]}")
+        assert member_i64(call_error(bad_many), "code") == -32602i64
+        let bad_type = handle("tools/list", "{\"categories\":\"query\"}")
+        assert member_i64(call_error(bad_type), "code") == -32602i64
+        let both = handle("tools/list", "{\"category\":\"query\",\"categories\":[\"build\"]}")
+        assert member_i64(call_error(both), "code") == -32602i64
+        let extra = handle("tools/list", "{\"expose\":true}")
+        assert member_i64(call_error(extra), "code") == -32602i64
+        let malformed = handle("tools/list", "{oops")
+        assert member_i64(call_error(malformed), "code") == -32602i64
+        assert member_text(member(call_error(malformed), "data"), "code") == "invalid_params"
+        let not_object = handle("tools/list", "[]")
+        assert member_i64(call_error(not_object), "code") == -32602i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tool descriptors
+// ---------------------------------------------------------------------------
+
+test "every tool descriptor carries a description and a strict input schema" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let text = handle(
+            "tools/list",
+            "{\"categories\":[\"query\",\"movement\",\"build\",\"item\",\"combat\",\"social\",\"debug\",\"policy\",\"event\"]}",
+        )
+        let tools = member(call_result(text), "tools")
+        let n = std.json.Value.len(tools)
+        assert n == 23u64
+        let i = 0u64
+        while i < n {
+            let tool = std.json.Value.at(tools, i) ?? empty_object()
+            assert member_text(tool, "name").len() > 0u64
+            assert member_text(tool, "description").len() > 0u64
+            let schema = member(tool, "inputSchema")
+            assert member_text(schema, "type") == "object"
+            assert !member_bool(schema, "additionalProperties")
+            assert member(schema, "properties").is_object()
+            assert member(schema, "required").is_array()
+            i = i + 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// default backend refuses instead of faking success
+// ---------------------------------------------------------------------------
+
+test "unwired backend reports not_implemented for every action" {
+    provide { BotBackend.Unwired } {
+        let text = handle("tools/call", call_params("bot_observe", json("{\"bot_id\":1}")))
+        let result = call_result(text)
+        assert member_bool(result, "isError")
+        let sc = member(result, "structuredContent")
+        assert !member_bool(sc, "ok")
+        assert member_text(sc, "tool") == "bot_observe"
+        let err = member(sc, "error")
+        assert member_text(err, "code") == "not_implemented"
+        assert member_text(err, "message").contains("not implemented")
+        let from_content = json(content_text(result))
+        assert member_text(member(from_content, "error"), "code") == "not_implemented"
+    }
+}
+
+test "unwired backend reports not_implemented from bot_spawn" {
+    provide { BotBackend.Unwired } {
+        let text = handle("tools/call", call_params("bot_spawn", json("{\"host\":\"localhost\",\"username\":\"Bot\"}")))
+        let result = call_result(text)
+        assert member_bool(result, "isError")
+        let sc = member(result, "structuredContent")
+        assert !member_bool(sc, "ok")
+        assert member_text(member(sc, "error"), "code") == "not_implemented"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fake backend: happy paths, typed conversion, defaults
+// ---------------------------------------------------------------------------
+
+test "bot_spawn returns the bot id and the normalized spawn request" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let text = handle("tools/call", call_params("bot_spawn", json("{\"host\":\"localhost\",\"username\":\"Bot\"}")))
+        let result = call_result(text)
+        assert !member_bool(result, "isError")
+        let sc = member(result, "structuredContent")
+        assert member_bool(sc, "ok")
+        assert member_text(sc, "tool") == "bot_spawn"
+        let inner = member(sc, "result")
+        assert member_u64(inner, "bot_id") == 1u64
+        assert member_text(inner, "host") == "localhost"
+        assert member_u64(inner, "port") == 25565u64
+        assert member_text(inner, "username") == "Bot"
+        assert member_text(inner, "auth") == "offline"
+        let from_content = json(content_text(result))
+        assert member_u64(member(from_content, "result"), "bot_id") == 1u64
+    }
+}
+
+test "bot_spawn honors explicit port and auth" {
+    provide { BotBackend = FakeBackend(6u64) } {
+        let text = handle(
+            "tools/call",
+            call_params("bot_spawn", json("{\"host\":\"play.example\",\"port\":25566,\"username\":\"Alex\",\"auth\":\"microsoft\"}")),
+        )
+        let inner = member(structured(text), "result")
+        assert member_u64(inner, "bot_id") == 7u64
+        assert member_u64(inner, "port") == 25566u64
+        assert member_text(inner, "auth") == "microsoft"
+    }
+}
+
+test "bot_spawn rejects the call once the instance cap is reached" {
+    provide { BotBackend = FakeBackend(8u64) } {
+        let text = handle("tools/call", call_params("bot_spawn", json("{\"host\":\"localhost\",\"username\":\"Bot\"}")))
+        let result = call_result(text)
+        assert member_bool(result, "isError")
+        let sc = member(result, "structuredContent")
+        assert !member_bool(sc, "ok")
+        let err = member(sc, "error")
+        assert member_text(err, "code") == "bot_limit_reached"
+        assert member_text(err, "message").contains("limit")
+    }
+}
+
+test "bot_spawn respects a server option cap above and below the live count" {
+    provide { BotBackend = FakeBackend(8u64) } {
+        let allowed = handle_with(
+            "tools/call",
+            call_params("bot_spawn", json("{\"host\":\"localhost\",\"username\":\"Bot\"}")),
+            ServerOptions { max_bots: 9u64 },
+        )
+        assert !member_bool(call_result(allowed), "isError")
+        assert member_u64(member(structured(allowed), "result"), "bot_id") == 9u64
+    }
+    provide { BotBackend = FakeBackend(2u64) } {
+        let refused = handle_with(
+            "tools/call",
+            call_params("bot_spawn", json("{\"host\":\"localhost\",\"username\":\"Bot\"}")),
+            ServerOptions { max_bots: 2u64 },
+        )
+        assert member_bool(call_result(refused), "isError")
+        assert member_text(member(structured(refused), "error"), "code") == "bot_limit_reached"
+    }
+}
+
+test "bot_raw_packet is refused unless the server enabled it explicitly" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let text = handle(
+            "tools/call",
+            call_params("bot_raw_packet", json("{\"bot_id\":1,\"packet\":\"teleport_confirm\"}")),
+        )
+        let result = call_result(text)
+        assert member_bool(result, "isError")
+        let sc = member(result, "structuredContent")
+        assert !member_bool(sc, "ok")
+        assert member_text(member(sc, "error"), "code") == "raw_packet_disabled"
+        assert member_text(member(sc, "error"), "message").contains("disabled")
+    }
+}
+
+test "bot_raw_packet reaches the backend when enabled and echoes its payload" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let text = handle_with(
+            "tools/call",
+            call_params(
+                "bot_raw_packet",
+                json("{\"bot_id\":3,\"packet\":\"teleport_confirm\",\"payload\":{\"x\":1,\"y\":2}}"),
+            ),
+            ServerOptions { raw_packet: true },
+        )
+        let result = call_result(text)
+        assert !member_bool(result, "isError")
+        let inner = member(structured(text), "result")
+        assert member_text(inner, "op") == "bot_raw_packet"
+        assert member_u64(inner, "bot") == 3u64
+        assert member_text(inner, "packet") == "teleport_confirm"
+        let payload = member(inner, "payload")
+        assert member_u64(payload, "x") == 1u64
+        assert member_u64(payload, "y") == 2u64
+    }
+}
+
+test "bot_raw_packet payload defaults to an empty object" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let text = handle_with(
+            "tools/call",
+            call_params("bot_raw_packet", json("{\"bot_id\":1,\"packet\":\"ping\"}")),
+            ServerOptions { raw_packet: true },
+        )
+        let payload = member(member(structured(text), "result"), "payload")
+        assert payload.is_object()
+        assert std.json.Value.len(payload) == 0u64
+    }
+}
+
+test "every tool reaches the fake backend once validated" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let options = ServerOptions { raw_packet: true }
+        let names = tool_names()
+        assert names.len() == 23u64
+        let i = 0u64
+        while i < names.len() {
+            let name = names[i].clone()
+            let text = handle_with("tools/call", call_params(name, json(minimal_args(name))), options)
+            let result = call_result(text)
+            assert !member_bool(result, "isError")
+            let sc = member(result, "structuredContent")
+            assert member_bool(sc, "ok")
+            assert member_text(sc, "tool") == name
+            assert !member(sc, "result").is_null()
+            i = i + 1u64
+        }
+    }
+}
+
+test "movement tools pass coordinates and defaults through" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let text = handle(
+            "tools/call",
+            call_params("bot_move_to", json("{\"bot_id\":7,\"x\":1.5,\"y\":64,\"z\":-2.25,\"sprint\":true}")),
+        )
+        let inner = member(structured(text), "result")
+        assert member_u64(inner, "bot") == 7u64
+        assert f64_close(member_f64(inner, "x"), 1.5f64)
+        assert f64_close(member_f64(inner, "y"), 64.0f64)
+        assert f64_close(member_f64(inner, "z"), -2.25f64)
+        assert member_bool(inner, "sprint")
+        let look = member(structured(handle("tools/call", call_params("bot_look_at", json("{\"bot_id\":2,\"x\":1,\"y\":2,\"z\":3}")))), "result")
+        assert f64_close(member_f64(look, "x"), 1.0f64)
+        assert member_u64(look, "bot") == 2u64
+    }
+}
+
+test "query defaults and typed enums arrive at the backend" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let ents = member(structured(handle("tools/call", call_params("bot_query_entities", json("{\"bot_id\":1}")))), "result")
+        assert f64_close(member_f64(ents, "radius"), 16.0f64)
+        assert member_u64(ents, "limit") == 32u64
+        let view = member(structured(handle("tools/call", call_params("bot_render_view", json("{\"bot_id\":1}")))), "result")
+        assert member_u64(view, "width") == 128u64
+        assert member_u64(view, "height") == 72u64
+        let dig = member(structured(handle("tools/call", call_params("bot_dig", json("{\"bot_id\":1,\"x\":1,\"y\":2,\"z\":3,\"face\":\"east\"}")))), "result")
+        assert member_text(dig, "face") == "east"
+        let at = member(dig, "at")
+        assert member_i64(at, "x") == 1i64
+        assert member_i64(at, "y") == 2i64
+        assert member_i64(at, "z") == 3i64
+        let place = member(structured(handle("tools/call", call_params("bot_place", json("{\"bot_id\":1,\"x\":0,\"y\":64,\"z\":0}")))), "result")
+        assert member_text(place, "face") == "up"
+        assert member_text(place, "hand") == "main"
+        let use = member(structured(handle("tools/call", call_params("bot_use_item", json("{\"bot_id\":1}")))), "result")
+        assert member_text(use, "hand") == "main"
+        assert member_text(use, "action") == "use"
+        let policy = member(structured(handle("tools/call", call_params("bot_set_policy_mode", json("{\"bot_id\":1,\"mode\":\"policy\"}")))), "result")
+        assert member_text(policy, "mode") == "policy"
+        let goal = member(structured(handle("tools/call", call_params("bot_set_goal", json("{\"bot_id\":1,\"goal\":\"mine iron\"}")))), "result")
+        assert member_text(goal, "priority") == "normal"
+    }
+}
+
+test "bot_interact enforces entity_id against the target kind" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let entity = handle(
+            "tools/call",
+            call_params("bot_interact", json("{\"bot_id\":1,\"target\":\"entity\",\"x\":0,\"y\":64,\"z\":0,\"entity_id\":5}")),
+        )
+        let inner = member(structured(entity), "result")
+        assert member_text(inner, "target") == "entity"
+        assert member_u64(inner, "entity") == 5u64
+        let missing = handle(
+            "tools/call",
+            call_params("bot_interact", json("{\"bot_id\":1,\"target\":\"entity\",\"x\":0,\"y\":64,\"z\":0}")),
+        )
+        let err = call_error(missing)
+        assert member_i64(err, "code") == -32602i64
+        let data = member(err, "data")
+        assert member_text(data, "code") == "invalid_argument"
+        assert member_text(data, "field") == "entity_id"
+        let extra = handle(
+            "tools/call",
+            call_params("bot_interact", json("{\"bot_id\":1,\"x\":0,\"y\":64,\"z\":0,\"entity_id\":5}")),
+        )
+        assert member_text(member(call_error(extra), "data"), "field") == "entity_id"
+    }
+}
+
+test "bot_query_blocks caps the queried volume" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let ok = handle(
+            "tools/call",
+            call_params(
+                "bot_query_blocks",
+                json("{\"bot_id\":1,\"from\":{\"x\":0,\"y\":0,\"z\":0},\"to\":{\"x\":15,\"y\":15,\"z\":15}}"),
+            ),
+        )
+        assert !member_bool(call_result(ok), "isError")
+        let boxed = member(structured(ok), "result")
+        assert member_i64(member(boxed, "to"), "x") == 15i64
+        let over_axis = handle(
+            "tools/call",
+            call_params(
+                "bot_query_blocks",
+                json("{\"bot_id\":1,\"from\":{\"x\":0,\"y\":0,\"z\":0},\"to\":{\"x\":0,\"y\":0,\"z\":100}}"),
+            ),
+        )
+        let err = call_error(over_axis)
+        assert member_i64(err, "code") == -32602i64
+        assert member_text(member(err, "data"), "code") == "invalid_argument"
+        assert member_text(member(err, "data"), "field") == "to"
+        let over_volume = handle(
+            "tools/call",
+            call_params(
+                "bot_query_blocks",
+                json("{\"bot_id\":1,\"from\":{\"x\":0,\"y\":0,\"z\":0},\"to\":{\"x\":16,\"y\":16,\"z\":16}}"),
+            ),
+        )
+        assert member_i64(call_error(over_volume), "code") == -32602i64
+    }
+}
+
+test "backend failures map onto the structured tool error" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let text = handle("tools/call", call_params("bot_observe", json("{\"bot_id\":999999}")))
+        let result = call_result(text)
+        assert member_bool(result, "isError")
+        let sc = member(result, "structuredContent")
+        assert !member_bool(sc, "ok")
+        let err = member(sc, "error")
+        assert member_text(err, "code") == "unknown_bot"
+        assert member_text(err, "message").contains("999999")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// strict argument validation
+// ---------------------------------------------------------------------------
+
+test "unknown tools and malformed call params fail with JSON-RPC invalid params" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let unknown = handle("tools/call", call_params("bot_teleport", json("{}")))
+        let e1 = call_error(unknown)
+        assert member_i64(e1, "code") == -32602i64
+        assert member_text(member(e1, "data"), "code") == "unknown_tool"
+        assert member_text(member(e1, "data"), "tool") == "bot_teleport"
+        let unnamed = handle("tools/call", "{}")
+        assert member_text(member(call_error(unnamed), "data"), "code") == "invalid_params"
+        let extra = handle("tools/call", "{\"name\":\"bot_observe\",\"arguments\":{\"bot_id\":1},\"fast\":true}")
+        assert member_text(member(call_error(extra), "data"), "code") == "invalid_params"
+        let malformed = handle("tools/call", "{not json")
+        assert member_text(member(call_error(malformed), "data"), "code") == "invalid_params"
+        let not_object = handle("tools/call", "7")
+        assert member_i64(call_error(not_object), "code") == -32602i64
+    }
+}
+
+test "invalid arguments fail with field level detail" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let missing = handle("tools/call", call_params("bot_spawn", json("{}")))
+        assert_invalid(missing, "bot_spawn", "host")
+        let wrong_type = handle("tools/call", call_params("bot_spawn", json("{\"host\":5,\"username\":\"Bot\"}")))
+        assert_invalid(wrong_type, "bot_spawn", "host")
+        let empty_host = handle("tools/call", call_params("bot_spawn", json("{\"host\":\"\",\"username\":\"Bot\"}")))
+        assert_invalid(empty_host, "bot_spawn", "host")
+        let long_user = handle(
+            "tools/call",
+            call_params("bot_spawn", json("{\"host\":\"localhost\",\"username\":\"ABCDEFGHIJKLMNOPQ\"}")),
+        )
+        assert_invalid(long_user, "bot_spawn", "username")
+        let bad_port = handle(
+            "tools/call",
+            call_params("bot_spawn", json("{\"host\":\"localhost\",\"username\":\"Bot\",\"port\":70000}")),
+        )
+        assert_invalid(bad_port, "bot_spawn", "port")
+        let frac_port = handle(
+            "tools/call",
+            call_params("bot_spawn", json("{\"host\":\"localhost\",\"username\":\"Bot\",\"port\":1.5}")),
+        )
+        assert_invalid(frac_port, "bot_spawn", "port")
+        let bad_auth = handle(
+            "tools/call",
+            call_params("bot_spawn", json("{\"host\":\"localhost\",\"username\":\"Bot\",\"auth\":\"mojang\"}")),
+        )
+        assert_invalid(bad_auth, "bot_spawn", "auth")
+        let extra = handle("tools/call", call_params("bot_observe", json("{\"bot_id\":1,\"verbose\":true}")))
+        assert_invalid(extra, "bot_observe", "verbose")
+        let missing_bot = handle("tools/call", call_params("bot_observe", json("{}")))
+        assert_invalid(missing_bot, "bot_observe", "bot_id")
+        let zero_bot = handle("tools/call", call_params("bot_observe", json("{\"bot_id\":0}")))
+        assert_invalid(zero_bot, "bot_observe", "bot_id")
+        let args_not_object = handle("tools/call", "{\"name\":\"bot_observe\",\"arguments\":5}")
+        assert_invalid(args_not_object, "bot_observe", "arguments")
+    }
+}
+
+test "nested block positions are validated strictly" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let missing_z = handle(
+            "tools/call",
+            call_params("bot_query_blocks", json("{\"bot_id\":1,\"from\":{\"x\":0,\"y\":0},\"to\":{\"x\":1,\"y\":1,\"z\":1}}")),
+        )
+        assert_invalid(missing_z, "bot_query_blocks", "from.z")
+        let unknown_key = handle(
+            "tools/call",
+            call_params(
+                "bot_query_blocks",
+                json("{\"bot_id\":1,\"from\":{\"x\":0,\"y\":0,\"z\":0,\"w\":2},\"to\":{\"x\":1,\"y\":1,\"z\":1}}"),
+            ),
+        )
+        assert_invalid(unknown_key, "bot_query_blocks", "from.w")
+        let not_object = handle(
+            "tools/call",
+            call_params("bot_query_blocks", json("{\"bot_id\":1,\"from\":5,\"to\":{\"x\":1,\"y\":1,\"z\":1}}")),
+        )
+        assert_invalid(not_object, "bot_query_blocks", "from")
+        let out_of_world = handle(
+            "tools/call",
+            call_params(
+                "bot_query_blocks",
+                json("{\"bot_id\":1,\"from\":{\"x\":0,\"y\":0,\"z\":0},\"to\":{\"x\":40000000,\"y\":1,\"z\":1}}"),
+            ),
+        )
+        assert_invalid(out_of_world, "bot_query_blocks", "to.x")
+        let frac = handle(
+            "tools/call",
+            call_params("bot_dig", json("{\"bot_id\":1,\"x\":1.5,\"y\":2,\"z\":3}")),
+        )
+        assert_invalid(frac, "bot_dig", "x")
+    }
+}
+
+test "ranges on numbers and strings are enforced" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let far = handle(
+            "tools/call",
+            call_params("bot_move_to", json("{\"bot_id\":1,\"x\":40000000,\"y\":64,\"z\":0}")),
+        )
+        assert_invalid(far, "bot_move_to", "x")
+        let low_y = handle(
+            "tools/call",
+            call_params("bot_move_to", json("{\"bot_id\":1,\"x\":1,\"y\":-4000,\"z\":0}")),
+        )
+        assert_invalid(low_y, "bot_move_to", "y")
+        let big_radius = handle(
+            "tools/call",
+            call_params("bot_query_entities", json("{\"bot_id\":1,\"radius\":1000}")),
+        )
+        assert_invalid(big_radius, "bot_query_entities", "radius")
+        let long_chat = handle(
+            "tools/call",
+            call_params(
+                "bot_chat",
+                json("{\"bot_id\":1,\"message\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"),
+            ),
+        )
+        assert_invalid(long_chat, "bot_chat", "message")
+        let empty_chat = handle("tools/call", call_params("bot_chat", json("{\"bot_id\":1,\"message\":\"\"}")))
+        assert_invalid(empty_chat, "bot_chat", "message")
+        let big_trace = handle(
+            "tools/call",
+            call_params("bot_start_trace", json("{\"bot_id\":1,\"duration_ticks\":9999999}")),
+        )
+        assert_invalid(big_trace, "bot_start_trace", "duration_ticks")
+    }
+}
+
+test "lifecycle, social and combat tools pass typed arguments through" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let gone = member(structured(handle("tools/call", call_params("bot_disconnect", json("{\"bot_id\":4}")))), "result")
+        assert member_u64(gone, "bot") == 4u64
+        assert member_text(gone, "reason") == ""
+        let bye = member(structured(handle("tools/call", call_params("bot_disconnect", json("{\"bot_id\":4,\"reason\":\"idle\"}")))), "result")
+        assert member_text(bye, "reason") == "idle"
+        let chat = member(structured(handle("tools/call", call_params("bot_chat", json("{\"bot_id\":2,\"message\":\"hi there\"}")))), "result")
+        assert member_text(chat, "message") == "hi there"
+        let attack = member(structured(handle("tools/call", call_params("bot_attack", json("{\"bot_id\":2,\"entity_id\":9,\"critical\":true}")))), "result")
+        assert member_u64(attack, "entity") == 9u64
+        assert member_bool(attack, "critical")
+        let trade = member(structured(handle("tools/call", call_params("bot_trade", json("{\"bot_id\":2,\"entity_id\":9,\"index\":3}")))), "result")
+        assert member_u64(trade, "index") == 3u64
+        assert member_u64(trade, "count") == 1u64
+        let trace = member(structured(handle("tools/call", call_params("bot_start_trace", json("{\"bot_id\":2}")))), "result")
+        assert member_u64(trace, "duration_ticks") == 200u64
+        assert member_text(trace, "label") == "trace"
+        let wait = member(structured(handle("tools/call", call_params("bot_wait_event", json("{\"bot_id\":2,\"event\":\"chat\"}")))), "result")
+        assert member_u64(wait, "timeout_ms") == 5000u64
+        assert member_text(wait, "event") == "chat"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// small test utilities over JSON shapes
+// ---------------------------------------------------------------------------
+
+priv fn tool_names_of(tools: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = std.json.Value.len(tools)
+    let i = 0u64
+    while i < n {
+        let tool = std.json.Value.at(tools, i) ?? empty_object()
+        out.push(member_text(tool, "name"))
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn has_name(names: Vec<str>, wanted: str) -> bool {
+    text_in(names, wanted)
+}
+
+priv fn category_exposed(cats: std.json.Value, name: str) -> bool {
+    let entry = category_entry(cats, name)
+    if entry.is_null() {
+        return false
+    }
+    member_bool(entry, "exposed")
+}
+
+priv fn category_count(cats: std.json.Value, name: str) -> u64 {
+    let entry = category_entry(cats, name)
+    if entry.is_null() {
+        return 0u64
+    }
+    member_u64(entry, "toolCount")
+}
+
+priv fn category_entry(cats: std.json.Value, name: str) -> std.json.Value {
+    let n = std.json.Value.len(cats)
+    let i = 0u64
+    while i < n {
+        let entry = std.json.Value.at(cats, i) ?? empty_object()
+        if member_text(entry, "name") == name {
+            return entry
+        }
+        i = i + 1u64
+    }
+    std.json.Value.Null
+}
+
+priv fn total_tools(cats: std.json.Value) -> u64 {
+    let total = 0u64
+    let n = std.json.Value.len(cats)
+    let i = 0u64
+    while i < n {
+        let entry = std.json.Value.at(cats, i) ?? empty_object()
+        total = total + member_u64(entry, "toolCount")
+        i = i + 1u64
+    }
+    total
+}
+
+priv fn f64_close(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.000001f64
+}
+
+priv fn assert_invalid(text: str, tool: str, field: str) {
+    let err = call_error(text)
+    assert member_i64(err, "code") == -32602i64
+    let data = member(err, "data")
+    assert member_text(data, "code") == "invalid_argument"
+    assert member_text(data, "tool") == tool
+    assert member_text(data, "field") == field
+}

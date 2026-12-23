@@ -1,0 +1,535 @@
+namespace mc_mcp
+
+/// Runs one validated tool against the backend that is wired behind
+/// BotBackend. Arguments arrive normalized by validate_arguments, so every
+/// required field and every default is present.
+pub fn run_tool(tool: str, args: std.json.Value, options: ServerOptions) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    if tool == "bot_spawn" {
+        spawn_tool(args, options)
+    } else if tool == "bot_disconnect" {
+        disconnect_tool(args)
+    } else if tool == "bot_observe" {
+        observe_tool(args)
+    } else if tool == "bot_query_blocks" {
+        query_blocks_tool(args)
+    } else if tool == "bot_query_entities" {
+        query_entities_tool(args)
+    } else if tool == "bot_query_particles" {
+        query_particles_tool(args)
+    } else if tool == "bot_render_view" {
+        render_view_tool(args)
+    } else if tool == "bot_move_to" {
+        move_to_tool(args)
+    } else if tool == "bot_look_at" {
+        look_at_tool(args)
+    } else if tool == "bot_dig" {
+        dig_tool(args)
+    } else if tool == "bot_place" {
+        place_tool(args)
+    } else if tool == "bot_interact" {
+        interact_tool(args)
+    } else if tool == "bot_craft" {
+        craft_tool(args)
+    } else if tool == "bot_inventory" {
+        inventory_tool(args)
+    } else if tool == "bot_trade" {
+        trade_tool(args)
+    } else if tool == "bot_attack" {
+        attack_tool(args)
+    } else if tool == "bot_use_item" {
+        use_item_tool(args)
+    } else if tool == "bot_chat" {
+        chat_tool(args)
+    } else if tool == "bot_raw_packet" {
+        raw_packet_tool(args, options)
+    } else if tool == "bot_start_trace" {
+        start_trace_tool(args)
+    } else if tool == "bot_set_policy_mode" {
+        set_policy_mode_tool(args)
+    } else if tool == "bot_set_goal" {
+        set_goal_tool(args)
+    } else if tool == "bot_wait_event" {
+        wait_event_tool(args)
+    } else {
+        .Err(ToolError.UnknownTool { tool: tool.clone() })
+    }
+}
+
+/// Reads a nested x/y/z block position argument.
+priv fn block_pos_arg(args: std.json.Value, key: str) -> BlockPos {
+    let p = member(args, key)
+    BlockPos {
+        x: member_i64(p, "x"),
+        y: member_i64(p, "y"),
+        z: member_i64(p, "z"),
+    }
+}
+
+/// Reads a flat x/y/z block position argument.
+priv fn flat_pos_arg(args: std.json.Value) -> BlockPos {
+    BlockPos {
+        x: member_i64(args, "x"),
+        y: member_i64(args, "y"),
+        z: member_i64(args, "z"),
+    }
+}
+
+/// Absolute value of an i64.
+priv fn abs64(n: i64) -> i64 {
+    if n < 0i64 {
+        -n
+    } else {
+        n
+    }
+}
+
+/// Maps the validated auth choice onto its enum.
+priv fn auth_mode_of(text: str) -> AuthMode {
+    if text == "microsoft" {
+        AuthMode.Microsoft
+    } else {
+        AuthMode.Offline
+    }
+}
+
+/// Maps the validated face choice onto its enum.
+priv fn face_of(text: str) -> Face {
+    if text == "down" {
+        Face.Down
+    } else if text == "north" {
+        Face.North
+    } else if text == "south" {
+        Face.South
+    } else if text == "east" {
+        Face.East
+    } else if text == "west" {
+        Face.West
+    } else {
+        Face.Up
+    }
+}
+
+/// Maps the validated hand choice onto its enum.
+priv fn hand_of(text: str) -> Hand {
+    if text == "off" {
+        Hand.Off
+    } else {
+        Hand.Main
+    }
+}
+
+/// Maps the validated interact target choice onto its enum.
+priv fn interact_target_of(text: str) -> InteractTarget {
+    if text == "entity" {
+        InteractTarget.Entity
+    } else {
+        InteractTarget.Block
+    }
+}
+
+/// Maps the validated use_item action choice onto its enum.
+priv fn use_action_of(text: str) -> UseAction {
+    if text == "release" {
+        UseAction.Release
+    } else {
+        UseAction.Use
+    }
+}
+
+/// Maps the validated policy mode choice onto its enum.
+priv fn policy_mode_of(text: str) -> PolicyMode {
+    if text == "assist" {
+        PolicyMode.Assist
+    } else if text == "policy" {
+        PolicyMode.Policy
+    } else {
+        PolicyMode.Manual
+    }
+}
+
+/// Maps the validated priority choice onto its enum.
+priv fn priority_of(text: str) -> Priority {
+    if text == "low" {
+        Priority.Low
+    } else if text == "high" {
+        Priority.High
+    } else {
+        Priority.Normal
+    }
+}
+
+/// bot_spawn: enforces the bot instance cap before asking the backend.
+priv fn spawn_tool(args: std.json.Value, options: ServerOptions) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let host = member_text(args, "host")
+    let port = member_u64(args, "port").to_u16()
+    let username = member_text(args, "username")
+    let auth_text = member_text(args, "auth")
+    let counted: Result<u64, ToolError> = try {
+        .Ok(BotBackend.bot_count()?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_spawn", code.clone(), message.clone()))
+    }
+    let live = match counted {
+        .Ok(n) => n,
+        .Err(e) => {
+            return .Err(e)
+        }
+    }
+    if live >= options.max_bots {
+        return .Err(execution(
+            "bot_spawn",
+            FAIL_BOT_LIMIT,
+            "bot instance limit reached (${options.max_bots}); disconnect a bot before spawning another",
+        ))
+    }
+    let spec = SpawnSpec {
+        host: host.clone(),
+        port: port,
+        username: username.clone(),
+        auth: auth_mode_of(auth_text),
+    }
+    let created: Result<u64, ToolError> = try {
+        .Ok(BotBackend.spawn(spec)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_spawn", code.clone(), message.clone()))
+    }
+    let bot_id = match created {
+        .Ok(id) => id,
+        .Err(e) => {
+            return .Err(e)
+        }
+    }
+    let o = std.json.object()
+    o.push("bot_id", ju64(bot_id))
+    o.push("host", jstr(host))
+    o.push("port", ju64(port.to_u64()))
+    o.push("username", jstr(username))
+    o.push("auth", jstr(auth_text))
+    .Ok(o.finish())
+}
+
+/// bot_disconnect
+priv fn disconnect_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let reason = member_text(args, "reason")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.disconnect(bot, reason)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_disconnect", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_observe
+priv fn observe_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.observe(bot)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_observe", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_query_blocks: caps the queried volume before asking the backend.
+priv fn query_blocks_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let from = block_pos_arg(args, "from")
+    let to = block_pos_arg(args, "to")
+    let sx = abs64(to.x - from.x) + 1i64
+    let sy = abs64(to.y - from.y) + 1i64
+    let sz = abs64(to.z - from.z) + 1i64
+    if sx > MAX_QUERY_AXIS || sy > MAX_QUERY_AXIS || sz > MAX_QUERY_AXIS {
+        return .Err(invalid_argument(
+            "bot_query_blocks",
+            "to",
+            "block box must span at most ${MAX_QUERY_AXIS} blocks per axis",
+        ))
+    }
+    if sx * sy * sz > MAX_QUERY_BLOCKS {
+        return .Err(invalid_argument(
+            "bot_query_blocks",
+            "to",
+            "block box must cover at most ${MAX_QUERY_BLOCKS} blocks",
+        ))
+    }
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.query_blocks(bot, from, to)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_query_blocks", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_query_entities
+priv fn query_entities_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let radius = member_f64(args, "radius")
+    let limit = member_u64(args, "limit")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.query_entities(bot, radius, limit)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_query_entities", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_query_particles
+priv fn query_particles_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let radius = member_f64(args, "radius")
+    let limit = member_u64(args, "limit")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.query_particles(bot, radius, limit)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_query_particles", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_render_view
+priv fn render_view_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let yaw = member_f64(args, "yaw")
+    let pitch = member_f64(args, "pitch")
+    let width = member_u64(args, "width")
+    let height = member_u64(args, "height")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.render_view(bot, yaw, pitch, width, height)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_render_view", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_move_to
+priv fn move_to_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let x = member_f64(args, "x")
+    let y = member_f64(args, "y")
+    let z = member_f64(args, "z")
+    let sprint = member_bool(args, "sprint")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.move_to(bot, x, y, z, sprint)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_move_to", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_look_at
+priv fn look_at_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let x = member_f64(args, "x")
+    let y = member_f64(args, "y")
+    let z = member_f64(args, "z")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.look_at(bot, x, y, z)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_look_at", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_dig
+priv fn dig_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let at = flat_pos_arg(args)
+    let face = face_of(member_text(args, "face"))
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.dig(bot, at, face)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_dig", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_place
+priv fn place_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let at = flat_pos_arg(args)
+    let face = face_of(member_text(args, "face"))
+    let hand = hand_of(member_text(args, "hand"))
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.place(bot, at, face, hand)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_place", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_interact: entity_id is required for entity targets and refused for
+/// block targets.
+priv fn interact_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let at = flat_pos_arg(args)
+    let target_text = member_text(args, "target")
+    let target = interact_target_of(target_text)
+    let maybe_entity = opt_u64(args, "entity_id")
+    let entity = match maybe_entity {
+        .Some(id) => id,
+        .None => 0u64,
+    }
+    if target_text == "entity" {
+        if entity == 0u64 {
+            return .Err(invalid_argument("bot_interact", "entity_id", "is required when target is entity"))
+        }
+    } else if entity != 0u64 {
+        return .Err(invalid_argument("bot_interact", "entity_id", "is only allowed when target is entity"))
+    }
+    let hand = hand_of(member_text(args, "hand"))
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.interact(bot, at, target, entity, hand)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_interact", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_craft
+priv fn craft_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let item = member_text(args, "item")
+    let count = member_u64(args, "count")
+    let table = member_bool(args, "table")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.craft(bot, item, count, table)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_craft", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_inventory
+priv fn inventory_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.inventory(bot)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_inventory", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_trade
+priv fn trade_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let entity = member_u64(args, "entity_id")
+    let index = member_u64(args, "index")
+    let count = member_u64(args, "count")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.trade(bot, entity, index, count)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_trade", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_attack
+priv fn attack_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let entity = member_u64(args, "entity_id")
+    let critical = member_bool(args, "critical")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.attack(bot, entity, critical)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_attack", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_use_item
+priv fn use_item_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let hand = hand_of(member_text(args, "hand"))
+    let action = use_action_of(member_text(args, "action"))
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.use_item(bot, hand, action)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_use_item", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_chat
+priv fn chat_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let message = member_text(args, "message")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.chat(bot, message)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_chat", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_raw_packet: refused unless the server operator enabled raw packets.
+priv fn raw_packet_tool(args: std.json.Value, options: ServerOptions) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    if !options.raw_packet {
+        return .Err(execution(
+            "bot_raw_packet",
+            FAIL_RAW_PACKET_DISABLED,
+            "bot_raw_packet is disabled; the server operator must enable raw packets explicitly",
+        ))
+    }
+    let bot = member_u64(args, "bot_id")
+    let packet = member_text(args, "packet")
+    let payload = member(args, "payload")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.raw_packet(bot, packet, payload)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_raw_packet", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_start_trace
+priv fn start_trace_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let label = member_text(args, "label")
+    let duration_ticks = member_u64(args, "duration_ticks")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.start_trace(bot, label, duration_ticks)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_start_trace", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_set_policy_mode
+priv fn set_policy_mode_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let mode = policy_mode_of(member_text(args, "mode"))
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.set_policy_mode(bot, mode)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_set_policy_mode", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_set_goal
+priv fn set_goal_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let goal = member_text(args, "goal")
+    let priority = priority_of(member_text(args, "priority"))
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.set_goal(bot, goal, priority)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_set_goal", code.clone(), message.clone()))
+    }
+    out
+}
+
+/// bot_wait_event
+priv fn wait_event_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> needs { BotBackend } {
+    let bot = member_u64(args, "bot_id")
+    let event = member_text(args, "event")
+    let timeout_ms = member_u64(args, "timeout_ms")
+    let out: Result<std.json.Value, ToolError> = try {
+        .Ok(BotBackend.wait_event(bot, event, timeout_ms)?)
+    } catch {
+        BackendFailure { code, message } => .Err(execution("bot_wait_event", code.clone(), message.clone()))
+    }
+    out
+}

@@ -1,8 +1,17 @@
 namespace mc_mcp
 
-/// Phase 0 ships the JSON-RPC envelope only; the MCP method table and the
-/// transport arrive with the CLI in a later phase. This placeholder envelope
-/// is replaced by Blood's jsonrpc package when the server is implemented.
+/// Name this server reports in initialize.
+pub const SERVER_NAME: str = "mcbot"
+
+/// Version this server reports in initialize; keep in step with package.blood.
+pub const SERVER_VERSION: str = "0.1.0"
+
+/// Newest MCP protocol revision this server implements.
+pub const MCP_PROTOCOL: str = "2025-06-18"
+
+/// Phase 0 hand-rolled JSON-RPC envelope types, still used by the CLI smoke
+/// tests. The live tool seam is handle/handle_with/handle_id in server.blood;
+/// Blood's jsonrpc package replaces this envelope once the transport lands.
 @derive(std.Json)
 pub struct Request {
     pub jsonrpc: str
@@ -54,10 +63,4 @@ pub fn result_of(text: str) -> str fails { std.json.Bad } {
 pub fn id_of(text: str) -> u64 fails { std.json.Bad } {
     let request = std.json.decode<Request>(text)?
     request.id
-}
-
-/// One MCP tool descriptor, kept next to the envelope so the shape stays in
-/// one file while the transport is still missing.
-pub fn tool_names() -> [str; 2] {
-    ["mcbot.version", "mcbot.self_check"]
 }

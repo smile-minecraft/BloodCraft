@@ -1,0 +1,213 @@
+namespace mc_mcp
+
+/// Bot instances one server may hold at once unless the operator changes
+/// ServerOptions.max_bots. Every spawn beyond the cap is refused with
+/// bot_limit_reached before it reaches the backend.
+pub const MAX_BOT_INSTANCES: u64 = 8u64
+
+/// Largest integer a JSON number carries without losing precision; the upper
+/// bound of ids that travel through JSON.
+pub const MAX_SAFE_INTEGER: i64 = 9007199254740991i64
+
+/// World border limit for x and z block coordinates.
+pub const WORLD_MIN_XZ: i64 = -29999984i64
+/// World border limit for x and z block coordinates.
+pub const WORLD_MAX_XZ: i64 = 29999984i64
+/// Lower build height bound; wide enough for every dimension.
+pub const WORLD_MIN_Y: i64 = -2048i64
+/// Upper build height bound; wide enough for every dimension.
+pub const WORLD_MAX_Y: i64 = 2047i64
+
+/// Widest span of a bot_query_blocks box along one axis.
+pub const MAX_QUERY_AXIS: i64 = 64i64
+/// Largest number of blocks a bot_query_blocks box may cover.
+pub const MAX_QUERY_BLOCKS: i64 = 4096i64
+
+/// Account authentication mode of bot_spawn.
+@derive(Copy, Eq)
+pub enum AuthMode {
+    Offline
+    Microsoft
+}
+
+/// One validated bot_spawn request.
+pub struct SpawnSpec {
+    pub host: str
+    pub port: u16
+    pub username: str
+    pub auth: AuthMode
+}
+
+/// A block position in world coordinates.
+@derive(Copy, Eq)
+pub struct BlockPos {
+    pub x: i64
+    pub y: i64
+    pub z: i64
+}
+
+/// Which side of a block an action targets.
+@derive(Copy, Eq)
+pub enum Face {
+    Up
+    Down
+    North
+    South
+    East
+    West
+}
+
+/// Which hand holds the item.
+@derive(Copy, Eq)
+pub enum Hand {
+    Main
+    Off
+}
+
+/// What bot_interact targets.
+@derive(Copy, Eq)
+pub enum InteractTarget {
+    Block
+    Entity
+}
+
+/// Which half of a bot_use_item press and release the call is.
+@derive(Copy, Eq)
+pub enum UseAction {
+    Use
+    Release
+}
+
+/// Who may steer a bot: the MCP client alone, the policy as an advisor with
+/// tool calls overriding, or the policy alone.
+@derive(Copy, Eq)
+pub enum PolicyMode {
+    Manual
+    Assist
+    Policy
+}
+
+/// Ordering hint of bot_set_goal.
+@derive(Copy, Eq)
+pub enum Priority {
+    Low
+    Normal
+    High
+}
+
+/// Everything the tools ask of the Minecraft side. The tool layer validates
+/// and types arguments before calling this service; the transport (or a fake
+/// in tests) supplies the layer behind it. A server with nothing wired keeps
+/// the default layer BotBackend.Unwired, whose every call fails with
+/// not_implemented instead of reporting a made-up success.
+pub service BotBackend default BotBackend.Unwired {
+    fn bot_count() -> u64 fails { BackendFailure }
+    fn spawn(spec: SpawnSpec) -> u64 fails { BackendFailure }
+    fn disconnect(bot: u64, reason: str) -> std.json.Value fails { BackendFailure }
+    fn observe(bot: u64) -> std.json.Value fails { BackendFailure }
+    fn query_blocks(bot: u64, from: BlockPos, to: BlockPos) -> std.json.Value fails { BackendFailure }
+    fn query_entities(bot: u64, radius: f64, limit: u64) -> std.json.Value fails { BackendFailure }
+    fn query_particles(bot: u64, radius: f64, limit: u64) -> std.json.Value fails { BackendFailure }
+    fn render_view(bot: u64, yaw: f64, pitch: f64, width: u64, height: u64) -> std.json.Value fails { BackendFailure }
+    fn move_to(bot: u64, x: f64, y: f64, z: f64, sprint: bool) -> std.json.Value fails { BackendFailure }
+    fn look_at(bot: u64, x: f64, y: f64, z: f64) -> std.json.Value fails { BackendFailure }
+    fn dig(bot: u64, at: BlockPos, face: Face) -> std.json.Value fails { BackendFailure }
+    fn place(bot: u64, at: BlockPos, face: Face, hand: Hand) -> std.json.Value fails { BackendFailure }
+    fn interact(bot: u64, at: BlockPos, target: InteractTarget, entity: u64, hand: Hand) -> std.json.Value fails { BackendFailure }
+    fn craft(bot: u64, item: str, count: u64, table: bool) -> std.json.Value fails { BackendFailure }
+    fn inventory(bot: u64) -> std.json.Value fails { BackendFailure }
+    fn trade(bot: u64, entity: u64, index: u64, count: u64) -> std.json.Value fails { BackendFailure }
+    fn attack(bot: u64, entity: u64, critical: bool) -> std.json.Value fails { BackendFailure }
+    fn use_item(bot: u64, hand: Hand, action: UseAction) -> std.json.Value fails { BackendFailure }
+    fn chat(bot: u64, message: str) -> std.json.Value fails { BackendFailure }
+    fn raw_packet(bot: u64, packet: str, payload: std.json.Value) -> std.json.Value fails { BackendFailure }
+    fn start_trace(bot: u64, label: str, duration_ticks: u64) -> std.json.Value fails { BackendFailure }
+    fn set_policy_mode(bot: u64, mode: PolicyMode) -> std.json.Value fails { BackendFailure }
+    fn set_goal(bot: u64, goal: str, priority: Priority) -> std.json.Value fails { BackendFailure }
+    fn wait_event(bot: u64, event: str, timeout_ms: u64) -> std.json.Value fails { BackendFailure }
+}
+
+/// The failure a layer reports while no Minecraft backend is wired.
+priv fn unwired(op: str) -> BackendFailure {
+    BackendFailure {
+        code: "not_implemented",
+        message: "bot backend is not connected: ${op} is not implemented",
+    }
+}
+
+/// Default layer: refuses every call with not_implemented so an unwired
+/// server never pretends a bot action happened.
+pub layer BotBackend.Unwired: BotBackend {
+    fn bot_count() -> u64 fails { BackendFailure } {
+        fail unwired("bot_count")
+    }
+    fn spawn(_spec: SpawnSpec) -> u64 fails { BackendFailure } {
+        fail unwired("bot_spawn")
+    }
+    fn disconnect(_bot: u64, _reason: str) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_disconnect")
+    }
+    fn observe(_bot: u64) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_observe")
+    }
+    fn query_blocks(_bot: u64, _from: BlockPos, _to: BlockPos) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_query_blocks")
+    }
+    fn query_entities(_bot: u64, _radius: f64, _limit: u64) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_query_entities")
+    }
+    fn query_particles(_bot: u64, _radius: f64, _limit: u64) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_query_particles")
+    }
+    fn render_view(_bot: u64, _yaw: f64, _pitch: f64, _width: u64, _height: u64) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_render_view")
+    }
+    fn move_to(_bot: u64, _x: f64, _y: f64, _z: f64, _sprint: bool) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_move_to")
+    }
+    fn look_at(_bot: u64, _x: f64, _y: f64, _z: f64) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_look_at")
+    }
+    fn dig(_bot: u64, _at: BlockPos, _face: Face) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_dig")
+    }
+    fn place(_bot: u64, _at: BlockPos, _face: Face, _hand: Hand) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_place")
+    }
+    fn interact(_bot: u64, _at: BlockPos, _target: InteractTarget, _entity: u64, _hand: Hand) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_interact")
+    }
+    fn craft(_bot: u64, _item: str, _count: u64, _table: bool) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_craft")
+    }
+    fn inventory(_bot: u64) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_inventory")
+    }
+    fn trade(_bot: u64, _entity: u64, _index: u64, _count: u64) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_trade")
+    }
+    fn attack(_bot: u64, _entity: u64, _critical: bool) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_attack")
+    }
+    fn use_item(_bot: u64, _hand: Hand, _action: UseAction) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_use_item")
+    }
+    fn chat(_bot: u64, _message: str) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_chat")
+    }
+    fn raw_packet(_bot: u64, _packet: str, _payload: std.json.Value) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_raw_packet")
+    }
+    fn start_trace(_bot: u64, _label: str, _duration_ticks: u64) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_start_trace")
+    }
+    fn set_policy_mode(_bot: u64, _mode: PolicyMode) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_set_policy_mode")
+    }
+    fn set_goal(_bot: u64, _goal: str, _priority: Priority) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_set_goal")
+    }
+    fn wait_event(_bot: u64, _event: str, _timeout_ms: u64) -> std.json.Value fails { BackendFailure } {
+        fail unwired("bot_wait_event")
+    }
+}

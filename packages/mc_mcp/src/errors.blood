@@ -1,0 +1,61 @@
+namespace mc_mcp
+
+/// Stable error code for a backend with nothing wired behind an operation.
+pub const FAIL_NOT_IMPLEMENTED: str = "not_implemented"
+
+/// Stable error code for the bot instance cap.
+pub const FAIL_BOT_LIMIT: str = "bot_limit_reached"
+
+/// Stable error code for a bot id the backend does not know.
+pub const FAIL_UNKNOWN_BOT: str = "unknown_bot"
+
+/// Stable error code when a tool's arguments break a rule.
+pub const FAIL_INVALID_ARGUMENT: str = "invalid_argument"
+
+/// Stable error code for a request whose method is not part of this server.
+pub const FAIL_METHOD_NOT_FOUND: str = "method_not_found"
+
+/// Stable error code for a tool name the registry does not know.
+pub const FAIL_UNKNOWN_TOOL: str = "unknown_tool"
+
+/// Stable error code when `params` cannot be read as the method expects.
+pub const FAIL_INVALID_PARAMS: str = "invalid_params"
+
+/// Stable error code for `bot_raw_packet` while the operator keeps it off.
+pub const FAIL_RAW_PACKET_DISABLED: str = "raw_packet_disabled"
+
+/// The failure one backend operation reports: a stable `code` for programs
+/// and a human `message`. Tests and real backends share this shape.
+pub struct BackendFailure {
+    pub code: str
+    pub message: str
+}
+
+/// Typed failure of the tool layer. Protocol failures (unknown method, bad
+/// params, unknown tool, invalid argument) answer with a JSON-RPC error;
+/// `Execution` answers with a tool result carrying `isError: true`.
+pub enum ToolError {
+    UnknownMethod { method: str }
+    BadParams { detail: str }
+    UnknownTool { tool: str }
+    InvalidArgument { tool: str, field: str, detail: str }
+    Execution { tool: str, code: str, message: str }
+}
+
+/// One argument that broke a validation rule.
+pub fn invalid_argument(tool: str, field: str, detail: str) -> ToolError {
+    ToolError.InvalidArgument {
+        tool: tool.clone(),
+        field: field.clone(),
+        detail: detail.clone(),
+    }
+}
+
+/// One execution failure surfaced from the tool layer or a backend.
+pub fn execution(tool: str, code: str, message: str) -> ToolError {
+    ToolError.Execution {
+        tool: tool.clone(),
+        code: code.clone(),
+        message: message.clone(),
+    }
+}
