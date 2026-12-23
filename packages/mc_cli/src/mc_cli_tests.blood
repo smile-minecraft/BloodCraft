@@ -5,135 +5,159 @@ test "the reported version matches the package version" {
 }
 
 test "help lists every command and exits clean" {
-    let args: std.Vec<str> = ["--help"]
-    let outcome = run(args)
-    assert outcome.code == EXIT_OK
-    assert outcome.text.contains("connect")
-    assert outcome.text.contains("daemon")
-    assert outcome.text.contains("mcp")
-    assert outcome.text.contains("replay")
-    assert outcome.text.contains("diff-test")
-    assert outcome.text.contains("render-selftest")
-    assert outcome.text.contains("Exit codes:")
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["--help"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_OK
+        assert outcome.text.contains("connect")
+        assert outcome.text.contains("daemon")
+        assert outcome.text.contains("mcp")
+        assert outcome.text.contains("replay")
+        assert outcome.text.contains("diff-test")
+        assert outcome.text.contains("render-selftest")
+        assert outcome.text.contains("Exit codes:")
+    }
 }
 
 test "a bare invocation refuses instead of guessing" {
-    let args: std.Vec<str> = []
-    let outcome = run(args)
-    assert outcome.code == EXIT_USAGE
-    assert outcome.text.contains("Usage:")
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = []
+        let outcome = run(args)
+        assert outcome.code == EXIT_USAGE
+        assert outcome.text.contains("Usage:")
+    }
 }
 
 test "an unknown command is refused with JSON when asked" {
-    let args: std.Vec<str> = ["nope", "--json"]
-    let outcome = run(args)
-    assert outcome.code == EXIT_USAGE
-    let report = std.json.decode<Refusal>(outcome.text)?
-    assert report.ok == false
-    assert report.command == "nope"
-    assert report.status == STATUS_USAGE
-    assert report.exit_code == EXIT_USAGE
-    assert report.message.contains("unknown command")
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["nope", "--json"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_USAGE
+        let report = std.json.decode<Refusal>(outcome.text)?
+        assert report.ok == false
+        assert report.command == "nope"
+        assert report.status == STATUS_USAGE
+        assert report.exit_code == EXIT_USAGE
+        assert report.message.contains("unknown command")
+    }
 }
 
 test "connect reports the session backend as missing" {
-    let args: std.Vec<str> = ["connect", "--host", "example.com", "--json"]
-    let outcome = run(args)
-    assert outcome.code == EXIT_NOT_IMPLEMENTED
-    let report = std.json.decode<ConnectReport>(outcome.text)?
-    assert report.ok == false
-    assert report.command == "connect"
-    assert report.status == STATUS_NOT_IMPLEMENTED
-    assert report.exit_code == EXIT_NOT_IMPLEMENTED
-    assert report.message == CONNECT_MISSING
-    assert report.host == "example.com"
-    assert report.port == 25565u16
-    assert report.user == "mcbot"
-    assert report.auth == "offline"
-    assert report.shm == false
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["connect", "--host", "example.com", "--json"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_NOT_IMPLEMENTED
+        let report = std.json.decode<ConnectReport>(outcome.text)?
+        assert report.ok == false
+        assert report.command == "connect"
+        assert report.status == STATUS_NOT_IMPLEMENTED
+        assert report.exit_code == EXIT_NOT_IMPLEMENTED
+        assert report.message == CONNECT_MISSING
+        assert report.host == "example.com"
+        assert report.port == 25565u16
+        assert report.user == "mcbot"
+        assert report.auth == "offline"
+        assert report.shm == false
+    }
 }
 
 test "connect echoes every flag it was handed" {
-    let args: std.Vec<str> = [
-        "connect", "--host", "mc.example.org", "--port", "1234", "--user", "bot7",
-        "--auth", "microsoft", "--shm", "--json",
-    ]
-    let outcome = run(args)
-    assert outcome.code == EXIT_NOT_IMPLEMENTED
-    let report = std.json.decode<ConnectReport>(outcome.text)?
-    assert report.host == "mc.example.org"
-    assert report.port == 1234u16
-    assert report.user == "bot7"
-    assert report.auth == "microsoft"
-    assert report.shm == true
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = [
+            "connect", "--host", "mc.example.org", "--port", "1234", "--user", "bot7",
+            "--auth", "microsoft", "--shm", "--json",
+        ]
+        let outcome = run(args)
+        assert outcome.code == EXIT_NOT_IMPLEMENTED
+        let report = std.json.decode<ConnectReport>(outcome.text)?
+        assert report.host == "mc.example.org"
+        assert report.port == 1234u16
+        assert report.user == "bot7"
+        assert report.auth == "microsoft"
+        assert report.shm == true
+    }
 }
 
 test "connect refuses a missing host" {
-    let args: std.Vec<str> = ["connect", "--json"]
-    let outcome = run(args)
-    assert outcome.code == EXIT_USAGE
-    let report = std.json.decode<Refusal>(outcome.text)?
-    assert report.command == "connect"
-    assert report.status == STATUS_USAGE
-    assert report.message.len() > 0u64
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["connect", "--json"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_USAGE
+        let report = std.json.decode<Refusal>(outcome.text)?
+        assert report.command == "connect"
+        assert report.status == STATUS_USAGE
+        assert report.message.len() > 0u64
+    }
 }
 
 test "connect refuses an auth mode it cannot use" {
-    let args: std.Vec<str> = ["connect", "--host", "h", "--auth", "mojang", "--json"]
-    let outcome = run(args)
-    assert outcome.code == EXIT_USAGE
-    let report = std.json.decode<Refusal>(outcome.text)?
-    assert report.message.contains("offline or microsoft")
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["connect", "--host", "h", "--auth", "mojang", "--json"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_USAGE
+        let report = std.json.decode<Refusal>(outcome.text)?
+        assert report.message.contains("offline or microsoft")
+    }
 }
 
 test "connect refuses an empty host and a zero port" {
-    let empty_host: std.Vec<str> = ["connect", "--host", ""]
-    assert run(empty_host).code == EXIT_USAGE
-    let zero_port: std.Vec<str> = ["connect", "--host", "h", "--port", "0"]
-    assert run(zero_port).code == EXIT_USAGE
+    provide { SelftestScene, std.sys.MemFs } {
+        let empty_host: std.Vec<str> = ["connect", "--host", ""]
+        assert run(empty_host).code == EXIT_USAGE
+        let zero_port: std.Vec<str> = ["connect", "--host", "h", "--port", "0"]
+        assert run(zero_port).code == EXIT_USAGE
+    }
 }
 
 test "connect explains itself in text mode too" {
-    let args: std.Vec<str> = ["connect", "--host", "example.com"]
-    let outcome = run(args)
-    assert outcome.code == EXIT_NOT_IMPLEMENTED
-    assert outcome.text.contains("connect: ")
-    assert outcome.text.contains("not implemented")
-    assert outcome.text.contains("port=25565")
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["connect", "--host", "example.com"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_NOT_IMPLEMENTED
+        assert outcome.text.contains("connect: ")
+        assert outcome.text.contains("not implemented")
+        assert outcome.text.contains("port=25565")
+    }
 }
 
 test "daemon honours --max-bots and shuts its fleet down" {
-    let args: std.Vec<str> = ["daemon", "--max-bots", "3", "--socket", "/tmp/x.sock", "--json"]
-    let outcome = run(args)
-    assert outcome.code == EXIT_NOT_IMPLEMENTED
-    let report = std.json.decode<DaemonReport>(outcome.text)?
-    assert report.ok == false
-    assert report.status == STATUS_NOT_IMPLEMENTED
-    assert report.max_bots == 3u64
-    assert report.admitted == 3u64
-    assert report.stopped == 3u64
-    assert report.socket == "/tmp/x.sock"
-    assert report.service_started == false
-    assert report.detail.contains("not implemented")
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["daemon", "--max-bots", "3", "--socket", "/tmp/x.sock", "--json"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_NOT_IMPLEMENTED
+        let report = std.json.decode<DaemonReport>(outcome.text)?
+        assert report.ok == false
+        assert report.status == STATUS_NOT_IMPLEMENTED
+        assert report.max_bots == 3u64
+        assert report.admitted == 3u64
+        assert report.stopped == 3u64
+        assert report.socket == "/tmp/x.sock"
+        assert report.service_started == false
+        assert report.detail.contains("not implemented")
+    }
 }
 
 test "daemon defaults to one bot and the default socket" {
-    let args: std.Vec<str> = ["daemon", "--json"]
-    let outcome = run(args)
-    assert outcome.code == EXIT_NOT_IMPLEMENTED
-    let report = std.json.decode<DaemonReport>(outcome.text)?
-    assert report.max_bots == 1u64
-    assert report.admitted == 1u64
-    assert report.stopped == 1u64
-    assert report.socket == "/tmp/mcbot.sock"
-    assert report.render_plugin == ""
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["daemon", "--json"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_NOT_IMPLEMENTED
+        let report = std.json.decode<DaemonReport>(outcome.text)?
+        assert report.max_bots == 1u64
+        assert report.admitted == 1u64
+        assert report.stopped == 1u64
+        assert report.socket == "/tmp/mcbot.sock"
+        assert report.render_plugin == ""
+    }
 }
 
 test "daemon refuses a fleet of zero bots or an empty socket" {
-    let zero: std.Vec<str> = ["daemon", "--max-bots", "0"]
-    assert run(zero).code == EXIT_USAGE
-    let empty_socket: std.Vec<str> = ["daemon", "--socket", ""]
-    assert run(empty_socket).code == EXIT_USAGE
+    provide { SelftestScene, std.sys.MemFs } {
+        let zero: std.Vec<str> = ["daemon", "--max-bots", "0"]
+        assert run(zero).code == EXIT_USAGE
+        let empty_socket: std.Vec<str> = ["daemon", "--socket", ""]
+        assert run(empty_socket).code == EXIT_USAGE
+    }
 }
 
 test "the fleet admits no bot past --max-bots" {
@@ -181,95 +205,195 @@ test "a service refuses to start without a session backend" {
 }
 
 test "mcp reports the transport backend as missing" {
-    let args: std.Vec<str> = ["mcp", "--json"]
-    let outcome = run(args)
-    assert outcome.code == EXIT_NOT_IMPLEMENTED
-    let report = std.json.decode<McpReport>(outcome.text)?
-    assert report.ok == false
-    assert report.transport == "stdio"
-    assert report.port == 8765u16
-    assert report.message == MCP_MISSING
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["mcp", "--json"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_NOT_IMPLEMENTED
+        let report = std.json.decode<McpReport>(outcome.text)?
+        assert report.ok == false
+        assert report.transport == "stdio"
+        assert report.port == 8765u16
+        assert report.message == MCP_MISSING
+    }
 }
 
 test "mcp echoes an sse transport and its port" {
-    let args: std.Vec<str> = ["mcp", "--transport", "sse", "--port", "9000", "--json"]
-    let outcome = run(args)
-    assert outcome.code == EXIT_NOT_IMPLEMENTED
-    let report = std.json.decode<McpReport>(outcome.text)?
-    assert report.transport == "sse"
-    assert report.port == 9000u16
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["mcp", "--transport", "sse", "--port", "9000", "--json"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_NOT_IMPLEMENTED
+        let report = std.json.decode<McpReport>(outcome.text)?
+        assert report.transport == "sse"
+        assert report.port == 9000u16
+    }
 }
 
 test "mcp refuses a transport it does not have and a zero port" {
-    let bogus: std.Vec<str> = ["mcp", "--transport", "websocket"]
-    let refused = run(bogus)
-    assert refused.code == EXIT_USAGE
-    assert refused.text.contains("stdio or sse")
-    let zero_port: std.Vec<str> = ["mcp", "--transport", "sse", "--port", "0"]
-    assert run(zero_port).code == EXIT_USAGE
+    provide { SelftestScene, std.sys.MemFs } {
+        let bogus: std.Vec<str> = ["mcp", "--transport", "websocket"]
+        let refused = run(bogus)
+        assert refused.code == EXIT_USAGE
+        assert refused.text.contains("stdio or sse")
+        let zero_port: std.Vec<str> = ["mcp", "--transport", "sse", "--port", "0"]
+        assert run(zero_port).code == EXIT_USAGE
+    }
 }
 
 test "replay reports the trace backend as missing" {
-    let args: std.Vec<str> = ["replay", "--trace", "scratch/trace.jsonl", "--verify-hash", "--json"]
-    let outcome = run(args)
-    assert outcome.code == EXIT_NOT_IMPLEMENTED
-    let report = std.json.decode<ReplayReport>(outcome.text)?
-    assert report.trace == "scratch/trace.jsonl"
-    assert report.verify_hash == true
-    assert report.message == REPLAY_MISSING
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["replay", "--trace", "scratch/trace.jsonl", "--verify-hash", "--json"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_NOT_IMPLEMENTED
+        let report = std.json.decode<ReplayReport>(outcome.text)?
+        assert report.trace == "scratch/trace.jsonl"
+        assert report.verify_hash == true
+        assert report.message == REPLAY_MISSING
+    }
 }
 
 test "replay refuses a missing or empty trace" {
-    let missing: std.Vec<str> = ["replay"]
-    assert run(missing).code == EXIT_USAGE
-    let empty: std.Vec<str> = ["replay", "--trace", ""]
-    assert run(empty).code == EXIT_USAGE
+    provide { SelftestScene, std.sys.MemFs } {
+        let missing: std.Vec<str> = ["replay"]
+        assert run(missing).code == EXIT_USAGE
+        let empty: std.Vec<str> = ["replay", "--trace", ""]
+        assert run(empty).code == EXIT_USAGE
+    }
 }
 
 test "diff-test reports the server diff backend as missing" {
-    let args: std.Vec<str> = [
-        "diff-test", "--server-a", "a.example", "--server-b", "b.example",
-        "--scenario", "join", "--json",
-    ]
-    let outcome = run(args)
-    assert outcome.code == EXIT_NOT_IMPLEMENTED
-    let report = std.json.decode<DiffTestReport>(outcome.text)?
-    assert report.server_a == "a.example"
-    assert report.server_b == "b.example"
-    assert report.scenario == "join"
-    assert report.message == DIFF_TEST_MISSING
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = [
+            "diff-test", "--server-a", "a.example", "--server-b", "b.example",
+            "--scenario", "join", "--json",
+        ]
+        let outcome = run(args)
+        assert outcome.code == EXIT_NOT_IMPLEMENTED
+        let report = std.json.decode<DiffTestReport>(outcome.text)?
+        assert report.server_a == "a.example"
+        assert report.server_b == "b.example"
+        assert report.scenario == "join"
+        assert report.message == DIFF_TEST_MISSING
+    }
 }
 
 test "diff-test refuses a missing server or scenario" {
-    let no_scenario: std.Vec<str> = ["diff-test", "--server-a", "a", "--server-b", "b"]
-    assert run(no_scenario).code == EXIT_USAGE
-    let empty_scenario: std.Vec<str> = [
-        "diff-test", "--server-a", "a", "--server-b", "b", "--scenario", "",
-    ]
-    assert run(empty_scenario).code == EXIT_USAGE
+    provide { SelftestScene, std.sys.MemFs } {
+        let no_scenario: std.Vec<str> = ["diff-test", "--server-a", "a", "--server-b", "b"]
+        assert run(no_scenario).code == EXIT_USAGE
+        let empty_scenario: std.Vec<str> = [
+            "diff-test", "--server-a", "a", "--server-b", "b", "--scenario", "",
+        ]
+        assert run(empty_scenario).code == EXIT_USAGE
+    }
 }
 
-test "render-selftest reports the render backend as missing" {
-    let args: std.Vec<str> = ["render-selftest", "--out", "scratch/selftest.png", "--json"]
-    let outcome = run(args)
-    assert outcome.code == EXIT_NOT_IMPLEMENTED
-    let report = std.json.decode<RenderSelftestReport>(outcome.text)?
-    assert report.out == "scratch/selftest.png"
-    assert report.message == RENDER_MISSING
+test "the built-in scene answers blocks on negative coordinates" {
+    provide { SelftestScene } {
+        assert mc_render.World.block(-1i32, 0i32, 5i32) != 0u16
+        assert mc_render.World.light(-1i32, 0i32, 5i32) > 0u8
+        assert mc_render.World.block(-3i32, -1i32, 0i32) != 0u16
+        assert mc_render.World.block(4i32, 0i32, 5i32) == 0u16
+        assert mc_render.Entities.entity_count() == 1u64
+        assert mc_render.Entities.entity(0u64).id == SELFTEST_ENTITY_ID
+        assert mc_render.Entities.particle_count() == 2u64
+    }
+}
+
+test "render-selftest writes a PNG that fills every channel" {
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["render-selftest", "--out", "/selftest.png", "--json"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_OK
+        let report = std.json.decode<RenderSelftestReport>(outcome.text)?
+        assert report.ok == true
+        assert report.command == "render-selftest"
+        assert report.status == STATUS_OK
+        assert report.exit_code == EXIT_OK
+        assert report.out == "/selftest.png"
+        assert report.width == SELFTEST_WIDTH
+        assert report.height == SELFTEST_HEIGHT
+        assert report.pixels == report.width.to_u64() * report.height.to_u64()
+        assert report.bytes > 8u64
+        assert report.depth_pixels > 0u64
+        assert report.block_pixels > 0u64
+        assert report.light_pixels > 0u64
+        assert report.entity_pixels > 0u64
+        assert report.particle_pixels > 0u64
+        assert report.depth_pixels <= report.pixels
+        let written = std.sys.Fs.read("/selftest.png")?
+        assert written.len() == report.bytes
+        assert written[0] == 137u8
+        assert written[1] == 80u8
+        assert written[2] == 78u8
+        assert written[3] == 71u8
+    }
+}
+
+test "render-selftest reports a refused write as exit code 1" {
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["render-selftest", "--out", "/missing/selftest.png", "--json"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_FAILED
+        let report = std.json.decode<RenderSelftestReport>(outcome.text)?
+        assert report.ok == false
+        assert report.status == STATUS_FAILED
+        assert report.exit_code == EXIT_FAILED
+        assert report.out == "/missing/selftest.png"
+        assert report.message.contains("cannot write")
+        assert report.block_pixels > 0u64
+    }
+}
+
+test "render-selftest prints one text line with the size and the counts" {
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["render-selftest", "--out", "/plain.png"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_OK
+        assert outcome.text.contains("render-selftest: ok out=/plain.png")
+        assert outcome.text.contains("width=32")
+        assert outcome.text.contains("height=24")
+        assert outcome.text.contains("bytes=")
+        assert outcome.text.contains("particle=")
+    }
+}
+
+test "render-selftest prints a failed text line when the write is refused" {
+    provide { SelftestScene, std.sys.MemFs } {
+        let args: std.Vec<str> = ["render-selftest", "--out", "/missing/plain.png"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_FAILED
+        assert outcome.text.contains("render-selftest: failed")
+        assert outcome.text.contains("message=")
+    }
 }
 
 test "render-selftest refuses a missing or empty output path" {
-    let missing: std.Vec<str> = ["render-selftest"]
-    assert run(missing).code == EXIT_USAGE
-    let empty: std.Vec<str> = ["render-selftest", "--out", ""]
-    assert run(empty).code == EXIT_USAGE
+    provide { SelftestScene, std.sys.MemFs } {
+        let missing: std.Vec<str> = ["render-selftest"]
+        assert run(missing).code == EXIT_USAGE
+        let empty: std.Vec<str> = ["render-selftest", "--out", ""]
+        assert run(empty).code == EXIT_USAGE
+    }
 }
 
 test "text mode prints one line per command and never claims success" {
-    let cases: std.Vec<str> = ["daemon", "mcp", "diff-test", "render-selftest"]
-    for name in cases {
-        let args: std.Vec<str> = [name.clone()]
-        let outcome = run(args)
-        assert outcome.code != EXIT_OK
+    provide { SelftestScene, std.sys.MemFs } {
+        let cases: std.Vec<str> = ["daemon", "mcp", "diff-test", "render-selftest"]
+        for name in cases {
+            let args: std.Vec<str> = [name.clone()]
+            let outcome = run(args)
+            assert outcome.code != EXIT_OK
+        }
     }
+}
+
+test "the frame self-check refuses an unsigned or all-empty image" {
+    let signature: [u8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    assert image_is_complete(signature, 1u64, 1u64, 0u64, 0u64, 0u64, 0u64)
+    assert !image_is_complete(signature, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    assert !image_is_complete(signature, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let blank: [u8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert !image_is_complete(blank, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64)
+    let short: [u8] = [137u8, 80u8, 78u8]
+    assert !image_is_complete(short, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64)
 }

@@ -449,8 +449,14 @@ fn diff_test_outcome(move parsed: DiffTestArgs, json: bool) -> Outcome {
 
 // ── render-selftest ─────────────────────────────────────────────────────────
 
-/// What `render-selftest` reports while the renderer cannot draw yet.
-pub const RENDER_MISSING: str = "render backend is not implemented"
+/// The status word a command prints after it ran and succeeded.
+pub const STATUS_OK: str = "ok"
+
+/// The status word a command prints when it ran but the operation failed.
+pub const STATUS_FAILED: str = "failed"
+
+/// What `render-selftest` reports when the rendered frame carries no pixels.
+pub const RENDER_EMPTY: str = "render-selftest: rendered image is empty"
 
 /// Flags of `mcbot render-selftest`.
 @derive(cli.Command)
@@ -459,7 +465,8 @@ pub struct RenderSelftestArgs {
     pub json: bool,
 }
 
-/// Structured answer of `mcbot render-selftest --json`.
+/// Structured answer of `mcbot render-selftest --json`: the image size, the
+/// PNG byte count and the number of pixels every channel marks.
 @derive(std.Json)
 pub struct RenderSelftestReport {
     pub ok: bool,
@@ -468,10 +475,20 @@ pub struct RenderSelftestReport {
     pub exit_code: u8,
     pub message: str,
     pub out: str,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    pub pixels: u64,
+    pub depth_pixels: u64,
+    pub block_pixels: u64,
+    pub light_pixels: u64,
+    pub entity_pixels: u64,
+    pub particle_pixels: u64,
 }
 
 /// `mcbot render-selftest --out PATH [--json]`
-pub fn run_render_selftest(args: std.Vec<str>) -> Outcome {
+pub fn run_render_selftest(args: std.Vec<str>) -> Outcome
+    needs { std.sys.Fs, mc_render.World, mc_render.Entities } {
     let json = wants_flag(args, "--json")
     let outcome = try {
         let parsed: RenderSelftestArgs = cli.parse(args)?
@@ -482,27 +499,64 @@ pub fn run_render_selftest(args: std.Vec<str>) -> Outcome {
     outcome
 }
 
-fn render_selftest_outcome(move parsed: RenderSelftestArgs, json: bool) -> Outcome {
+/// Renders the built-in in-memory scene, checks the frame is not empty, writes
+/// the PNG to `--out` and reports the channel counts. A frame that fails the
+/// check is never written, and a refused write is exit 1 rather than a panic.
+fn render_selftest_outcome(move parsed: RenderSelftestArgs, json: bool) -> Outcome
+    needs { std.sys.Fs, mc_render.World, mc_render.Entities } {
     let out = parsed.out
     if out == "" {
         return refuse("render-selftest", "render-selftest: --out must not be empty", json)
     }
+    let frame = selftest_frame()
+    let stats = frame.stats
+    if !frame.complete {
+        return render_selftest_answer(false, EXIT_FAILED, RENDER_EMPTY, out, stats, json)
+    }
+    if !write_frame(out, frame.png) {
+        return render_selftest_answer(
+            false, EXIT_FAILED, "render-selftest: cannot write $out", out, stats, json,
+        )
+    }
+    render_selftest_answer(true, EXIT_OK, "wrote a PNG frame", out, stats, json)
+}
+
+/// One answer of `render-selftest`: JSON when asked for, a single line
+/// otherwise, always carrying the exit code it hands back.
+fn render_selftest_answer(
+    ok: bool,
+    code: u8,
+    message: str,
+    out: str,
+    stats: RenderStats,
+    json: bool,
+) -> Outcome {
+    let status = if ok { STATUS_OK } else { STATUS_FAILED }
     if json {
         let report = RenderSelftestReport {
-            ok: false,
+            ok: ok,
             command: "render-selftest",
-            status: STATUS_NOT_IMPLEMENTED,
-            exit_code: EXIT_NOT_IMPLEMENTED,
-            message: RENDER_MISSING,
-            out: out,
+            status: status,
+            exit_code: code,
+            message: message.clone(),
+            out: out.clone(),
+            width: stats.width,
+            height: stats.height,
+            bytes: stats.bytes,
+            pixels: stats.pixels,
+            depth_pixels: stats.depth_pixels,
+            block_pixels: stats.block_pixels,
+            light_pixels: stats.light_pixels,
+            entity_pixels: stats.entity_pixels,
+            particle_pixels: stats.particle_pixels,
         }
         let text = std.json.encode(report)
-        Outcome { code: EXIT_NOT_IMPLEMENTED, text: "${text}\n" }
-    } else {
-        Outcome {
-            code: EXIT_NOT_IMPLEMENTED,
-            text: "render-selftest: $RENDER_MISSING out=$out\n",
-        }
+        return Outcome { code: code, text: "${text}\n" }
+    }
+    let detail = if ok { "" } else { " message=$message" }
+    Outcome {
+        code: code,
+        text: "render-selftest: $status out=$out width=${stats.width} height=${stats.height} bytes=${stats.bytes} pixels=${stats.pixels} depth=${stats.depth_pixels} block=${stats.block_pixels} light=${stats.light_pixels} entity=${stats.entity_pixels} particle=${stats.particle_pixels}$detail\n",
     }
 }
 
@@ -511,7 +565,8 @@ fn render_selftest_outcome(move parsed: RenderSelftestArgs, json: bool) -> Outco
 /// Routes one command line to the command that owns it. Nothing here prints or
 /// exits: the exit code and the text come back to the caller, which is what
 /// lets the tests drive every command.
-pub fn run(args: std.Vec<str>) -> Outcome {
+pub fn run(args: std.Vec<str>) -> Outcome
+    needs { std.sys.Fs, mc_render.World, mc_render.Entities } {
     let command = if args.len() > 0u64 { args[0] } else { "" }
     if command == "--help" || command == "-h" || command == "help" {
         return Outcome { code: EXIT_OK, text: usage_text() }

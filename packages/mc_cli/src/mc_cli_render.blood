@@ -1,0 +1,239 @@
+namespace mc_cli
+
+// ── the built-in self-test scene ───────────────────────────────────────────
+//
+// A small in-memory view the CLI can render with no server, no level and no
+// game asset: a block wall, a floor and a pillar spanning negative and
+// positive block coordinates, one entity box in front of the wall and two
+// particle markers between the camera and the wall. Every provider here is a
+// stateless layer over the read-only mc_render services, so two runs on two
+// machines see the same world.
+
+/// Size of the image `mcbot render-selftest` encodes: small enough to render
+/// on a CPU in a few milliseconds, wide enough that the wall, the entity box
+/// and the particles each cover several pixels.
+pub const SELFTEST_WIDTH: u32 = 32u32
+pub const SELFTEST_HEIGHT: u32 = 24u32
+
+/// Farthest distance in blocks at which a self-test ray still counts a hit.
+pub const SELFTEST_MAX_DISTANCE: f64 = 16.0f64
+
+/// Vertical field of view of the self-test camera in radians (60 degrees).
+priv const SELFTEST_FOV_Y: f64 = 1.0471975511965976f64
+
+/// Entity id the built-in scene reports; `0` is reserved for "no entity".
+pub const SELFTEST_ENTITY_ID: u32 = 42u32
+
+/// Block ids and the block light level each part of the scene is painted with.
+priv const WALL_BLOCK: u16 = 5u16
+priv const WALL_LIGHT: u8 = 10u8
+priv const FLOOR_BLOCK: u16 = 3u16
+priv const FLOOR_LIGHT: u8 = 7u8
+priv const PILLAR_BLOCK: u16 = 9u16
+priv const PILLAR_LIGHT: u8 = 14u8
+
+priv fn between(v: i32, lo: i32, hi: i32) -> bool {
+    v >= lo && v <= hi
+}
+
+/// The wall stands at z = 5 and spans x = -4..3, y = -2..1, so half of it lies
+/// on negative block coordinates.
+priv fn is_wall(x: i32, y: i32, z: i32) -> bool {
+    z == 5i32 && between(x, -4i32, 3i32) && between(y, -2i32, 1i32)
+}
+
+/// The floor sits at y = -1 and runs from z = -2 to z = 4 under the camera.
+priv fn is_floor(x: i32, y: i32, z: i32) -> bool {
+    y == -1i32 && between(x, -4i32, 3i32) && between(z, -2i32, 4i32)
+}
+
+/// A two-block pillar at x = -2, z = 3, in front of the wall.
+priv fn is_pillar(x: i32, y: i32, z: i32) -> bool {
+    x == -2i32 && z == 3i32 && between(y, 0i32, 1i32)
+}
+
+/// The built-in scene as the read-only ::mc_render.World service: air is 0,
+/// solid voxels carry the block id and the block light the pixel reports.
+pub layer World.Selftest: mc_render.World {
+    fn block(x: i32, y: i32, z: i32) -> u16 {
+        if is_wall(x, y, z) {
+            WALL_BLOCK
+        } else if is_pillar(x, y, z) {
+            PILLAR_BLOCK
+        } else if is_floor(x, y, z) {
+            FLOOR_BLOCK
+        } else {
+            0u16
+        }
+    }
+    fn light(x: i32, y: i32, z: i32) -> u8 {
+        if is_wall(x, y, z) {
+            WALL_LIGHT
+        } else if is_pillar(x, y, z) {
+            PILLAR_LIGHT
+        } else if is_floor(x, y, z) {
+            FLOOR_LIGHT
+        } else {
+            0u8
+        }
+    }
+}
+
+priv fn no_bounds() -> mc_render.Aabb {
+    mc_render.Aabb {
+        min_x: 0.0f64, min_y: 0.0f64, min_z: 0.0f64,
+        max_x: 0.0f64, max_y: 0.0f64, max_z: 0.0f64,
+    }
+}
+
+/// The built-in scene as the read-only ::mc_render.Entities service: one
+/// entity box floating in front of the wall and two particle markers, one on
+/// either side of the view axis.
+pub layer Entities.Selftest: mc_render.Entities {
+    fn entity_count() -> u64 {
+        1u64
+    }
+    fn entity(i: u64) -> mc_render.EntityBox {
+        if i == 0u64 {
+            mc_render.EntityBox {
+                id: SELFTEST_ENTITY_ID,
+                bounds: mc_render.Aabb {
+                    min_x: 0.25f64, min_y: 0.25f64, min_z: 2.0f64,
+                    max_x: 0.75f64, max_y: 0.75f64, max_z: 2.5f64,
+                },
+            }
+        } else {
+            mc_render.EntityBox { id: 0u32, bounds: no_bounds() }
+        }
+    }
+    fn particle_count() -> u64 {
+        2u64
+    }
+    fn particle(i: u64) -> mc_render.Particle {
+        if i == 0u64 {
+            mc_render.Particle { x: 0.5f64, y: 0.5f64, z: 1.6f64 }
+        } else if i == 1u64 {
+            mc_render.Particle { x: -0.5f64, y: 0.25f64, z: 1.8f64 }
+        } else {
+            mc_render.Particle { x: 0.0f64, y: 0.0f64, z: -1024.0f64 }
+        }
+    }
+}
+
+/// A camera standing at `(0.5, 0.5, 0.5)` and looking along +Z, with the
+/// vertical field of view the self-test frame is composed for.
+pub fn selftest_camera(width: u32, height: u32) -> mc_render.Camera {
+    let aspect = width.to_f64() / height.to_f64()
+    mc_render.Camera.look(0.5f64, 0.5f64, 0.5f64, 0.0f64, 0.0f64, SELFTEST_FOV_Y, aspect)
+}
+
+/// Pixel and byte counts of one rendered self-test frame. Every field is a
+/// plain number so the command can report it and a test can compare it.
+@derive(Copy)
+pub struct RenderStats {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    pub pixels: u64,
+    pub depth_pixels: u64,
+    pub block_pixels: u64,
+    pub light_pixels: u64,
+    pub entity_pixels: u64,
+    pub particle_pixels: u64,
+}
+
+/// One rendered self-test frame: the PNG stream, its statistics and whether
+/// the frame passed the non-empty check the command runs before writing.
+pub struct SelftestFrame {
+    pub stats: RenderStats,
+    pub complete: bool,
+    pub png: Vec<u8>,
+}
+
+/// True when the PNG starts with the RFC 2083 signature and at least one
+/// channel holds pixels. A frame that fails this is never written to disk.
+priv fn image_is_complete(raw: [u8], pixels: u64, depth: u64, block: u64, light: u64, entity: u64, particle: u64) -> bool {
+    if raw.len() < 8u64 || pixels == 0u64 {
+        return false
+    }
+    let signed = raw[0] == 137u8 && raw[1] == 80u8 && raw[2] == 78u8 && raw[3] == 71u8
+        && raw[4] == 13u8 && raw[5] == 10u8 && raw[6] == 26u8 && raw[7] == 10u8
+    if !signed {
+        return false
+    }
+    depth > 0u64 || block > 0u64 || light > 0u64 || entity > 0u64 || particle > 0u64
+}
+
+/// Renders the built-in scene through ::mc_render, counts the non-empty pixels
+/// of every channel and encodes the preview as a PNG byte stream.
+pub fn selftest_frame() -> SelftestFrame needs { mc_render.World, mc_render.Entities } {
+    let width = SELFTEST_WIDTH
+    let height = SELFTEST_HEIGHT
+    let camera = selftest_camera(width, height)
+    let img = mc_render.render_view(width, height, camera, SELFTEST_MAX_DISTANCE)
+    let depth_pixels = 0u64
+    let block_pixels = 0u64
+    let light_pixels = 0u64
+    let entity_pixels = 0u64
+    let particle_pixels = 0u64
+    let y = 0u32
+    while y < height {
+        let x = 0u32
+        while x < width {
+            let sample = img.at(x, y)
+            if sample.depth > 0.0f64 {
+                depth_pixels = depth_pixels + 1u64
+            }
+            if sample.block != 0u16 {
+                block_pixels = block_pixels + 1u64
+            }
+            if sample.light != 0u8 {
+                light_pixels = light_pixels + 1u64
+            }
+            if sample.entity != 0u32 {
+                entity_pixels = entity_pixels + 1u64
+            }
+            if sample.particle != 0u8 {
+                particle_pixels = particle_pixels + 1u64
+            }
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    let pixels = img.pixel_count()
+    let png = mc_render.encode_png(img)
+    let complete = image_is_complete(
+        png.view_of(), pixels, depth_pixels, block_pixels, light_pixels, entity_pixels, particle_pixels,
+    )
+    SelftestFrame {
+        stats: RenderStats {
+            width: width,
+            height: height,
+            bytes: png.len(),
+            pixels: pixels,
+            depth_pixels: depth_pixels,
+            block_pixels: block_pixels,
+            light_pixels: light_pixels,
+            entity_pixels: entity_pixels,
+            particle_pixels: particle_pixels,
+        },
+        complete: complete,
+        png: png,
+    }
+}
+
+/// Writes the encoded PNG to `path`. Answers false instead of failing when
+/// the filesystem refuses the write, so the command can map that refusal to
+/// its own exit code and JSON report.
+pub fn write_frame(path: str, png: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, png)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// The two read-only providers the renderer needs, in one name the command
+/// entry point and the tests can both provide.
+pub bundle SelftestScene = { World.Selftest, Entities.Selftest }

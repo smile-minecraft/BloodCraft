@@ -81,7 +81,9 @@ fn emit(outcome: Outcome) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, mc_core.Shm, mc_core.HostAbi } {
+    // The filesystem and the two read-only render services are what the
+    // command table needs on top of the host the process already holds.
+    provide { std.sys.Host, mc_core.Shm, mc_core.HostAbi, SelftestScene } {
         // std.os.args() yields only the program's own arguments, so the mode
         // flag is the first element when one was given.
         let args = std.os.args()
