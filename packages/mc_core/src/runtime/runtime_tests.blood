@@ -1,0 +1,285 @@
+namespace runtime
+
+/// A sink that refuses every tick, to prove the loop stops on the first
+/// refusal instead of dropping a tick's state on the floor.
+pub layer RefusingSink: StateSink {
+    fn publish(s: Snapshot, digest: u64) -> i32 {
+        1i32
+    }
+}
+
+/// The measured throughput of one unthrottled run.
+pub struct Throughput {
+    pub ticks: u64,
+    pub elapsed_ns: u64,
+    pub tps: u64,
+}
+
+fn publish_once(s: Snapshot, digest: u64) -> i32 needs { StateSink } {
+    StateSink.publish(s, digest)
+}
+
+fn run_ticks(cfg: RunConfig) -> RunSummary needs { Clock, Network, StateSink, std.tasks.Tasks } {
+    run(cfg)
+}
+
+fn report_throughput(t: Throughput) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(
+        "runtime throughput: ticks=${t.ticks} elapsed_ns=${t.elapsed_ns} tps=${t.tps}\n",
+    )?
+}
+
+/// Times `ticks` unthrottled ticks with the host clock. The caller provides
+/// the virtual clock and the in-memory feed, so the only work timed is the
+/// loop itself.
+fn measure_throughput(ticks: u64) -> Throughput
+    needs { Clock, Network, StateSink, std.tasks.Tasks, std.sys.Clock } {
+    // Warm up first so the timed run pays for the loop only, not for first
+    // touch of the clock and the allocator.
+    let warm = run_ticks(live_config(1000u64, 7u64))
+    if warm.status != STATUS_OK || warm.ticks != 1000u64 {
+        return Throughput { ticks: 0u64, elapsed_ns: 0u64, tps: 0u64 }
+    }
+    let start_ns = std.sys.Clock.now()
+    let summary = run_ticks(live_config(ticks, 7u64))
+    let elapsed_ns = std.sys.Clock.now() - start_ns
+    let tps = if elapsed_ns > 0u64 { summary.ticks * 1000000000u64 / elapsed_ns } else { 0u64 }
+    Throughput { ticks: summary.ticks, elapsed_ns: elapsed_ns, tps: tps }
+}
+
+/// Times `ticks` live ticks with the host clock: the real 20 TPS mode.
+fn measure_live(ticks: u64) -> Throughput
+    needs { Clock, Network, StateSink, std.tasks.Tasks, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let summary = run_ticks(live_config(ticks, 7u64))
+    let elapsed_ns = std.sys.Clock.now() - start_ns
+    let tps = if elapsed_ns > 0u64 { summary.ticks * 1000000000u64 / elapsed_ns } else { 0u64 }
+    Throughput { ticks: summary.ticks, elapsed_ns: elapsed_ns, tps: tps }
+}
+
+test "a digest is fixed by the published state and covers every field" {
+    let s = session_new(11u64)
+    step(mut s, scenario_word(0u64))
+    let first = snapshot(s)
+    let again = snapshot(s)
+    assert digest_of(first) == digest_of(again)
+
+    // Moving the body changes the digest.
+    let moved = session_new(11u64)
+    step(mut moved, scenario_word(0u64))
+    step(mut moved, scenario_word(1u64))
+    let after_move = snapshot(moved)
+    assert digest_of(after_move) != digest_of(first)
+
+    // So does any damage, and the particle summary that comes with it.
+    let hurt = session_new(11u64)
+    step(mut hurt, 0x02u64 << 24u64)
+    let wounded = snapshot(hurt)
+    assert wounded.health < MAX_HEALTH
+    assert digest_of(wounded) != digest_of(first)
+    assert digest_of(wounded) != digest_of(after_move)
+
+    // A pickup lands in the inventory and changes the digest too.
+    let pick = session_new(11u64)
+    step(mut pick, 0x04u64 << 24u64)
+    let carrying = snapshot(pick)
+    assert carrying.slots.len() == 2u64
+    assert carrying.slots[0].count == 13u16
+    assert digest_of(carrying) != digest_of(first)
+}
+
+test "the in-memory feed is the same feed on every run" {
+    provide { VirtualClock, MemoryNet, NullSink, std.tasks.Tasks.Deterministic } {
+        let a = run_ticks(live_config(64u64, 5u64))
+        let b = run_ticks(live_config(64u64, 5u64))
+        assert a.status == STATUS_OK
+        assert a.ticks == 64u64
+        assert a.publishes == 64u64
+        assert a.sends_refused == 0u64
+        assert a.tasks_width == 1u64
+        assert a.chain == b.chain
+        assert same_digests(a.digests.view_of(), b.digests.view_of())
+        // The virtual clock still walks the 20 TPS grid: tick 63 is due at 3150 ms.
+        assert a.last_due_ms == 63u64 * TICK_MS
+    }
+}
+
+test "the checking sink accepts a true digest and refuses a false one" {
+    provide { CheckingSink } {
+        let s = session_new(3u64)
+        step(mut s, scenario_word(9u64))
+        let snap = snapshot(s)
+        let digest = digest_of(snap)
+        assert publish_once(snap, digest) == 0i32
+        assert publish_once(snap, digest ^ 1u64) != 0i32
+    }
+    provide { NullSink } {
+        let s = session_new(3u64)
+        step(mut s, scenario_word(9u64))
+        let snap = snapshot(s)
+        assert publish_once(snap, 1u64) == 0i32
+    }
+}
+
+test "a refused publish stops the loop instead of dropping the tick" {
+    provide { VirtualClock, MemoryNet, RefusingSink, std.tasks.Tasks.Deterministic } {
+        let summary = run_ticks(live_config(16u64, 5u64))
+        assert summary.status == STATUS_PUBLISH_REFUSED
+        assert summary.ticks == 0u64
+        assert summary.publishes == 0u64
+        assert summary.digests.len() == 0u64
+        assert summary.chain == HASH_SEED
+    }
+}
+
+test "a trace shorter than the run is refused before any tick" {
+    provide { VirtualClock, ReplayNet, CheckingSink, std.tasks.Tasks.Deterministic } {
+        let script = Vec.with_capacity<u64>(2u64)
+        script.push(scenario_word(0u64))
+        script.push(scenario_word(1u64))
+        let summary = run_ticks(replay_config(4u64, 5u64, script.clone()))
+        assert summary.status == STATUS_TRACE_SHORT
+        assert summary.ticks == 0u64
+        assert summary.publishes == 0u64
+        assert summary.digests.len() == 0u64
+        assert summary.trace.len() == 0u64
+    }
+}
+
+test "an empty recording is refused before any tick" {
+    provide { VirtualClock, ReplayNet, CheckingSink, std.tasks.Tasks.Deterministic } {
+        let empty = Vec.with_capacity<u64>(0u64)
+        let summary = run_ticks(replay_config(4u64, 9u64, empty.clone()))
+        assert summary.status == STATUS_TRACE_SHORT
+        assert summary.ticks == 0u64
+        assert summary.publishes == 0u64
+        assert summary.digests.len() == 0u64
+        assert summary.trace.len() == 0u64
+        assert summary.chain == HASH_SEED
+        assert summary.last_digest == 0u64
+    }
+}
+
+test "a recorded trace survives the byte encoding and a cut recording is flagged" {
+    provide { VirtualClock, MemoryNet, CheckingSink, std.tasks.Tasks.Deterministic } {
+        let recorded = run_ticks(live_config(32u64, 13u64))
+        assert recorded.status == STATUS_OK
+        let bytes = encode_trace(recorded.trace.view_of())
+        assert bytes.len() == 32u64 * 8u64
+        let decoded = decode_trace(bytes.view_of())
+        assert trace_is_whole(decoded)
+        assert decoded.words.len() == 32u64
+        assert same_digests(recorded.trace.view_of(), decoded.words.view_of())
+
+        // One byte short: the remaining bytes cannot be a whole word, and the
+        // recording says so instead of guessing.
+        let cut = Vec.with_capacity<u8>(bytes.len())
+        let i = 0u64
+        while i + 1u64 < bytes.len() {
+            cut.push(bytes[i])
+            i = i + 1u64
+        }
+        let partial = decode_trace(cut.view_of())
+        assert !trace_is_whole(partial)
+        assert partial.leftover == 7u64
+        assert partial.words.len() == 31u64
+    }
+}
+
+test "sixty seconds of recording replays to the same digest on every tick" {
+    provide { VirtualClock, MemoryNet, CheckingSink, std.tasks.Tasks.Deterministic } {
+        let recorded = run_ticks(live_config(RECORD_TICKS, 42u64))
+        assert recorded.status == STATUS_OK
+        assert recorded.ticks == RECORD_TICKS
+        assert recorded.publishes == RECORD_TICKS
+        assert recorded.last_due_ms == (RECORD_TICKS - 1u64) * TICK_MS
+        assert recorded.chain == fold_digests(recorded.digests.view_of())
+        let bytes = encode_trace(recorded.trace.view_of())
+        let decoded = decode_trace(bytes.view_of())
+        assert trace_is_whole(decoded)
+        assert decoded.words.len() == RECORD_TICKS
+
+        provide { ReplayNet } {
+            let replayed = run_ticks(replay_config(RECORD_TICKS, 42u64, decoded.words.clone()))
+            assert replayed.status == STATUS_OK
+            assert replayed.ticks == RECORD_TICKS
+            assert replayed.publishes == RECORD_TICKS
+            assert replayed.tasks_width == 1u64
+            assert same_digests(recorded.digests.view_of(), replayed.digests.view_of())
+            assert first_difference(recorded.digests.view_of(), replayed.digests.view_of()) == RECORD_TICKS
+            assert replayed.chain == recorded.chain
+            assert replayed.last_digest == recorded.last_digest
+        }
+    }
+}
+
+test "one tampered byte of a trace is caught by the replay" {
+    provide { VirtualClock, MemoryNet, CheckingSink, std.tasks.Tasks.Deterministic } {
+        let recorded = run_ticks(live_config(RECORD_TICKS, 42u64))
+        let bytes = encode_trace(recorded.trace.view_of())
+
+        // Flip one bit inside tick 300's recorded observation word.
+        let tampered = tamper_byte(bytes, 300u64 * 8u64 + 2u64, 1u8)
+        let decoded = decode_trace(tampered.view_of())
+        assert trace_is_whole(decoded)
+        assert decoded.words.len() == RECORD_TICKS
+
+        provide { ReplayNet } {
+            let replayed = run_ticks(replay_config(RECORD_TICKS, 42u64, decoded.words.clone()))
+            assert replayed.status == STATUS_OK
+            assert replayed.ticks == RECORD_TICKS
+            assert !same_digests(recorded.digests.view_of(), replayed.digests.view_of())
+            assert replayed.chain != recorded.chain
+            // The edit shows up exactly at the tick it was made in, not later.
+            assert first_difference(recorded.digests.view_of(), replayed.digests.view_of()) == 300u64
+        }
+    }
+}
+
+test "the same script replays identically under the real layers and the simulation layers" {
+    provide { VirtualClock, MemoryNet, CheckingSink, std.tasks.Tasks.Deterministic } {
+        let recorded = run_ticks(live_config(4u64, 21u64))
+        assert recorded.status == STATUS_OK
+
+        provide { ReplayNet } {
+            let simulated = run_ticks(replay_config(4u64, 21u64, recorded.trace.clone()))
+            assert simulated.ticks == 4u64
+            assert simulated.tasks_width == 1u64
+            assert same_digests(recorded.digests.view_of(), simulated.digests.view_of())
+
+            provide { std.sys.Host, LiveClock, std.tasks.PoolTasks } {
+                let real = run_ticks(replay_config(4u64, 21u64, recorded.trace.clone()))
+                assert real.status == STATUS_OK
+                assert real.ticks == 4u64
+                assert real.publishes == 4u64
+                assert real.tasks_width > 0u64
+                assert same_digests(recorded.digests.view_of(), real.digests.view_of())
+                assert real.chain == recorded.chain
+            }
+        }
+    }
+}
+
+test "the live clock paces the loop at twenty ticks per second" {
+    provide { std.sys.Host, LiveClock, MemoryNet, CheckingSink, std.tasks.PoolTasks } {
+        let live = measure_live(3u64)
+        assert live.ticks == 3u64
+        // Tick 0 runs at once, ticks 1 and 2 land 50 and 100 ms later.
+        assert live.elapsed_ns >= 90000000u64
+        assert live.elapsed_ns <= 3000000000u64
+    }
+}
+
+test "the simulation runs far above a thousand ticks per second" {
+    provide { std.sys.Host, VirtualClock, MemoryNet, NullSink, std.tasks.Tasks.Deterministic } {
+        let measured = measure_throughput(50000u64)
+        assert measured.ticks == 50000u64
+        assert measured.elapsed_ns > 0u64
+        assert measured.tps > 1000u64
+        try {
+            report_throughput(measured)?
+        } catch {
+            std.sys.IoError { .. } => assert false
+        }
+    }
+}

@@ -1,0 +1,370 @@
+namespace runtime
+
+/// The loop runs at 20 TPS: one tick is 50 ms and one second holds 20 ticks.
+pub const TPS: u64 = 20u64
+pub const TICK_MS: u64 = 50u64
+pub const TICKS_PER_SECOND: u64 = 20u64
+
+/// A 60 second recording is 1200 ticks; the replay acceptance case uses this.
+pub const RECORD_SECONDS: u64 = 60u64
+pub const RECORD_TICKS: u64 = 1200u64
+
+/// Ground at block y 64, in milliblocks (the simulation has no floating point).
+pub const GROUND_Y: i64 = 64000i64
+
+/// Positions stay inside +-30000 blocks, as the vanilla world border does.
+pub const WORLD_LIMIT: i64 = 30000000i64
+
+/// Full health and food in half units (20 = 10 hearts), as vanilla counts them.
+pub const MAX_HEALTH: u16 = 20u16
+pub const MAX_FOOD: u16 = 20u16
+
+/// One inventory stack holds 64, and a player has 36 slots.
+pub const STACK_MAX: u16 = 64u16
+pub const MAX_SLOTS: u64 = 36u64
+
+/// Added to every signed field before it is hashed, so a negative coordinate
+/// still converts to an exact non-negative `u64` (nothing here goes below it).
+pub const HASH_BIAS: i64 = 1000000000i64
+
+/// The accumulator a digest or chain starts from: a fixed non-zero seed, so an
+/// empty sequence still has a value of its own.
+pub const HASH_SEED: u64 = 0xCBF29CE484222325u64
+
+/// A position in milliblocks: `y = 64000` is the ground at block y 64.
+@derive(Copy)
+pub struct Pos {
+    pub x: i64,
+    pub y: i64,
+    pub z: i64,
+}
+
+/// One inventory stack.
+@derive(Copy)
+pub struct Slot {
+    pub item: u16,
+    pub count: u16,
+}
+
+/// One entry of a tick's particle summary: how many particles of one kind
+/// appeared around `(x, z)`.
+@derive(Copy)
+pub struct Particle {
+    pub kind: u16,
+    pub count: u16,
+    pub x: i64,
+    pub z: i64,
+}
+
+/// The published state of one tick: position, health, inventory and the
+/// particle summary. The digest covers every field here and nothing else.
+pub struct Snapshot {
+    pub tick: u64,
+    pub pos: Pos,
+    pub yaw: i32,
+    pub pitch: i32,
+    pub health: u16,
+    pub food: u16,
+    pub selected: u8,
+    pub slots: Vec<Slot>,
+    pub particles: Vec<Particle>,
+}
+
+/// The session the core step advances. `rng` is the only variation besides
+/// the observation words, so one seed and one feed always replay to the same
+/// snapshots.
+pub struct Session {
+    pub tick: u64,
+    pub pos: Pos,
+    pub vel: Pos,
+    pub yaw: i32,
+    pub pitch: i32,
+    pub health: u16,
+    pub food: u16,
+    pub selected: u8,
+    pub slots: Vec<Slot>,
+    pub particles: Vec<Particle>,
+    pub rng: u64,
+}
+
+/// A fresh session: standing on the ground at (8, 64, 8) with two stacks in
+/// the inventory and a generator seeded from `seed`.
+pub fn session_new(seed: u64) -> Session {
+    let slots = Vec.with_capacity<Slot>(2u64)
+    slots.push(Slot { item: 1u16, count: 12u16 })
+    slots.push(Slot { item: 2u16, count: 3u16 })
+    let particles = Vec.with_capacity<Particle>(4u64)
+    Session {
+        tick: 0u64,
+        pos: Pos { x: 8000i64, y: GROUND_Y, z: 8000i64 },
+        vel: Pos { x: 0i64, y: 0i64, z: 0i64 },
+        yaw: 0i32,
+        pitch: 0i32,
+        health: MAX_HEALTH,
+        food: MAX_FOOD,
+        selected: 0u8,
+        slots: slots,
+        particles: particles,
+        rng: (seed ^ 0x2545F4914F6CDD1Du64) | 1u64,
+    }
+}
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Yaw wrapped into 0..359 whole degrees.
+fn wrap_yaw(v: i64) -> i32 {
+    (((v % 360i64) + 360i64) % 360i64).to_i32()
+}
+
+/// xorshift64: every state except 0 has a full period, so the ambient rolls
+/// walk a fixed sequence for a given seed.
+fn next_rng(rng: u64) -> u64 {
+    let a = rng ^ (rng << 13u64)
+    let b = a ^ (a >> 7u64)
+    b ^ (b << 17u64)
+}
+
+/// Adds one item to the inventory, merging into a stack that has room and
+/// taking a free slot otherwise. A full inventory drops the pickup.
+fn add_item(mut slots: Vec<Slot>, item: u16, count: u16) {
+    let i = 0u64
+    let placed = false
+    while i < slots.len() && !placed {
+        let stack = slots[i]
+        if stack.item == item && stack.count < STACK_MAX {
+            let room = (STACK_MAX - stack.count).to_u64()
+            let add = if count.to_u64() < room { count } else { room.to_u16() }
+            slots[i] = Slot { item: item, count: stack.count + add }
+            placed = true
+        }
+        i = i + 1u64
+    }
+    if !placed && slots.len() < MAX_SLOTS {
+        slots.push(Slot { item: item, count: count })
+    }
+}
+
+/// Advances the session by one tick from one observation word.
+///
+/// This is the stand-in for the protocol and physics modules until they land:
+/// the observation word carries movement impulses, a look delta, and the
+/// event flags (jump, damage, pickup, particle burst, use item) with their
+/// magnitude. Every operation is integer, so the step is exactly reproducible.
+pub fn step(mut s: Session, observation: u64) {
+    s.tick = s.tick + 1u64
+    s.particles.clear()
+    let dx = (observation & 0xFFu64).to_i64() - 128i64
+    let dz = ((observation >> 8u64) & 0xFFu64).to_i64() - 128i64
+    let look = ((observation >> 16u64) & 0xFFu64).to_i64() - 128i64
+    let flags = (observation >> 24u64) & 0xFFu64
+    let arg = (observation >> 32u64) & 0xFFFFu64
+
+    // Horizontal control: the observation accelerates the body, drag settles it.
+    s.vel.x = clamp_i64(s.vel.x + dx * 24i64 - s.vel.x / 16i64, -24000i64, 24000i64)
+    s.vel.z = clamp_i64(s.vel.z + dz * 24i64 - s.vel.z / 16i64, -24000i64, 24000i64)
+
+    // A jump flag launches off the ground; gravity pulls the body back down.
+    if (flags & 1u64) != 0u64 && s.pos.y <= GROUND_Y {
+        s.vel.y = 10000i64
+        s.particles.push(Particle { kind: 1u16, count: 2u16, x: s.pos.x, z: s.pos.z })
+    }
+    s.vel.y = s.vel.y - 2000i64
+
+    s.pos.x = clamp_i64(s.pos.x + s.vel.x, -WORLD_LIMIT, WORLD_LIMIT)
+    s.pos.z = clamp_i64(s.pos.z + s.vel.z, -WORLD_LIMIT, WORLD_LIMIT)
+    let next_y = s.pos.y + s.vel.y
+    if next_y <= GROUND_Y {
+        if s.vel.y < -4000i64 {
+            s.particles.push(Particle { kind: 2u16, count: 4u16, x: s.pos.x, z: s.pos.z })
+        }
+        s.pos.y = GROUND_Y
+        s.vel.y = 0i64
+    } else {
+        s.pos.y = next_y
+    }
+
+    // Looking around: yaw wraps, pitch follows the vertical speed.
+    s.yaw = wrap_yaw(s.yaw.to_i64() + look * 2i64)
+    s.pitch = clamp_i32(s.pitch - (s.vel.y / 500i64).to_i32(), -90i32, 90i32)
+
+    // Damage, otherwise slow regeneration while there is food in the body.
+    if (flags & 2u64) != 0u64 {
+        let dmg = ((arg & 7u64) + 1u64).to_u16()
+        if dmg >= s.health {
+            s.health = 0u16
+        } else {
+            s.health = s.health - dmg
+        }
+        s.particles.push(Particle { kind: 3u16, count: dmg, x: s.pos.x, z: s.pos.z })
+    } else if s.health < MAX_HEALTH && s.food > 0u16 && (s.tick % 8u64) == 0u64 {
+        s.health = s.health + 1u16
+    }
+
+    // Hunger drains every other second.
+    if s.food > 0u16 && (s.tick % 40u64) == 0u64 {
+        s.food = s.food - 1u16
+    }
+
+    // Pickup: the low byte of the argument picks which item lands.
+    if (flags & 4u64) != 0u64 {
+        let item = ((arg & 0xFFu64) + 1u64).to_u16()
+        add_item(mut s.slots, item, 1u16)
+        s.particles.push(Particle { kind: 4u16, count: 1u16, x: s.pos.x, z: s.pos.z })
+    }
+
+    // A particle burst, sized by the argument.
+    if (flags & 8u64) != 0u64 {
+        let burst = ((arg & 15u64) + 1u64).to_u16()
+        s.particles.push(Particle { kind: 5u16, count: burst, x: s.pos.x, z: s.pos.z })
+    }
+
+    // Use the selected stack: one item goes, food comes back, the hand moves on.
+    if (flags & 16u64) != 0u64 && s.slots.len() > 0u64 {
+        let count_slots = s.slots.len()
+        let idx = if s.selected.to_u64() < count_slots { s.selected.to_u64() } else { 0u64 }
+        let stack = s.slots[idx]
+        let left = if stack.count > 1u16 { stack.count - 1u16 } else { 0u16 }
+        s.slots[idx] = Slot { item: stack.item, count: left }
+        if s.food < MAX_FOOD {
+            s.food = s.food + 1u16
+        }
+        s.selected = ((idx + 1u64) % count_slots).to_u8()
+        s.particles.push(Particle { kind: 6u16, count: 1u16, x: s.pos.x, z: s.pos.z })
+    }
+
+    // Ambient particle roll from the session's own generator.
+    s.rng = next_rng(s.rng)
+    if (s.rng & 0xFFu64) == 0u64 {
+        let jitter = ((s.rng >> 8u64) % 512u64).to_i64() - 256i64
+        s.particles.push(Particle { kind: 7u16, count: 1u16, x: s.pos.x + jitter, z: s.pos.z })
+    }
+}
+
+/// The published snapshot of the session as it stands.
+pub fn snapshot(s: Session) -> Snapshot {
+    Snapshot {
+        tick: s.tick,
+        pos: s.pos,
+        yaw: s.yaw,
+        pitch: s.pitch,
+        health: s.health,
+        food: s.food,
+        selected: s.selected,
+        slots: s.slots.clone(),
+        particles: s.particles.clone(),
+    }
+}
+
+fn signed_word(v: i64) -> u64 {
+    (v + HASH_BIAS).to_u64()
+}
+
+/// Folds one 64-bit word into an accumulator with rotations and xors only, so
+/// the mix can never trap on overflow and a digest is fixed by the field order
+/// and the order of the folds.
+pub fn mix_word(acc: u64, word: u64) -> u64 {
+    let a = acc ^ word
+    let b = (a << 27u64) | (a >> 37u64)
+    let c = b ^ HASH_SEED
+    let d = c ^ (c >> 33u64)
+    (d << 17u64) | (d >> 47u64)
+}
+
+/// The 64-bit digest of one tick's published state: tick, position, look,
+/// health, food, selected slot, every inventory stack and every particle
+/// summary entry, in that order.
+pub fn digest_of(s: Snapshot) -> u64 {
+    let h = HASH_SEED
+    h = mix_word(h, s.tick)
+    h = mix_word(h, signed_word(s.pos.x))
+    h = mix_word(h, signed_word(s.pos.y))
+    h = mix_word(h, signed_word(s.pos.z))
+    h = mix_word(h, signed_word(s.yaw.to_i64()))
+    h = mix_word(h, signed_word(s.pitch.to_i64()))
+    h = mix_word(h, signed_word(s.health.to_i64()))
+    h = mix_word(h, signed_word(s.food.to_i64()))
+    h = mix_word(h, signed_word(s.selected.to_i64()))
+    h = mix_word(h, s.slots.len())
+    let i = 0u64
+    while i < s.slots.len() {
+        let stack = s.slots[i]
+        h = mix_word(h, stack.item.to_u64())
+        h = mix_word(h, stack.count.to_u64())
+        i = i + 1u64
+    }
+    h = mix_word(h, s.particles.len())
+    let j = 0u64
+    while j < s.particles.len() {
+        let p = s.particles[j]
+        h = mix_word(h, p.kind.to_u64())
+        h = mix_word(h, p.count.to_u64())
+        h = mix_word(h, signed_word(p.x))
+        h = mix_word(h, signed_word(p.z))
+        j = j + 1u64
+    }
+    h
+}
+
+/// The client action word the loop sends for a tick, derived from the
+/// published state so a replay's transport sees the same actions again.
+pub fn action_word(s: Snapshot) -> u64 {
+    (s.selected.to_u64() << 32u64) | (s.food.to_u64() << 16u64) | (s.yaw.to_i64().to_u64() & 0xFFFFu64)
+}
+
+/// Folds the per-tick digests into the run's chain digest, so one value names
+/// the whole run and a single changed tick changes it.
+pub fn fold_digests(digests: [u64]) -> u64 {
+    let h = HASH_SEED
+    let i = 0u64
+    while i < digests.len() {
+        h = mix_word(h, digests[i])
+        i = i + 1u64
+    }
+    h
+}
+
+/// True when two runs published exactly the same digest on every tick.
+pub fn same_digests(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// The first tick whose digests differ, or `a.len()` when there is none.
+pub fn first_difference(a: [u64], b: [u64]) -> u64 {
+    let limit = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64
+    while i < limit {
+        if a[i] != b[i] {
+            return i
+        }
+        i = i + 1u64
+    }
+    limit
+}

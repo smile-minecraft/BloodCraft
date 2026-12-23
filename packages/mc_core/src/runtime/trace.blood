@@ -1,0 +1,64 @@
+namespace runtime
+
+/// A decoded trace: one word per recorded tick, plus any trailing bytes that
+/// did not form a whole word (a recording cut short).
+pub struct Trace {
+    pub words: Vec<u64>,
+    pub leftover: u64,
+}
+
+/// True when the recording holds whole words only.
+pub fn trace_is_whole(t: Trace) -> bool {
+    t.leftover == 0u64
+}
+
+/// Encodes observations as a recording: one little-endian `u64` per tick, the
+/// bytes `decode_trace` reads back.
+pub fn encode_trace(words: [u64]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(words.len() * 8u64)
+    let i = 0u64
+    while i < words.len() {
+        let word = words[i]
+        let b = 0u64
+        while b < 8u64 {
+            out.push(((word >> (b * 8u64)) & 0xFFu64).to_u8())
+            b = b + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Reads a recorded trace back. Bytes past the last whole word cannot belong
+/// to any tick, so they are counted in `leftover` instead of being guessed at.
+pub fn decode_trace(bytes: [u8]) -> Trace {
+    let words = Vec.with_capacity<u64>(bytes.len() / 8u64)
+    let i = 0u64
+    while i + 8u64 <= bytes.len() {
+        let word = 0u64
+        let b = 0u64
+        while b < 8u64 {
+            word = word | (bytes[i + b].to_u64() << (b * 8u64))
+            b = b + 1u64
+        }
+        words.push(word)
+        i = i + 8u64
+    }
+    Trace { words: words, leftover: bytes.len() - i }
+}
+
+/// Flips one bit of the `bit`-th byte of a recording: the same edit a tampered
+/// trace carries, so the negative case is one deliberate change.
+pub fn tamper_byte(bytes: Vec<u8>, at: u64, mask: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        if i == at {
+            out.push(bytes[i] ^ mask)
+        } else {
+            out.push(bytes[i])
+        }
+        i = i + 1u64
+    }
+    out
+}

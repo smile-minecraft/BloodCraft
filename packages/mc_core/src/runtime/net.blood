@@ -1,0 +1,51 @@
+namespace runtime
+
+/// The server feed and the action sink the loop talks to. The in-memory layer
+/// generates a synthetic feed from the tick index; the replay layer serves the
+/// recorded words the caller passes in.
+pub service Network {
+    /// The observation word for `tick`. `script` is the recorded word for that
+    /// tick when the caller has a trace, and `.None` when the run records or
+    /// runs live.
+    fn observe(tick: u64, script: Option<u64>) -> u64
+    /// Sends the client's action word for `tick`; 0 when accepted.
+    fn send(tick: u64, action: u64) -> i32
+}
+
+/// In-memory feed: tick `tick` sees a fixed scramble of the index, so the same
+/// run always sees the same feed and no socket, protocol or server is needed
+/// (the protocol module is not wired into the runtime yet).
+pub layer MemoryNet: Network {
+    fn observe(tick: u64, script: Option<u64>) -> u64 {
+        scenario_word(tick)
+    }
+    fn send(tick: u64, action: u64) -> i32 {
+        0i32
+    }
+}
+
+/// Replay feed: the observation for a tick is the recorded word the caller
+/// holds for it. `run` refuses a trace shorter than the tick count before it
+/// starts, so a recording never runs out mid-replay.
+pub layer ReplayNet: Network {
+    fn observe(tick: u64, script: Option<u64>) -> u64 {
+        match script {
+            .Some(word) => word
+            .None => 0u64
+        }
+    }
+    fn send(tick: u64, action: u64) -> i32 {
+        0i32
+    }
+}
+
+/// The synthetic observation for `tick`: a rotation/xor scramble of the
+/// index, so it needs no state and every tick gets a different mix of
+/// movement, look, jump, damage, pickup, burst and use-item events.
+pub fn scenario_word(tick: u64) -> u64 {
+    let a = tick ^ HASH_SEED
+    let b = (a << 27u64) | (a >> 37u64)
+    let c = b ^ (b >> 33u64)
+    let d = (c << 17u64) | (c >> 47u64)
+    mix_word(d, tick)
+}
