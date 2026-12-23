@@ -1,0 +1,274 @@
+namespace entity
+
+/// A stable handle to one slot of an [EntityStore].
+///
+/// The generation increments every time a slot is vacated. A handle that
+/// outlived its entity therefore stops matching the slot, even after the slot
+/// has been handed to a new entity: that is what keeps a recycled slot from
+/// resurrecting an old reference.
+@derive(Copy, Eq)
+pub struct EntityId {
+    pub index: u32
+    pub generation: u32
+}
+
+/// Vehicle index that names no entity (vanilla uses -1; u32 keeps the SoA
+/// column unsigned).
+pub const NO_VEHICLE: u32 = 0xFFFFFFFFu32
+
+/// One entity's physical state, stored column-wise through @derive(std.SoA).
+///
+/// Angles are degrees (vanilla convention): yaw 0 looks toward +Z, positive
+/// yaw turns toward -X; positive pitch looks down. Positions are block
+/// coordinates with the feet at [y]; [width] spans X/Z centred on x/z and
+/// [height] spans from y upward, the same shape as the vanilla AABB.
+@derive(Copy, std.SoA)
+pub struct Entity {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub yaw: f64
+    pub pitch: f64
+    pub width: f64
+    pub height: f64
+    pub step_height: f64
+    pub on_ground: bool
+    pub sprinting: bool
+    pub sneaking: bool
+    pub fall_flying: bool
+    pub in_water: bool
+    pub in_lava: bool
+    pub in_cobweb: bool
+    /// Slot index of the vehicle ridden right now, or NO_VEHICLE.
+    pub vehicle: u32
+    /// Generation of that vehicle slot when it was boarded.
+    pub vehicle_generation: u32
+}
+
+pub fn Entity.new(x: f64, y: f64, z: f64, width: f64, height: f64, step_height: f64) -> Entity {
+    Entity {
+        x: x,
+        y: y,
+        z: z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        width: width,
+        height: height,
+        step_height: step_height,
+        on_ground: false,
+        sprinting: false,
+        sneaking: false,
+        fall_flying: false,
+        in_water: false,
+        in_lava: false,
+        in_cobweb: false,
+        vehicle: NO_VEHICLE,
+        vehicle_generation: 0u32,
+    }
+}
+
+/// True when this entity is bound to a vehicle slot (validation against the
+/// store happens in the caller, which owns the generations).
+pub fn Entity.is_riding(e: Entity) -> bool {
+    e.vehicle != NO_VEHICLE
+}
+
+/// Structural check only: compares the stored slot index and generation with
+/// the given handle. It does not prove the slot is still live; callers that
+/// need liveness must resolve through the store (EntityStore.ride_target)
+/// so a recycled slot with a newer generation is rejected.
+pub fn Entity.riding_on(e: Entity, vehicle: EntityId) -> bool {
+    e.vehicle == vehicle.index && e.vehicle_generation == vehicle.generation
+}
+
+/// Links this entity to a vehicle slot, remembering the slot's generation.
+pub fn Entity.riding(mut e: Entity, vehicle: EntityId) {
+    e.vehicle = vehicle.index
+    e.vehicle_generation = vehicle.generation
+}
+
+/// Clears the vehicle link (dismount).
+pub fn Entity.dismount(mut e: Entity) {
+    e.vehicle = NO_VEHICLE
+    e.vehicle_generation = 0u32
+}
+
+/// Column storage plus the generation table that makes [EntityId] safe.
+///
+/// Slots are never swapped out of the middle: despawn leaves the slot in
+/// place with alive = 0 and pushes the index onto the free list, so every
+/// other live handle keeps its index. Reuse overwrites the same slot through
+/// Entity.SoA.set, and only after the generation was bumped.
+pub struct EntityStore {
+    bodies: entity.Entity.SoA,
+    generations: Vec<u32>,
+    alive: Vec<u8>,
+    free: Vec<u32>,
+}
+
+pub fn EntityStore.new() -> EntityStore {
+    EntityStore {
+        bodies: entity.Entity.SoA.new(),
+        generations: Vec.new<u32>(),
+        alive: Vec.new<u8>(),
+        free: Vec.new<u32>(),
+    }
+}
+
+/// Slot count including slots waiting on the free list.
+pub fn EntityStore.len(s: EntityStore) -> u64 {
+    s.bodies.len()
+}
+
+/// Slots that currently hold a live entity.
+pub fn EntityStore.alive_count(s: EntityStore) -> u64 {
+    let n = 0u64
+    for i in 0..s.alive.len() {
+        let live = s.alive.get(i) ?? 0u8
+        if live == 1u8 {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+pub fn EntityStore.is_alive(s: EntityStore, id: EntityId) -> bool {
+    let i = id.index.to_u64()
+    if i >= s.alive.len() {
+        return false
+    }
+    let live = s.alive.get(i) ?? 0u8
+    let gen = s.generations.get(i) ?? 0u32
+    live == 1u8 && gen == id.generation
+}
+
+/// The live handle of a slot, or none when the slot is dead or out of range.
+pub fn EntityStore.id_at(s: EntityStore, index: u32) -> Option<EntityId> {
+    let i = index.to_u64()
+    if i >= s.alive.len() {
+        return Option<EntityId>.None
+    }
+    let live = s.alive.get(i) ?? 0u8
+    if live != 1u8 {
+        return Option<EntityId>.None
+    }
+    let gen = s.generations.get(i) ?? 0u32
+    Option<EntityId>.Some(EntityId { index: index, generation: gen })
+}
+
+/// Creates an entity in a recycled slot when one is free, otherwise appends.
+pub fn EntityStore.spawn(mut s: EntityStore, move body: Entity) -> EntityId {
+    if s.free.len() > 0u64 {
+        let index = s.free.pop() ?? 0u32
+        let i = index.to_u64()
+        let stored = try {
+            s.bodies.set(i, move body)?
+            s.alive.set(i, move 1u8)?
+            true
+        } catch {
+            std.NotFound { .. } => false
+        }
+        let gen = s.generations.get(i) ?? 1u32
+        if stored {
+            return EntityId { index: index, generation: gen }
+        }
+        // The free list named a slot the columns cannot hold. That cannot
+        // happen for a slot this store handed out; report a handle whose
+        // generation 0 is never issued instead of handing out a live-looking
+        // index.
+        return EntityId { index: index, generation: 0u32 }
+    }
+    let index = s.bodies.len().to_u32()
+    s.bodies.push(move body)
+    s.generations.push(move 1u32)
+    s.alive.push(move 1u8)
+    EntityId { index: index, generation: 1u32 }
+}
+
+/// Frees a slot. Returns false when the handle is stale (wrong generation,
+/// dead slot or out of range); a stale handle never touches the slot.
+pub fn EntityStore.despawn(mut s: EntityStore, id: EntityId) -> bool {
+    if !s.is_alive(id) {
+        return false
+    }
+    let i = id.index.to_u64()
+    let gen = s.generations.get(i) ?? 0u32
+    let next_gen = gen + 1u32
+    try { s.generations.set(i, move next_gen)? } catch { std.NotFound { .. } => { return false } }
+    try { s.alive.set(i, move 0u8)? } catch { std.NotFound { .. } => { return false } }
+    s.free.push(move id.index)
+    true
+}
+
+/// Copies the live entity out of its columns. A stale handle yields None.
+pub fn EntityStore.snapshot(s: EntityStore, id: EntityId) -> Option<Entity> {
+    if !s.is_alive(id) {
+        return Option<Entity>.None
+    }
+    let v = s.bodies.view_of()
+    let i = id.index.to_u64()
+    Option<Entity>.Some(Entity {
+        x: v.x[i],
+        y: v.y[i],
+        z: v.z[i],
+        vx: v.vx[i],
+        vy: v.vy[i],
+        vz: v.vz[i],
+        yaw: v.yaw[i],
+        pitch: v.pitch[i],
+        width: v.width[i],
+        height: v.height[i],
+        step_height: v.step_height[i],
+        on_ground: v.on_ground[i],
+        sprinting: v.sprinting[i],
+        sneaking: v.sneaking[i],
+        fall_flying: v.fall_flying[i],
+        in_water: v.in_water[i],
+        in_lava: v.in_lava[i],
+        in_cobweb: v.in_cobweb[i],
+        vehicle: v.vehicle[i],
+        vehicle_generation: v.vehicle_generation[i],
+    })
+}
+
+/// Overwrites a live slot. Returns false when the handle is stale.
+pub fn EntityStore.update(mut s: EntityStore, id: EntityId, move body: Entity) -> bool {
+    if !s.is_alive(id) {
+        return false
+    }
+    let i = id.index.to_u64()
+    let ok = try {
+        s.bodies.set(i, move body)?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+    ok
+}
+/// Resolves a passenger's vehicle link against the store. Returns None when
+/// the entity is not riding, when the slot is dead or out of range, or when
+/// the slot generation no longer matches (the vehicle died and its slot was
+/// recycled, so the old link must not teleport the passenger onto the new
+/// occupant).
+pub fn EntityStore.ride_target(s: EntityStore, passenger: Entity) -> Option<EntityId> {
+    if passenger.vehicle == NO_VEHICLE {
+        return Option<EntityId>.None
+    }
+    let i = passenger.vehicle.to_u64()
+    if i >= s.alive.len() {
+        return Option<EntityId>.None
+    }
+    let live = s.alive.get(i) ?? 0u8
+    let gen = s.generations.get(i) ?? 0u32
+    if live == 1u8 && gen == passenger.vehicle_generation {
+        Option<EntityId>.Some(EntityId { index: passenger.vehicle, generation: passenger.vehicle_generation })
+    } else {
+        Option<EntityId>.None
+    }
+}

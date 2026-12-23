@@ -1,0 +1,190 @@
+namespace entity
+
+fn near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 1.0E-9
+}
+
+fn body(x: f64) -> Entity {
+    Entity.new(x, 2.0, 3.0, 0.6, 1.8, 0.6)
+}
+
+test "store hands out sequential slots with generation 1" {
+    let store = EntityStore.new()
+    let a = store.spawn(body(1.0))
+    let b = store.spawn(body(2.0))
+    assert a.index == 0u32
+    assert a.generation == 1u32
+    assert b.index == 1u32
+    assert b.generation == 1u32
+    assert store.len() == 2u64
+    assert store.alive_count() == 2u64
+    assert store.is_alive(a)
+    assert store.is_alive(b)
+    let stale = EntityId { index: 9u32, generation: 1u32 }
+    assert !store.is_alive(stale)
+}
+
+test "snapshot reads the SoA columns back into an entity" {
+    let store = EntityStore.new()
+    let id = store.spawn(body(1.5))
+    let snap = store.snapshot(id)
+    if snap is .Some(e) {
+        assert near(e.x, 1.5)
+        assert near(e.y, 2.0)
+        assert near(e.z, 3.0)
+        assert near(e.vx, 0.0)
+        assert near(e.width, 0.6)
+        assert near(e.height, 1.8)
+        assert near(e.step_height, 0.6)
+        assert !e.on_ground
+        assert e.vehicle == NO_VEHICLE
+        assert !e.is_riding()
+    } else {
+        assert false
+    }
+    let missing = EntityId { index: 4u32, generation: 1u32 }
+    assert store.snapshot(missing).is_none()
+}
+
+test "a recycled slot rejects the stale handle" {
+    let store = EntityStore.new()
+    let a = store.spawn(body(1.0))
+    let b = store.spawn(body(2.0))
+    assert store.despawn(a)
+    assert !store.despawn(a)
+    assert !store.is_alive(a)
+    assert store.is_alive(b)
+    assert store.alive_count() == 1u64
+
+    // Reuse slot 0 for a new entity.
+    let c = store.spawn(body(9.0))
+    assert c.index == 0u32
+    assert c.generation == 2u32
+    assert store.alive_count() == 2u64
+    assert store.is_alive(c)
+
+    // The old handle stays refused: it can neither read, write nor kill.
+    assert !store.is_alive(a)
+    assert store.snapshot(a).is_none()
+    assert !store.update(a, body(5.0))
+    assert !store.despawn(a)
+    assert store.is_alive(c)
+    let sc = store.snapshot(c)
+    if sc is .Some(e) {
+        assert near(e.x, 9.0)
+    } else {
+        assert false
+    }
+    // The untouched neighbour keeps its own handle.
+    assert store.is_alive(b)
+    let sb = store.snapshot(b)
+    if sb is .Some(e) {
+        assert near(e.x, 2.0)
+    } else {
+        assert false
+    }
+}
+
+test "update writes live slots and refuses stale ones" {
+    let store = EntityStore.new()
+    let a = store.spawn(body(1.0))
+    assert store.update(a, body(4.0))
+    let s1 = store.snapshot(a)
+    if s1 is .Some(e) {
+        assert near(e.x, 4.0)
+    } else {
+        assert false
+    }
+    let wrong_gen = EntityId { index: a.index, generation: 7u32 }
+    assert !store.update(wrong_gen, body(8.0))
+    let s2 = store.snapshot(a)
+    if s2 is .Some(e) {
+        assert near(e.x, 4.0)
+    } else {
+        assert false
+    }
+    assert store.despawn(a)
+    assert !store.update(a, body(11.0))
+}
+
+test "free slots are recycled last-in first-out and generations climb" {
+    let store = EntityStore.new()
+    let a = store.spawn(body(0.0))
+    let b = store.spawn(body(0.0))
+    let c = store.spawn(body(0.0))
+    assert store.despawn(b)
+    assert store.despawn(a)
+    let d = store.spawn(body(1.0))
+    let e = store.spawn(body(1.0))
+    assert d.index == a.index
+    assert d.generation == 2u32
+    assert e.index == b.index
+    assert e.generation == 2u32
+    assert store.alive_count() == 3u64
+    let reused = store.id_at(a.index)
+    if reused is .Some(found) {
+        assert found == d
+    } else {
+        assert false
+    }
+    let live = store.id_at(c.index)
+    if live is .Some(found) {
+        assert found == c
+    } else {
+        assert false
+    }
+}
+
+test "vehicle links resolve through the vehicle slot generation" {
+    let store = EntityStore.new()
+    let car = store.spawn(body(0.0))
+    let rider = store.spawn(body(0.0))
+    let r0 = store.snapshot(rider)
+    if r0 is .Some(p) {
+        p.riding(car)
+        assert p.is_riding()
+        assert p.riding_on(car)
+        assert store.update(rider, p)
+    } else {
+        assert false
+    }
+    let r1 = store.snapshot(rider)
+    if r1 is .Some(p) {
+        let target = store.ride_target(p)
+        if target is .Some(v) {
+            assert v == car
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // The vehicle dies and its slot is reused by someone else.
+    assert store.despawn(car)
+    let new_car = store.spawn(body(7.0))
+    assert new_car.index == car.index
+    assert new_car.generation != car.generation
+
+    let r2 = store.snapshot(rider)
+    if r2 is .Some(p) {
+        // The stale link still names the same slot/generation pair
+        // structurally, but the store refuses it once the slot generation
+        // moved on: ride_target is the validated check.
+        assert p.riding_on(car)
+        assert store.ride_target(p).is_none()
+        assert store.ride_target(p).is_some() == false
+    } else {
+        assert false
+    }
+    // Dismount clears the link so the passenger is free again.
+    let r3 = store.snapshot(rider)
+    if r3 is .Some(p) {
+        p.dismount()
+        assert !p.is_riding()
+        assert store.ride_target(p).is_none()
+        assert store.update(rider, p)
+    } else {
+        assert false
+    }
+}

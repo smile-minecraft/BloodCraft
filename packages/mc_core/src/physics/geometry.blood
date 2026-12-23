@@ -1,0 +1,125 @@
+namespace physics
+
+/// A double-precision 3-vector, matching the double fields vanilla keeps for
+/// entity positions and deltaMovement.
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+pub fn Vec3.zero() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.scale(a: Vec3, factor: f64) -> Vec3 {
+    Vec3 { x: a.x * factor, y: a.y * factor, z: a.z * factor }
+}
+
+pub fn Vec3.length(a: Vec3) -> f64 {
+    std.f64.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+pub fn Vec3.horizontal_length(a: Vec3) -> f64 {
+    std.f64.sqrt(a.x * a.x + a.z * a.z)
+}
+
+pub fn Vec3.horizontal_length_sqr(a: Vec3) -> f64 {
+    a.x * a.x + a.z * a.z
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// An axis-aligned box in world coordinates, the shape unit of vanilla
+/// VoxelShape/AABB collision.
+@derive(Copy)
+pub struct Aabb {
+    pub min_x: f64
+    pub min_y: f64
+    pub min_z: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub max_z: f64
+}
+
+/// The vanilla entity box: width centred on x/z, height upward from the feet.
+pub fn Aabb.of_entity(x: f64, y: f64, z: f64, width: f64, height: f64) -> Aabb {
+    let half = width * 0.5
+    Aabb {
+        min_x: x - half,
+        min_y: y,
+        min_z: z - half,
+        max_x: x + half,
+        max_y: y + height,
+        max_z: z + half,
+    }
+}
+
+pub fn Aabb.offset(b: Aabb, dx: f64, dy: f64, dz: f64) -> Aabb {
+    Aabb {
+        min_x: b.min_x + dx,
+        min_y: b.min_y + dy,
+        min_z: b.min_z + dz,
+        max_x: b.max_x + dx,
+        max_y: b.max_y + dy,
+        max_z: b.max_z + dz,
+    }
+}
+
+/// The swept box: the union of the box and the box moved by (dx, dy, dz).
+pub fn Aabb.expand(b: Aabb, dx: f64, dy: f64, dz: f64) -> Aabb {
+    let x0 = if dx < 0.0 { dx } else { 0.0 }
+    let x1 = if dx > 0.0 { dx } else { 0.0 }
+    let y0 = if dy < 0.0 { dy } else { 0.0 }
+    let y1 = if dy > 0.0 { dy } else { 0.0 }
+    let z0 = if dz < 0.0 { dz } else { 0.0 }
+    let z1 = if dz > 0.0 { dz } else { 0.0 }
+    Aabb {
+        min_x: b.min_x + x0,
+        min_y: b.min_y + y0,
+        min_z: b.min_z + z0,
+        max_x: b.max_x + x1,
+        max_y: b.max_y + y1,
+        max_z: b.max_z + z1,
+    }
+}
+
+pub fn Aabb.deflate(b: Aabb, amount: f64) -> Aabb {
+    Aabb {
+        min_x: b.min_x + amount,
+        min_y: b.min_y + amount,
+        min_z: b.min_z + amount,
+        max_x: b.max_x - amount,
+        max_y: b.max_y - amount,
+        max_z: b.max_z - amount,
+    }
+}
+
+/// Strict overlap on all three axes (touching faces do not overlap).
+pub fn Aabb.intersects(a: Aabb, b: Aabb) -> bool {
+    a.min_x < b.max_x && a.max_x > b.min_x && a.min_y < b.max_y && a.max_y > b.min_y
+        && a.min_z < b.max_z && a.max_z > b.min_z
+}
+
+pub fn Aabb.width(b: Aabb) -> f64 {
+    b.max_x - b.min_x
+}
+
+pub fn Aabb.height(b: Aabb) -> f64 {
+    b.max_y - b.min_y
+}
+
+pub fn Aabb.depth(b: Aabb) -> f64 {
+    b.max_z - b.min_z
+}

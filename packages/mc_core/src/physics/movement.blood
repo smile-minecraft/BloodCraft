@@ -1,0 +1,444 @@
+namespace physics
+
+// Per-tick movement for a vanilla-style living entity.
+//
+// Tick order implemented here (one tick = 50 ms, 20 ticks/second):
+//   1. sample the medium (water / lava / cobweb) from block cells the entity
+//      box overlaps;
+//   2. pick the branch: elytra glide, water, lava, or land/air;
+//   3. land/air: optional jump (sets vy = 0.42, sprint-jump adds 0.2 along
+//      the look heading), horizontal acceleration through moveRelative
+//      (input vector rotated by yaw), then collision move, then the
+//      end-of-tick update vx/vz *= drag and vy = (vy - 0.08) * 0.98.
+//      Applying gravity/drag after the move reproduces the vanilla discrete
+//      jump apex 1.2522 blocks and the 0.42 first-tick jump displacement.
+//   4. water / lava: fluid push, 0.02 input acceleration, jumpInLiquid's
+//      0.04 on jump, collision move, then the end-of-fluid drag: water does
+//      vx/vz *= 0.8 (0.9 while sprinting), vy *= 0.8 and then
+//      vy -= 0.08 / 16 unless sprinting; lava takes the deep-lava sub-branch
+//      (see LAVA_DRAG): vx/vy/vz *= 0.5 and then vy -= 0.08 / 4 = 0.02 on
+//      every tick.
+//   5. glide: see tick_glide (declared model, coefficients marked UNVERIFIED
+//      in constants.blood).
+
+/// One tick of player input, already rotated into the entity's own frame:
+/// forward/strafe are the vanilla zza/xxa axes (strafe positive = left).
+@derive(Copy)
+pub struct MoveInput {
+    pub forward: f64
+    pub strafe: f64
+    pub jump: bool
+    pub sneak: bool
+    pub sprint: bool
+}
+
+pub fn MoveInput.none() -> MoveInput {
+    MoveInput { forward: 0.0, strafe: 0.0, jump: false, sneak: false, sprint: false }
+}
+
+pub fn MoveInput.walk(forward: f64) -> MoveInput {
+    MoveInput { forward: forward, strafe: 0.0, jump: false, sneak: false, sprint: false }
+}
+
+/// Media flags sampled for the current tick.
+@derive(Copy)
+pub struct Medium {
+    pub in_water: bool
+    pub in_lava: bool
+    pub in_cobweb: bool
+}
+
+/// Height of the entity's current pose. A sneaking player uses the crouching
+/// dimensions 0.6 x 1.5 (eye height 1.27) instead of standing 0.6 x 1.8
+/// (eye 1.62). Only boxes taller than SNEAK_HEIGHT are shrunk, so other entity
+/// sizes keep their own dimensions; per-entity crouching sizes are not
+/// modelled.
+pub fn pose_height(e: entity.Entity) -> f64 {
+    if e.sneaking && e.height > SNEAK_HEIGHT {
+        SNEAK_HEIGHT
+    } else {
+        e.height
+    }
+}
+
+/// The entity's vanilla AABB from its position, width and pose height.
+pub fn entity_box(e: entity.Entity) -> Aabb {
+    Aabb.of_entity(e.x, e.y, e.z, e.width, pose_height(e))
+}
+
+/// A fresh player: 0.6 x 1.8 box, 0.6 maxUpStep, yaw 0 (facing +Z), no motion.
+pub fn player(x: f64, y: f64, z: f64) -> entity.Entity {
+    entity.Entity.new(x, y, z, PLAYER_WIDTH, PLAYER_HEIGHT, PLAYER_STEP_HEIGHT)
+}
+
+/// Vanilla look vector from yaw/pitch in degrees. With yaw 0 and pitch 0 the
+/// vector is (0, 0, 1) (+Z, south); positive pitch looks down (negative y).
+pub fn look_vector(yaw_deg: f64, pitch_deg: f64) -> Vec3 {
+    let yaw = yaw_deg * DEG_TO_RAD
+    let pitch = pitch_deg * DEG_TO_RAD
+    let cp = std.f64.cos(pitch)
+    Vec3.new(
+        0.0 - std.f64.sin(yaw) * cp,
+        0.0 - std.f64.sin(pitch),
+        std.f64.cos(yaw) * cp,
+    )
+}
+
+/// Vanilla getInputVector: scales the (strafe, 0, forward) input to amount
+/// (normalising when longer than 1) and rotates it by yaw.
+pub fn input_vector(strafe: f64, forward: f64, amount: f64, yaw_deg: f64) -> Vec3 {
+    let len_sq = strafe * strafe + forward * forward
+    if len_sq < 1.0E-7 {
+        return Vec3.zero()
+    }
+    let scale = if len_sq > 1.0 { amount / std.f64.sqrt(len_sq) } else { amount }
+    let x = strafe * scale
+    let z = forward * scale
+    let yaw = yaw_deg * DEG_TO_RAD
+    let s = std.f64.sin(yaw)
+    let c = std.f64.cos(yaw)
+    Vec3.new(x * c - z * s, 0.0, z * c + x * s)
+}
+
+fn floor_i32(v: f64) -> i32 {
+    std.f64.floor(v).to_i32()
+}
+
+/// Block the friction query looks at: vanilla
+/// getBlockPosBelowThatAffectsMyMovement = getOnPos(0.500001), so the block
+/// under the feet at y - 0.500001 decides ground friction.
+pub fn friction_state(e: entity.Entity) -> u32 needs { Terrain } {
+    Terrain.block(floor_i32(e.x), floor_i32(e.y - 0.500001), floor_i32(e.z))
+}
+
+/// Block the speed/jump factor looks at: the block under the feet at
+/// y - 0.2 (this catches soul sand, whose surface is at 0.875, and honey,
+/// whose surface is at 1.0, the same way vanilla's getBlockStateOn does).
+pub fn standing_state(e: entity.Entity) -> u32 needs { Terrain } {
+    Terrain.block(floor_i32(e.x), floor_i32(e.y - 0.2), floor_i32(e.z))
+}
+
+/// Sample water/lava/cobweb from the cells the entity box overlaps.
+/// Fluid cells use the box deflated by 0.001 (vanilla
+/// updateFluidHeightAndDoFluidPushing), cobweb uses the box inset by 1e-7
+/// (Entity.checkInsideBlocks).
+pub fn sample_medium(e: entity.Entity) -> Medium needs { Terrain } {
+    let box = entity_box(e)
+    let in_cobweb = box_contains_state(box, BLOCK_COBWEB)
+    let fbox = box.deflate(0.001)
+    let water = false
+    let lava = false
+    let x0 = floor_i32(fbox.min_x + SCAN_EPS)
+    let x1 = floor_i32(fbox.max_x - SCAN_EPS)
+    let y0 = floor_i32(fbox.min_y + SCAN_EPS)
+    let y1 = floor_i32(fbox.max_y - SCAN_EPS)
+    let z0 = floor_i32(fbox.min_z + SCAN_EPS)
+    let z1 = floor_i32(fbox.max_z - SCAN_EPS)
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                let state = Terrain.block(bx, by, bz)
+                if is_water(state) {
+                    water = true
+                }
+                if is_lava(state) {
+                    lava = true
+                }
+                bz = bz + 1i32
+            }
+            by = by + 1i32
+        }
+        bx = bx + 1i32
+    }
+    Medium { in_water: water, in_lava: lava, in_cobweb: in_cobweb }
+}
+
+/// Current at the entity's feet cell.
+fn feet_flow(e: entity.Entity) -> Flow needs { Terrain } {
+    Terrain.flow(floor_i32(e.x), floor_i32(e.y), floor_i32(e.z))
+}
+
+/// Advance one entity by one 20 TPS tick.
+pub fn tick_entity(mut e: entity.Entity, input: MoveInput) needs { Terrain } {
+    e.sneaking = input.sneak
+    e.sprinting = input.sprint && !input.sneak && input.forward > 0.0
+    let medium = sample_medium(e)
+    e.in_water = medium.in_water
+    e.in_lava = medium.in_lava
+    e.in_cobweb = medium.in_cobweb
+    // Landing or entering a fluid ends fall flying (vanilla checkFallFlying).
+    if e.fall_flying && (e.on_ground || e.in_water || e.in_lava) {
+        e.fall_flying = false
+    }
+    if e.fall_flying {
+        tick_glide(mut e)
+    } else if e.in_water {
+        tick_fluid(mut e, input, true)
+    } else if e.in_lava {
+        tick_fluid(mut e, input, false)
+    } else {
+        tick_land(mut e, input)
+    }
+}
+
+fn tick_land(mut e: entity.Entity, input: MoveInput) needs { Terrain } {
+    let standing = standing_state(e)
+    let sf = speed_factor(standing)
+
+    // Jump: replaces the vertical velocity with the jump power scaled by the
+    // block below's jump factor (honey 0.5 halves it). Sprinting adds 0.2 along
+    // the look heading.
+    if input.jump && e.on_ground {
+        e.vy = JUMP_VELOCITY * jump_factor(standing)
+        if e.sprinting {
+            let yaw = e.yaw * DEG_TO_RAD
+            e.vx = e.vx - std.f64.sin(yaw) * SPRINT_JUMP_BOOST
+            e.vz = e.vz + std.f64.cos(yaw) * SPRINT_JUMP_BOOST
+        }
+    }
+
+    // Horizontal acceleration.
+    let speed = WALK_SPEED
+    if e.sneaking {
+        speed = speed * SNEAK_SPEED_FACTOR
+    }
+    if e.sprinting {
+        speed = speed * SPRINT_SPEED_FACTOR
+    }
+    let ground_friction = friction(friction_state(e))
+    let drag = if e.on_ground {
+        ground_friction * AIR_HORIZONTAL_DRAG
+    } else {
+        AIR_HORIZONTAL_DRAG
+    }
+    let accel = if e.on_ground {
+        GROUND_ACCEL_CONSTANT / (drag * drag * drag) * speed * sf
+    } else {
+        let air = if e.sprinting { SPRINT_AIR_ACCEL } else { AIR_ACCEL }
+        air * sf
+    }
+    let dv = input_vector(input.strafe, input.forward, accel, e.yaw)
+    e.vx = e.vx + dv.x
+    e.vz = e.vz + dv.z
+
+    // Requested displacement for this tick.
+    let dx = e.vx
+    let dy = e.vy
+    let dz = e.vz
+    if e.in_cobweb {
+        dx = dx * COBWEB_MULTIPLIER_X
+        dy = dy * COBWEB_MULTIPLIER_Y
+        dz = dz * COBWEB_MULTIPLIER_Z
+    }
+    if e.sneaking && e.on_ground && !e.fall_flying {
+        let adjusted = back_off_from_edge(entity_box(e), dx, dz, e.step_height)
+        dx = adjusted.x
+        dz = adjusted.z
+    }
+
+    let result = collide_movement(entity_box(e), dx, dy, dz, e.step_height, e.on_ground)
+    e.x = e.x + result.x
+    e.y = e.y + result.y
+    e.z = e.z + result.z
+    e.on_ground = result.on_ground
+
+    if e.in_cobweb {
+        // Vanilla stuck speed multiplier: movement is scaled and the velocity
+        // is dropped; gravity rebuilds it for the next tick.
+        e.vx = 0.0
+        e.vy = 0.0
+        e.vz = 0.0
+    } else {
+        if result.hit_x {
+            e.vx = 0.0
+        }
+        if result.hit_z {
+            e.vz = 0.0
+        }
+        if result.hit_y {
+            e.vy = 0.0
+        }
+    }
+
+    // Honey wall slide runs where vanilla runs Entity.checkInsideBlocks: inside
+    // the move, before the end-of-tick drag and gravity.
+    honey_slide(mut e)
+
+    // End-of-tick drag and gravity.
+    e.vx = e.vx * drag
+    e.vz = e.vz * drag
+    e.vy = (e.vy - GRAVITY) * AIR_VERTICAL_DRAG
+}
+
+/// HoneyBlock.entityInside -> isSlidingDown / doSlideMovement: an entity that
+/// is below the honey collision top (15/16) while hugging the side of a honey
+/// block and falling faster than 0.08 blocks/tick is clamped to -0.05 on y, and
+/// a faster fall (below -0.13) scales its horizontal velocity by -0.05 / vy.
+/// Fall distance is reset in vanilla; this module does not track fall damage.
+fn honey_slide(mut e: entity.Entity) needs { Terrain } {
+    if e.on_ground || e.vy >= 0.0 - HONEY_SLIDE_MIN_DOWN_SPEED {
+        return
+    }
+    let box = entity_box(e)
+    let reach = HONEY_SLIDE_CENTER_REACH + e.width / 2.0
+    let x0 = floor_i32(box.min_x + SCAN_EPS)
+    let x1 = floor_i32(box.max_x - SCAN_EPS)
+    let y0 = floor_i32(box.min_y + SCAN_EPS)
+    let y1 = floor_i32(box.max_y - SCAN_EPS)
+    let z0 = floor_i32(box.min_z + SCAN_EPS)
+    let z1 = floor_i32(box.max_z - SCAN_EPS)
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                if Terrain.block(bx, by, bz) == BLOCK_HONEY {
+                    let top_limit = by.to_f64() + HONEY_SLIDE_MAX_Y_OFFSET - HONEY_SLIDE_EPS
+                    if e.y <= top_limit {
+                        let dx = std.f64.abs(bx.to_f64() + 0.5 - e.x)
+                        let dz = std.f64.abs(bz.to_f64() + 0.5 - e.z)
+                        if dx + HONEY_SLIDE_EPS > reach || dz + HONEY_SLIDE_EPS > reach {
+                            if e.vy < 0.0 - HONEY_SLIDE_FAST_SPEED {
+                                let k = (0.0 - HONEY_SLIDE_SPEED) / e.vy
+                                e.vx = e.vx * k
+                                e.vz = e.vz * k
+                                e.vy = 0.0 - HONEY_SLIDE_SPEED
+                            } else {
+                                e.vy = 0.0 - HONEY_SLIDE_SPEED
+                            }
+                            return
+                        }
+                    }
+                }
+                bz = bz + 1i32
+            }
+            by = by + 1i32
+        }
+        bx = bx + 1i32
+    }
+}
+
+fn tick_fluid(mut e: entity.Entity, input: MoveInput, water: bool) needs { Terrain } {
+    let drag_h = if water {
+        if e.sprinting {
+            WATER_SPRINT_DRAG
+        } else {
+            WATER_DRAG
+        }
+    } else {
+        LAVA_DRAG
+    }
+    // Lava has no separate vertical drag: its deep sub-branch scales y by the
+    // same 0.5 as x/z.
+    let drag_v = if water { WATER_VERTICAL_DRAG } else { LAVA_DRAG }
+    let push = if water { WATER_FLOW_PUSH } else { LAVA_FLOW_PUSH }
+
+    // Fluid current pushing (vanilla updateFluidHeightAndDoFluidPushing).
+    let flow = feet_flow(e)
+    e.vx = e.vx + flow.x * push
+    e.vz = e.vz + flow.z * push
+
+    // Fluid input acceleration is a fixed 0.02 (moveRelative(0.02F, input)).
+    let dv = input_vector(input.strafe, input.forward, FLUID_ACCEL, e.yaw)
+    e.vx = e.vx + dv.x
+    e.vz = e.vz + dv.z
+    // Holding jump calls jumpInLiquid, which adds 0.04 on y in water and lava.
+    if input.jump {
+        e.vy = e.vy + FLUID_SWIM_UP
+    }
+
+    let result = collide_movement(entity_box(e), e.vx, e.vy, e.vz, e.step_height, e.on_ground)
+    e.x = e.x + result.x
+    e.y = e.y + result.y
+    e.z = e.z + result.z
+    e.on_ground = result.on_ground
+    if result.hit_x {
+        e.vx = 0.0
+    }
+    if result.hit_z {
+        e.vz = 0.0
+    }
+    if result.hit_y {
+        e.vy = 0.0
+    }
+
+    // End of the fluid move. Water multiplies by the fluid drag and then
+    // subtracts gravity / 16 (getFluidFallingAdjustedMovement, skipped while
+    // sprinting). Lava takes the deep sub-branch: every axis * 0.5, followed
+    // by the -gravity / 4 = -0.02 that vanilla adds after BOTH lava
+    // sub-branches; sprinting does not skip it.
+    e.vx = e.vx * drag_h
+    e.vz = e.vz * drag_h
+    e.vy = e.vy * drag_v
+    if water {
+        if !e.sprinting {
+            e.vy = e.vy - FLUID_FALL_GRAVITY
+        }
+    } else {
+        e.vy = e.vy - LAVA_GRAVITY
+    }
+}
+
+/// One tick of elytra gliding.
+///
+/// DECLARED MODEL, not a port of vanilla's fall-flying branch (which was not
+/// available offline; its exact coefficients are marked UNVERIFIED):
+///   * gravity term = GRAVITY * (1 - cos^2(pitch)): looking level (pitch 0)
+///     gives no fall term, steep dives get up to the full 0.08;
+///   * lift = ELYTRA_LIFT * cos^2(pitch) along the full look vector, so a
+///     level glide accelerates forward ~0.04/tick and holds altitude;
+///   * velocity is then multiplied by ELYTRA_DRAG 0.98 on all axes
+///     (horizontal terminal glide speed ~1.96 blocks/tick);
+///   * touching a wall horizontally ends gliding, as does landing.
+pub fn tick_glide(mut e: entity.Entity) needs { Terrain } {
+    let pitch_rad = e.pitch * DEG_TO_RAD
+    let cp = std.f64.cos(pitch_rad)
+    let cp2 = cp * cp
+    let look = look_vector(e.yaw, e.pitch)
+    e.vy = e.vy - GRAVITY * (1.0 - cp2)
+    let lift = ELYTRA_LIFT * cp2
+    e.vx = e.vx + look.x * lift
+    e.vy = e.vy + look.y * lift
+    e.vz = e.vz + look.z * lift
+
+    let result = collide_movement(entity_box(e), e.vx, e.vy, e.vz, 0.0, e.on_ground)
+    e.x = e.x + result.x
+    e.y = e.y + result.y
+    e.z = e.z + result.z
+    e.on_ground = result.on_ground
+    if result.hit_x || result.hit_z || result.on_ground {
+        e.fall_flying = false
+    }
+    if result.hit_x {
+        e.vx = 0.0
+    }
+    if result.hit_z {
+        e.vz = 0.0
+    }
+    if result.hit_y {
+        e.vy = 0.0
+    }
+    e.vx = e.vx * ELYTRA_DRAG
+    e.vy = e.vy * ELYTRA_DRAG
+    e.vz = e.vz * ELYTRA_DRAG
+}
+
+/// Vanilla rideTick / positionRider: a passenger has no movement input of its
+/// own; every tick its position is overwritten from the vehicle (plus the
+/// riding offset) and its velocity cleared. The caller resolves the vehicle
+/// handle first (EntityStore.ride_target) so a stale link cannot teleport a
+/// passenger onto a recycled slot.
+pub fn tick_passenger(mut passenger: entity.Entity, vehicle: entity.Entity) {
+    passenger.x = vehicle.x
+    passenger.y = vehicle.y + RIDE_OFFSET_Y
+    passenger.z = vehicle.z
+    passenger.vx = 0.0
+    passenger.vy = 0.0
+    passenger.vz = 0.0
+    passenger.on_ground = vehicle.on_ground
+    passenger.fall_flying = false
+}

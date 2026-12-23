@@ -1,0 +1,105 @@
+namespace physics
+
+/// Horizontal current of a fluid block, in the direction the fluid flows.
+/// Normalized by the world implementation; still fluids return (0, 0).
+@derive(Copy)
+pub struct Flow {
+    pub x: f64
+    pub z: f64
+}
+
+pub fn Flow.still() -> Flow {
+    Flow { x: 0.0, z: 0.0 }
+}
+
+pub fn Flow.new(x: f64, z: f64) -> Flow {
+    Flow { x: x, z: z }
+}
+
+/// Everything physics reads from the world.
+///
+/// The service takes three i32 block coordinates and returns the classified
+/// u32 block state (see blocks.blood) plus the horizontal current. Physics
+/// never touches another module's storage: a server chunk layer, a test
+/// fixture or anything else provides this one.
+pub service Terrain {
+    /// Classified block state at a block position (0 = BLOCK_AIR when unset).
+    fn block(x: i32, y: i32, z: i32) -> u32;
+    /// Horizontal fluid current at a block position (still when unset).
+    fn flow(x: i32, y: i32, z: i32) -> Flow;
+}
+
+/// Pack a block position into a u64 with the same bit split as vanilla
+/// BlockPos.asLong: x 26 bits, y 12 bits, z 26 bits, each two's complement,
+/// so negative coordinates stay distinct.
+pub fn pack_pos(x: i32, y: i32, z: i32) -> u64 {
+    let xb = (x.to_i64() & 67108863i64).to_u64()
+    let yb = (y.to_i64() & 4095i64).to_u64()
+    let zb = (z.to_i64() & 67108863i64).to_u64()
+    (xb << 38u64) | (yb << 26u64) | zb
+}
+
+/// Sparse in-memory world for tests and for callers without chunks.
+pub struct World {
+    blocks: Map<u64, u32>,
+    flow_xs: Map<u64, f64>,
+    flow_zs: Map<u64, f64>,
+}
+
+pub fn World.new() -> World {
+    World {
+        blocks: Map.new<u64, u32>(),
+        flow_xs: Map.new<u64, f64>(),
+        flow_zs: Map.new<u64, f64>(),
+    }
+}
+
+pub fn World.set_block(mut w: World, x: i32, y: i32, z: i32, state: u32) {
+    w.blocks.insert(pack_pos(x, y, z), move state)
+}
+
+pub fn World.set_flow(mut w: World, x: i32, y: i32, z: i32, flow: Flow) {
+    let key = pack_pos(x, y, z)
+    w.flow_xs.insert(key, move flow.x)
+    w.flow_zs.insert(key, move flow.z)
+}
+
+/// Fills the inclusive block box [x0..x1] x [y0..y1] x [z0..z1] with a state.
+pub fn World.fill(mut w: World, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state: u32) {
+    let x = x0
+    while x <= x1 {
+        let y = y0
+        while y <= y1 {
+            let z = z0
+            while z <= z1 {
+                w.set_block(x, y, z, state)
+                z = z + 1i32
+            }
+            y = y + 1i32
+        }
+        x = x + 1i32
+    }
+}
+
+pub fn World.block(w: World, x: i32, y: i32, z: i32) -> u32 {
+    w.blocks.lookup(pack_pos(x, y, z)) ?? BLOCK_AIR
+}
+
+pub fn World.flow(w: World, x: i32, y: i32, z: i32) -> Flow {
+    let key = pack_pos(x, y, z)
+    let fx = w.flow_xs.lookup(key) ?? 0.0
+    let fz = w.flow_zs.lookup(key) ?? 0.0
+    Flow { x: fx, z: fz }
+}
+
+/// Memory-backed Terrain layer. Hand it a World with move when providing:
+///     provide { Terrain.Memory(move world) } { ... }
+pub layer Terrain.Memory(move world: World): Terrain {
+    fn block(x: i32, y: i32, z: i32) -> u32 {
+        world.block(x, y, z)
+    }
+
+    fn flow(x: i32, y: i32, z: i32) -> Flow {
+        world.flow(x, y, z)
+    }
+}

@@ -1,0 +1,163 @@
+namespace physics
+
+// One vanilla Java server tick is 50 ms and the world runs at 20 ticks per
+// second. Every rate below is per tick (not per second), the way the vanilla
+// constants are written.
+
+/// Ticks per second of the vanilla Java server.
+pub const TICKS_PER_SECOND: u64 = 20u64
+/// Milliseconds in one tick (1000 / 20).
+pub const TICK_MILLIS: u64 = 50u64
+/// Seconds in one tick: the dt the per-tick constants are expressed in.
+pub const TICK_SECONDS: f64 = 0.05
+/// Degrees -> radians for the yaw/pitch formulas.
+pub const DEG_TO_RAD: f64 = 0.017453292519943295
+
+// --- gravity and drag -------------------------------------------------------
+// Values below are the widely documented vanilla Java tick constants. The
+// per-tick order used by this module is spelled out in movement.blood; the end
+// of tick update is v = (v - gravity) * drag vertically and v *= drag
+// horizontally, which reproduces the vanilla 1.2522 block jump apex.
+
+/// Downward acceleration per tick on land, blocks/tick^2.
+pub const GRAVITY: f64 = 0.08
+/// Vertical velocity multiplier per tick in air (0.98F).
+pub const AIR_VERTICAL_DRAG: f64 = 0.98
+/// Horizontal velocity multiplier per tick in air (0.91F).
+pub const AIR_HORIZONTAL_DRAG: f64 = 0.91
+/// Downward velocity subtracted per tick in water, applied after the fluid
+/// drag: LivingEntity.getFluidFallingAdjustedMovement subtracts
+/// gravity / 16.0 = 0.08 / 16, and is skipped entirely while sprinting. Lava
+/// does not go through that helper here; see LAVA_GRAVITY.
+pub const FLUID_FALL_GRAVITY: f64 = 0.005
+/// Horizontal velocity multiplier per tick in water (0.8F). The vanilla water
+/// branch also loosens this with depth strider / dolphin's grace, which this
+/// module does not model.
+pub const WATER_DRAG: f64 = 0.8
+/// Horizontal water drag while sprinting (0.9F): the water branch picks
+/// "isSprinting() ? 0.9F : 0.8F" for x/z only.
+pub const WATER_SPRINT_DRAG: f64 = 0.9
+/// Vertical velocity multiplier per tick in water (0.8F, fixed: sprinting does
+/// not change the vertical drag).
+pub const WATER_VERTICAL_DRAG: f64 = 0.8
+/// Velocity multiplier on every axis per tick in lava (0.5F).
+/// LivingEntity.travel splits lava into two sub-branches on the fluid height:
+/// shallow lava (at or below the jump threshold) does multiply(0.5, 0.8, 0.5)
+/// plus the fluid-falling gravity term, deep lava (above the threshold) does
+/// scale(0.5) on every axis. This module has no per-cell fluid height and a
+/// lava cell is fully submerged, so it always takes the deep sub-branch: all
+/// axes * 0.5, then LAVA_GRAVITY. UNVERIFIED: the fluid-height threshold
+/// (0.4) is not modelled, so shallow lava behaves like deep lava here.
+pub const LAVA_DRAG: f64 = 0.5
+/// Velocity subtracted from y per tick in lava, applied after the 0.5 drag.
+/// LivingEntity.travel ends its lava branch with add(0.0, -gravity / 4.0, 0.0)
+/// = 0.08 / 4 = 0.02 for BOTH sub-branches, inside the !isNoGravity() guard;
+/// sprinting does not skip it (unlike the water helper).
+pub const LAVA_GRAVITY: f64 = 0.02
+/// Acceleration amount moveRelative uses inside a fluid (0.02F).
+pub const FLUID_ACCEL: f64 = 0.02
+/// Upward velocity added per tick while holding jump in water or lava
+/// (LivingEntity.jumpInLiquid adds 0.04 on the y axis).
+pub const FLUID_SWIM_UP: f64 = 0.04
+
+// --- friction (Block.getFriction) ------------------------------------------
+/// Default block friction, Blocks.DIRT/STONE etc. (0.6F).
+pub const DEFAULT_FRICTION: f64 = 0.6
+/// Blocks.ICE / Blocks.PACKED_ICE friction (0.98F).
+pub const ICE_FRICTION: f64 = 0.98
+/// Blocks.BLUE_ICE friction (0.989F).
+pub const BLUE_ICE_FRICTION: f64 = 0.989
+/// Blocks.SLIME_BLOCK friction (0.8F).
+pub const SLIME_FRICTION: f64 = 0.8
+/// 0.16277137F from LivingEntity.travel: 0.6^3 * 0.91^3 = 0.162771336, so
+/// with default friction the ground acceleration equals the walk speed.
+pub const GROUND_ACCEL_CONSTANT: f64 = 0.16277137
+
+// --- player speeds ----------------------------------------------------------
+/// Player default MOVEMENT_SPEED attribute value (0.1 blocks/tick).
+pub const WALK_SPEED: f64 = 0.1
+/// Sprinting multiplies the movement speed by 1.3 (Player sprint modifier 0.3
+/// added on top of the base 0.1).
+pub const SPRINT_SPEED_FACTOR: f64 = 1.3
+/// Sneaking multiplies the movement speed by 0.3 (Player sneak modifier).
+pub const SNEAK_SPEED_FACTOR: f64 = 0.3
+/// Air acceleration amount while walking (0.02F).
+pub const AIR_ACCEL: f64 = 0.02
+/// Air acceleration amount while sprinting (0.026F).
+pub const SPRINT_AIR_ACCEL: f64 = 0.026
+/// Jump velocity, blocks/tick (LivingEntity default jump power 0.42F).
+pub const JUMP_VELOCITY: f64 = 0.42
+/// Horizontal boost applied along the look vector on a sprint jump (0.2).
+pub const SPRINT_JUMP_BOOST: f64 = 0.2
+
+// --- player body ------------------------------------------------------------
+/// Player bounding box width (0.6 blocks, centred on x/z).
+pub const PLAYER_WIDTH: f64 = 0.6
+/// Player bounding box height (1.8 blocks, feet at y).
+pub const PLAYER_HEIGHT: f64 = 1.8
+/// Player eye height above the feet (1.62 blocks).
+pub const PLAYER_EYE_HEIGHT: f64 = 1.62
+/// Player maxUpStep (0.6 blocks): the height a step-up may climb.
+pub const PLAYER_STEP_HEIGHT: f64 = 0.6
+/// Increment maybeBackOffFromEdge shrinks a sneaking move by (0.05 blocks).
+pub const SNEAK_EDGE_STEP: f64 = 0.05
+
+// --- sneaking pose ----------------------------------------------------------
+/// Crouching (sneaking) player box width: still 0.6 blocks.
+pub const SNEAK_WIDTH: f64 = 0.6
+/// Crouching player box height (EntityDimensions.scalable(0.6F, 1.5F)).
+pub const SNEAK_HEIGHT: f64 = 1.5
+/// Crouching player eye height above the feet (1.27F).
+pub const SNEAK_EYE_HEIGHT: f64 = 1.27
+
+// --- block speed / jump factors --------------------------------------------
+/// Soul sand speed factor: horizontal movement is multiplied by 0.4.
+pub const SOUL_SAND_SPEED_FACTOR: f64 = 0.4
+/// Honey block speed factor 0.4 (Block.getSpeedFactor for honey).
+pub const HONEY_SPEED_FACTOR: f64 = 0.4
+/// Honey block jump factor 0.5 (Block.getJumpFactor default 1.0, honey 0.5F):
+/// the 0.42 jump power becomes 0.21, half of a normal block jump.
+pub const HONEY_JUMP_FACTOR: f64 = 0.5
+/// Cobweb: movement is scaled by (0.25, 0.05, 0.25) and velocity zeroed
+/// (WebBlock.entityInside -> Entity.makeStuckInBlock).
+pub const COBWEB_MULTIPLIER_X: f64 = 0.25
+pub const COBWEB_MULTIPLIER_Y: f64 = 0.05
+pub const COBWEB_MULTIPLIER_Z: f64 = 0.25
+
+// --- fluid pushing ----------------------------------------------------------
+/// Water current push per tick (updateFluidHeightAndDoFluidPushing water
+/// scale 0.014).
+pub const WATER_FLOW_PUSH: f64 = 0.014
+/// Lava current push per tick (updateFluidHeightAndDoFluidPushing lava scale
+/// 0.0023333333333333335 = 0.014 / 6; ultra-warm dimensions use 0.007).
+pub const LAVA_FLOW_PUSH: f64 = 0.0023333333333333335
+
+// --- honey wall slide (HoneyBlock.entityInside) -----------------------------
+/// Top of the honey collision shape (15/16): an entity above block y + 0.9375
+/// (minus HONEY_SLIDE_EPS) is not sliding down the block.
+pub const HONEY_SLIDE_MAX_Y_OFFSET: f64 = 0.9375
+/// Sliding requires a downward velocity of at least 0.08 blocks/tick.
+pub const HONEY_SLIDE_MIN_DOWN_SPEED: f64 = 0.08
+/// Horizontal reach from the honey block centre: 0.4375 + width / 2.
+pub const HONEY_SLIDE_CENTER_REACH: f64 = 0.4375
+/// Slide speed clamp on the y axis (-0.05 blocks/tick).
+pub const HONEY_SLIDE_SPEED: f64 = 0.05
+/// Faster falls (vy below -0.13) keep their horizontal velocity scaled by
+/// (-0.05 / vy) so the slide keeps its direction.
+pub const HONEY_SLIDE_FAST_SPEED: f64 = 0.13
+/// Vanilla epsilon used by the centre-reach comparison.
+pub const HONEY_SLIDE_EPS: f64 = 1.0E-7
+
+// --- elytra (declared model, see movement.blood) ---------------------------
+/// Glide lift acceleration along the horizontal look vector (declared model
+/// constant: not copied from vanilla, which uses a more involved fall-flying
+/// branch; the model keeps level gliding under 2 blocks/tick).
+pub const ELYTRA_LIFT: f64 = 0.04
+/// Glide velocity multiplier per tick (vanilla air drag 0.98).
+pub const ELYTRA_DRAG: f64 = 0.98
+
+// --- riding -----------------------------------------------------------------
+/// Vertical offset added to the vehicle position for its passenger. 0.0 is the
+/// vanilla default Entity.getPassengersRidingOffset; per-vehicle overrides
+/// (e.g. boats) are not modeled here.
+pub const RIDE_OFFSET_Y: f64 = 0.0

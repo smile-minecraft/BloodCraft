@@ -1,0 +1,300 @@
+namespace physics
+
+// Block states are a small u32 vocabulary owned by this module. The numbers
+// are OUR wire encoding, not vanilla block-state registry ids: a real world
+// layer is expected to classify its states into these constants (or hand back
+// a state that carries the shape/properties directly). Only the geometry and
+// property values below claim to mirror vanilla; the ids themselves do not.
+
+/// Air: no collision, no fluid, no effect.
+pub const BLOCK_AIR: u32 = 0u32
+/// Full cube with default friction 0.6 (stone, dirt, planks, ...).
+pub const BLOCK_STONE: u32 = 1u32
+/// Full cube with friction 0.98 (Blocks.ICE).
+pub const BLOCK_ICE: u32 = 2u32
+/// Full cube with friction 0.98 (Blocks.PACKED_ICE).
+pub const BLOCK_PACKED_ICE: u32 = 3u32
+/// Full cube with friction 0.989 (Blocks.BLUE_ICE).
+pub const BLOCK_BLUE_ICE: u32 = 4u32
+/// Full cube with friction 0.8 (Blocks.SLIME_BLOCK).
+pub const BLOCK_SLIME: u32 = 5u32
+/// 14/16 high cube, speed factor 0.4 (Blocks.SOUL_SAND).
+pub const BLOCK_SOUL_SAND: u32 = 6u32
+/// 1/16 inset cube 15/16 high, speed factor 0.4, jump factor 0.5
+/// (Blocks.HONEY_BLOCK; its collision shape is box(1, 0, 1, 15, 15, 15)).
+pub const BLOCK_HONEY: u32 = 7u32
+/// No collision; cobweb slowdown (Blocks.COBWEB, WebBlock).
+pub const BLOCK_COBWEB: u32 = 8u32
+/// Water fluid cell (no collision).
+pub const BLOCK_WATER: u32 = 9u32
+/// Lava fluid cell (no collision).
+pub const BLOCK_LAVA: u32 = 10u32
+/// Bottom half slab, 1/2 block high.
+pub const BLOCK_SLAB_BOTTOM: u32 = 11u32
+/// Top half slab, 1/2 block high at y 0.5..1.
+pub const BLOCK_SLAB_TOP: u32 = 12u32
+/// Double slab: full cube.
+pub const BLOCK_SLAB_DOUBLE: u32 = 13u32
+
+/// Stairs occupy the ids [BLOCK_STAIRS_BASE, BLOCK_STAIRS_BASE + 8):
+///   id = BLOCK_STAIRS_BASE + facing * 2 + half
+/// facing 0 = north (-Z), 1 = east (+X), 2 = south (+Z), 3 = west (-X): the
+/// direction the upper step sits on (straight stairs only; corner shapes are
+/// not encoded).
+/// half 0 = bottom (full lower slab + upper step), 1 = top (upside down:
+/// full upper slab + lower step on the same facing side).
+pub const BLOCK_STAIRS_BASE: u32 = 16u32
+/// Fence ids [BLOCK_FENCE_BASE, BLOCK_FENCE_BASE + 16): the low four bits are
+/// the connection mask, bit0 north, bit1 east, bit2 south, bit3 west.
+pub const BLOCK_FENCE_BASE: u32 = 32u32
+/// Trapdoor ids [BLOCK_TRAPDOOR_BASE, BLOCK_TRAPDOOR_BASE + 6):
+/// 0 = closed bottom, 1 = closed top, 2 = open north, 3 = open east,
+/// 4 = open south, 5 = open west.
+pub const BLOCK_TRAPDOOR_BASE: u32 = 48u32
+
+pub const TRAPDOOR_BOTTOM: u32 = 0u32
+pub const TRAPDOOR_TOP: u32 = 1u32
+pub const TRAPDOOR_OPEN_NORTH: u32 = 2u32
+pub const TRAPDOOR_OPEN_EAST: u32 = 3u32
+pub const TRAPDOOR_OPEN_SOUTH: u32 = 4u32
+pub const TRAPDOOR_OPEN_WEST: u32 = 5u32
+
+/// Fence connection bits.
+pub const FENCE_NORTH: u32 = 1u32
+pub const FENCE_EAST: u32 = 2u32
+pub const FENCE_SOUTH: u32 = 4u32
+pub const FENCE_WEST: u32 = 8u32
+
+/// Stair facing values.
+pub const FACING_NORTH: i32 = 0i32
+pub const FACING_EAST: i32 = 1i32
+pub const FACING_SOUTH: i32 = 2i32
+pub const FACING_WEST: i32 = 3i32
+
+/// One block pixel in block units.
+pub const PIXEL: f64 = 0.0625
+/// Fence collision height: 24/16 = 1.5 blocks (vanilla FenceBlock passes
+/// 24.0F as the collision shape height to makeShapes).
+pub const FENCE_COLLISION_HEIGHT: f64 = 1.5
+/// Soul sand collision height: 14/16 = 0.875 blocks.
+pub const SOUL_SAND_HEIGHT: f64 = 0.875
+/// Honey block horizontal inset from the block cell: 1/16.
+pub const HONEY_INSET: f64 = PIXEL
+/// Honey block collision height: 15/16 = 0.9375 blocks.
+pub const HONEY_HEIGHT: f64 = 15.0 * PIXEL
+/// Fence post and arm width: 4/16 = 0.25 blocks. FenceBlock hands
+/// nodeWidth = extensionWidth = 2.0F to CrossCollisionBlock, and makeShapes
+/// builds 8.0 - nodeWidth .. 8.0 + nodeWidth on the 16-pixel grid, so the
+/// 2.0F value is a HALF width around the 8/16 centre: the shapes span
+/// 6/16..10/16.
+pub const FENCE_WIDTH: f64 = 4.0 * PIXEL
+/// Trapdoor flap thickness: 3/16 (vanilla TrapDoorBlock shapes).
+pub const TRAPDOOR_THICKNESS: f64 = 3.0 * PIXEL
+
+pub fn stairs_state(facing: i32, top: bool) -> u32 {
+    let h = if top { 1u32 } else { 0u32 }
+    BLOCK_STAIRS_BASE + facing.to_u32() * 2u32 + h
+}
+
+pub fn fence_state(mask: u32) -> u32 {
+    BLOCK_FENCE_BASE + (mask & 15u32)
+}
+
+pub fn trapdoor_state(variant: u32) -> u32 {
+    BLOCK_TRAPDOOR_BASE + variant
+}
+
+/// True when the state has any collision shape at all.
+pub fn has_collision(state: u32) -> bool {
+    if state == BLOCK_AIR || state == BLOCK_COBWEB || state == BLOCK_WATER
+        || state == BLOCK_LAVA {
+        return false
+    }
+    if state >= BLOCK_STONE && state <= BLOCK_SLAB_DOUBLE {
+        return true
+    }
+    if state >= BLOCK_STAIRS_BASE && state < BLOCK_FENCE_BASE {
+        return true
+    }
+    if state >= BLOCK_FENCE_BASE && state < BLOCK_TRAPDOOR_BASE {
+        return true
+    }
+    if state >= BLOCK_TRAPDOOR_BASE && state <= BLOCK_TRAPDOOR_BASE + 5u32 {
+        return true
+    }
+    false
+}
+
+pub fn is_water(state: u32) -> bool {
+    state == BLOCK_WATER
+}
+
+pub fn is_lava(state: u32) -> bool {
+    state == BLOCK_LAVA
+}
+
+pub fn is_fluid(state: u32) -> bool {
+    is_water(state) || is_lava(state)
+}
+
+pub fn is_cobweb(state: u32) -> bool {
+    state == BLOCK_COBWEB
+}
+
+/// Block.getFriction: 0.6 by default, ice 0.98, packed ice 0.98,
+/// blue ice 0.989, slime block 0.8.
+pub fn friction(state: u32) -> f64 {
+    if state == BLOCK_ICE || state == BLOCK_PACKED_ICE {
+        return ICE_FRICTION
+    }
+    if state == BLOCK_BLUE_ICE {
+        return BLUE_ICE_FRICTION
+    }
+    if state == BLOCK_SLIME {
+        return SLIME_FRICTION
+    }
+    DEFAULT_FRICTION
+}
+
+/// Block.getSpeedFactor: soul sand and honey block slow horizontal movement
+/// to 0.4; every other state is 1.0.
+pub fn speed_factor(state: u32) -> f64 {
+    if state == BLOCK_SOUL_SAND {
+        return SOUL_SAND_SPEED_FACTOR
+    }
+    if state == BLOCK_HONEY {
+        return HONEY_SPEED_FACTOR
+    }
+    1.0
+}
+
+/// Block.getJumpFactor: default 1.0, honey blocks 0.5 (half jump power).
+pub fn jump_factor(state: u32) -> f64 {
+    if state == BLOCK_HONEY {
+        return HONEY_JUMP_FACTOR
+    }
+    1.0
+}
+
+fn push_box(mut out: Vec<Aabb>, bx: i32, by: i32, bz: i32, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) {
+    let ox = bx.to_f64()
+    let oy = by.to_f64()
+    let oz = bz.to_f64()
+    out.push(move Aabb {
+        min_x: ox + x0,
+        min_y: oy + y0,
+        min_z: oz + z0,
+        max_x: ox + x1,
+        max_y: oy + y1,
+        max_z: oz + z1,
+    })
+}
+
+fn push_full(mut out: Vec<Aabb>, bx: i32, by: i32, bz: i32) {
+    push_box(mut out, bx, by, bz, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+}
+
+/// The collision shape of a block state placed at block coordinates
+/// (bx, by, bz), in world coordinates. Returns an empty vector for states
+/// without collision (air, fluids, cobweb, unknown ids).
+///
+/// Geometry (block units, 1/16 pixel grid):
+///   full cube            [0,0,0,1,1,1]
+///   bottom/top slab      [0,0,0,1,1/2,1] / [0,1/2,0,1,1,1]
+///   stairs               lower-or-upper slab + half-block step on the facing
+///                        side (mirrored in Y for the top half)
+///   fence                post 6..10 x/z, full 1.5 height, plus for each
+///                        connected side a 4/16 wide, 1.5 tall arm reaching
+///                        from the block edge to the post
+///   trapdoor             closed: 3/16 thick at bottom or top; open: 3/16
+///                        thick vertical flap on the hinge side
+///   soul sand            14/16 high cube
+///   honey block          1/16 inset on x/z, 15/16 high
+pub fn collision_boxes(state: u32, bx: i32, by: i32, bz: i32) -> Vec<Aabb> {
+    let out = Vec.new<Aabb>()
+    if state == BLOCK_STONE || state == BLOCK_ICE || state == BLOCK_PACKED_ICE
+        || state == BLOCK_BLUE_ICE || state == BLOCK_SLIME
+        || state == BLOCK_SLAB_DOUBLE {
+        push_full(mut out, bx, by, bz)
+        return out
+    }
+    if state == BLOCK_SOUL_SAND {
+        push_box(mut out, bx, by, bz, 0.0, 0.0, 0.0, 1.0, SOUL_SAND_HEIGHT, 1.0)
+        return out
+    }
+    if state == BLOCK_HONEY {
+        push_box(mut out, bx, by, bz, HONEY_INSET, 0.0, HONEY_INSET, 1.0 - HONEY_INSET, HONEY_HEIGHT, 1.0 - HONEY_INSET)
+        return out
+    }
+    if state == BLOCK_SLAB_BOTTOM {
+        push_box(mut out, bx, by, bz, 0.0, 0.0, 0.0, 1.0, 0.5, 1.0)
+        return out
+    }
+    if state == BLOCK_SLAB_TOP {
+        push_box(mut out, bx, by, bz, 0.0, 0.5, 0.0, 1.0, 1.0, 1.0)
+        return out
+    }
+    if state >= BLOCK_STAIRS_BASE && state < BLOCK_STAIRS_BASE + 8u32 {
+        let offset = state - BLOCK_STAIRS_BASE
+        let facing = (offset / 2u32).to_i32()
+        let top = (offset % 2u32) == 1u32
+        if top {
+            push_box(mut out, bx, by, bz, 0.0, 0.5, 0.0, 1.0, 1.0, 1.0)
+        } else {
+            push_box(mut out, bx, by, bz, 0.0, 0.0, 0.0, 1.0, 0.5, 1.0)
+        }
+        let sy0 = if top { 0.0 } else { 0.5 }
+        let sy1 = if top { 0.5 } else { 1.0 }
+        if facing == FACING_NORTH {
+            push_box(mut out, bx, by, bz, 0.0, sy0, 0.0, 1.0, sy1, 0.5)
+        } else if facing == FACING_EAST {
+            push_box(mut out, bx, by, bz, 0.5, sy0, 0.0, 1.0, sy1, 1.0)
+        } else if facing == FACING_SOUTH {
+            push_box(mut out, bx, by, bz, 0.0, sy0, 0.5, 1.0, sy1, 1.0)
+        } else {
+            push_box(mut out, bx, by, bz, 0.0, sy0, 0.0, 0.5, sy1, 1.0)
+        }
+        return out
+    }
+    if state >= BLOCK_FENCE_BASE && state < BLOCK_FENCE_BASE + 16u32 {
+        let mask = state - BLOCK_FENCE_BASE
+        let h = FENCE_COLLISION_HEIGHT
+        let w = FENCE_WIDTH
+        let lo = (1.0 - w) / 2.0
+        let hi = lo + w
+        // Post: 6..10 / 16 on both horizontal axes, full 1.5 collision height.
+        push_box(mut out, bx, by, bz, lo, 0.0, lo, hi, h, hi)
+        if (mask & FENCE_NORTH) != 0u32 {
+            push_box(mut out, bx, by, bz, lo, 0.0, 0.0, hi, h, lo)
+        }
+        if (mask & FENCE_EAST) != 0u32 {
+            push_box(mut out, bx, by, bz, hi, 0.0, lo, 1.0, h, hi)
+        }
+        if (mask & FENCE_SOUTH) != 0u32 {
+            push_box(mut out, bx, by, bz, lo, 0.0, hi, hi, h, 1.0)
+        }
+        if (mask & FENCE_WEST) != 0u32 {
+            push_box(mut out, bx, by, bz, 0.0, 0.0, lo, lo, h, hi)
+        }
+        return out
+    }
+    if state >= BLOCK_TRAPDOOR_BASE && state <= BLOCK_TRAPDOOR_BASE + 5u32 {
+        let variant = state - BLOCK_TRAPDOOR_BASE
+        let t = TRAPDOOR_THICKNESS
+        if variant == TRAPDOOR_BOTTOM {
+            push_box(mut out, bx, by, bz, 0.0, 0.0, 0.0, 1.0, t, 1.0)
+        } else if variant == TRAPDOOR_TOP {
+            push_box(mut out, bx, by, bz, 0.0, 1.0 - t, 0.0, 1.0, 1.0, 1.0)
+        } else if variant == TRAPDOOR_OPEN_NORTH {
+            push_box(mut out, bx, by, bz, 0.0, 0.0, 0.0, 1.0, 1.0, t)
+        } else if variant == TRAPDOOR_OPEN_EAST {
+            push_box(mut out, bx, by, bz, 1.0 - t, 0.0, 0.0, 1.0, 1.0, 1.0)
+        } else if variant == TRAPDOOR_OPEN_SOUTH {
+            push_box(mut out, bx, by, bz, 0.0, 0.0, 1.0 - t, 1.0, 1.0, 1.0)
+        } else if variant == TRAPDOOR_OPEN_WEST {
+            push_box(mut out, bx, by, bz, 0.0, 0.0, 0.0, t, 1.0, 1.0)
+        }
+        return out
+    }
+    out
+}

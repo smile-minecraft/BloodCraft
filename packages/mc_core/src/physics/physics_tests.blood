@@ -1,0 +1,936 @@
+namespace physics
+
+fn near(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+fn cube(x: f64) -> f64 {
+    x * x * x
+}
+
+fn at(boxes: Vec<Aabb>, i: u64) -> Aabb {
+    let v = boxes.view_of()
+    v[i]
+}
+
+/// Long stone floor at y = 0 (x in -4..4, z in -4..44); its top is y = 1.
+/// It is long enough that the friction tests never reach its far edge.
+fn flat() -> World {
+    let w = World.new()
+    w.fill(-4, 0, -4, 4, 0, 44, BLOCK_STONE)
+    w
+}
+
+/// Two quiet ticks: the first only primes the downward gravity probe (-0.0784)
+/// and the second is clipped by the floor and marks the entity on ground.
+fn settle(mut e: entity.Entity) needs { Terrain } {
+    tick_entity(mut e, MoveInput.none())
+    tick_entity(mut e, MoveInput.none())
+}
+
+fn walk() -> MoveInput {
+    MoveInput { forward: 1.0, strafe: 0.0, jump: false, sneak: false, sprint: false }
+}
+
+fn sneak_walk() -> MoveInput {
+    MoveInput { forward: 1.0, strafe: 0.0, jump: false, sneak: true, sprint: false }
+}
+
+fn sprint_walk() -> MoveInput {
+    MoveInput { forward: 1.0, strafe: 0.0, jump: false, sneak: false, sprint: true }
+}
+
+fn jump_input() -> MoveInput {
+    MoveInput { forward: 0.0, strafe: 0.0, jump: true, sneak: false, sprint: false }
+}
+
+// ---------------------------------------------------------------------------
+// Collision shapes
+// ---------------------------------------------------------------------------
+
+test "full cubes, slabs, soul sand and honey collision boxes" {
+    let full = collision_boxes(BLOCK_STONE, 0, 0, 0)
+    assert full.len() == 1u64
+    let f = at(full, 0u64)
+    assert f.min_x == 0.0 && f.max_x == 1.0
+    assert f.min_y == 0.0 && f.max_y == 1.0
+    assert f.min_z == 0.0 && f.max_z == 1.0
+
+    // Block origin translation: the shape lives at the block, not at 0,0,0.
+    let moved = collision_boxes(BLOCK_STONE, 2, 3, 4)
+    let m = at(moved, 0u64)
+    assert near(m.min_x, 2.0, 1.0E-12) && near(m.max_x, 3.0, 1.0E-12)
+    assert near(m.min_y, 3.0, 1.0E-12) && near(m.max_y, 4.0, 1.0E-12)
+    assert near(m.min_z, 4.0, 1.0E-12) && near(m.max_z, 5.0, 1.0E-12)
+
+    let sb = collision_boxes(BLOCK_SLAB_BOTTOM, 0, 0, 0)
+    assert sb.len() == 1u64
+    let s1 = at(sb, 0u64)
+    assert s1.min_y == 0.0 && s1.max_y == 0.5
+
+    let st = collision_boxes(BLOCK_SLAB_TOP, 0, 0, 0)
+    assert st.len() == 1u64
+    let s2 = at(st, 0u64)
+    assert s2.min_y == 0.5 && s2.max_y == 1.0
+
+    let sd = collision_boxes(BLOCK_SLAB_DOUBLE, 0, 0, 0)
+    assert sd.len() == 1u64
+    let s3 = at(sd, 0u64)
+    assert s3.min_y == 0.0 && s3.max_y == 1.0
+
+    let ss = collision_boxes(BLOCK_SOUL_SAND, 0, 0, 0)
+    assert ss.len() == 1u64
+    let s4 = at(ss, 0u64)
+    assert s4.min_y == 0.0 && near(s4.max_y, 0.875, 1.0E-12)
+
+    // Honey block collision shape is box(1, 0, 1, 15, 15, 15): 1/16 inset on
+    // x/z and 15/16 high.
+    let honey = collision_boxes(BLOCK_HONEY, 0, 0, 0)
+    assert honey.len() == 1u64
+    let h = at(honey, 0u64)
+    assert near(h.min_x, 0.0625, 1.0E-12) && near(h.max_x, 0.9375, 1.0E-12)
+    assert near(h.min_z, 0.0625, 1.0E-12) && near(h.max_z, 0.9375, 1.0E-12)
+    assert h.min_y == 0.0 && near(h.max_y, 0.9375, 1.0E-12)
+
+    // Air, fluids and cobweb have no collision shape at all.
+    assert collision_boxes(BLOCK_AIR, 0, 0, 0).len() == 0u64
+    assert collision_boxes(BLOCK_WATER, 0, 0, 0).len() == 0u64
+    assert collision_boxes(BLOCK_LAVA, 0, 0, 0).len() == 0u64
+    assert collision_boxes(BLOCK_COBWEB, 0, 0, 0).len() == 0u64
+}
+
+test "stairs collision boxes follow facing and half" {
+    // Bottom stair facing east: lower slab + upper step on the +X half.
+    let eb = collision_boxes(stairs_state(FACING_EAST, false), 0, 0, 0)
+    assert eb.len() == 2u64
+    let b0 = at(eb, 0u64)
+    let b1 = at(eb, 1u64)
+    assert b0.min_y == 0.0 && b0.max_y == 0.5
+    assert b1.min_x == 0.5 && b1.max_x == 1.0
+    assert b1.min_y == 0.5 && b1.max_y == 1.0
+    assert b1.min_z == 0.0 && b1.max_z == 1.0
+
+    // Top stair facing east: upper slab + lower step on the same +X half.
+    let et = collision_boxes(stairs_state(FACING_EAST, true), 0, 0, 0)
+    assert et.len() == 2u64
+    let t0 = at(et, 0u64)
+    let t1 = at(et, 1u64)
+    assert t0.min_y == 0.5 && t0.max_y == 1.0
+    assert t1.min_x == 0.5 && t1.max_x == 1.0
+    assert t1.min_y == 0.0 && t1.max_y == 0.5
+
+    let north = collision_boxes(stairs_state(FACING_NORTH, false), 0, 0, 0)
+    let n1 = at(north, 1u64)
+    assert n1.min_z == 0.0 && n1.max_z == 0.5 && n1.min_x == 0.0 && n1.max_x == 1.0
+
+    let south = collision_boxes(stairs_state(FACING_SOUTH, false), 0, 0, 0)
+    let so1 = at(south, 1u64)
+    assert so1.min_z == 0.5 && so1.max_z == 1.0
+
+    let west = collision_boxes(stairs_state(FACING_WEST, false), 0, 0, 0)
+    let w1 = at(west, 1u64)
+    assert w1.min_x == 0.0 && w1.max_x == 0.5
+}
+
+test "fence collision boxes have the 1.5 tall post plus connected arms" {
+    let post = collision_boxes(fence_state(0u32), 0, 0, 0)
+    assert post.len() == 1u64
+    let p = at(post, 0u64)
+    // FenceBlock's nodeWidth 2.0F is a half width around 8/16, so the post
+    // and the arms span 6/16..10/16 (4/16 = 0.25 wide).
+    assert near(p.min_x, 0.375, 1.0E-12) && near(p.max_x, 0.625, 1.0E-12)
+    assert near(p.min_z, 0.375, 1.0E-12) && near(p.max_z, 0.625, 1.0E-12)
+    assert p.min_y == 0.0 && near(p.max_y, 1.5, 1.0E-12)
+
+    let corner = collision_boxes(fence_state(FENCE_NORTH | FENCE_EAST), 0, 0, 0)
+    assert corner.len() == 3u64
+    let north = at(corner, 1u64)
+    assert north.min_z == 0.0 && near(north.max_z, 0.375, 1.0E-12)
+    assert near(north.min_x, 0.375, 1.0E-12) && near(north.max_x, 0.625, 1.0E-12)
+    assert near(north.max_y, 1.5, 1.0E-12)
+    let east = at(corner, 2u64)
+    assert near(east.min_x, 0.625, 1.0E-12) && east.max_x == 1.0
+    assert near(east.min_z, 0.375, 1.0E-12) && near(east.max_z, 0.625, 1.0E-12)
+    assert near(east.max_y, 1.5, 1.0E-12)
+
+    let all = collision_boxes(fence_state(FENCE_NORTH | FENCE_EAST | FENCE_SOUTH | FENCE_WEST), 0, 0, 0)
+    assert all.len() == 5u64
+}
+
+test "trapdoor collision boxes are 3/16 thick in every state" {
+    let bottom = collision_boxes(trapdoor_state(TRAPDOOR_BOTTOM), 0, 0, 0)
+    assert bottom.len() == 1u64
+    let b = at(bottom, 0u64)
+    assert b.min_y == 0.0 && near(b.max_y, 0.1875, 1.0E-12)
+    assert b.max_x == 1.0 && b.max_z == 1.0
+
+    let top = collision_boxes(trapdoor_state(TRAPDOOR_TOP), 0, 0, 0)
+    let t = at(top, 0u64)
+    assert near(t.min_y, 0.8125, 1.0E-12) && t.max_y == 1.0
+
+    let east = collision_boxes(trapdoor_state(TRAPDOOR_OPEN_EAST), 0, 0, 0)
+    let e = at(east, 0u64)
+    assert near(e.min_x, 0.8125, 1.0E-12) && e.max_x == 1.0
+    assert e.min_z == 0.0 && e.max_z == 1.0 && e.max_y == 1.0
+
+    let north = collision_boxes(trapdoor_state(TRAPDOOR_OPEN_NORTH), 0, 0, 0)
+    let n = at(north, 0u64)
+    assert n.min_z == 0.0 && near(n.max_z, 0.1875, 1.0E-12)
+
+    let south = collision_boxes(trapdoor_state(TRAPDOOR_OPEN_SOUTH), 0, 0, 0)
+    let s = at(south, 0u64)
+    assert near(s.min_z, 0.8125, 1.0E-12) && s.max_z == 1.0
+
+    let west = collision_boxes(trapdoor_state(TRAPDOOR_OPEN_WEST), 0, 0, 0)
+    let w = at(west, 0u64)
+    assert w.min_x == 0.0 && near(w.max_x, 0.1875, 1.0E-12)
+}
+
+// ---------------------------------------------------------------------------
+// Block properties
+// ---------------------------------------------------------------------------
+
+test "block friction and speed factors follow the declared constants" {
+    assert friction(BLOCK_STONE) == 0.6
+    assert friction(BLOCK_ICE) == 0.98
+    assert friction(BLOCK_PACKED_ICE) == 0.98
+    assert friction(BLOCK_BLUE_ICE) == 0.989
+    assert friction(BLOCK_SLIME) == 0.8
+    assert friction(BLOCK_SOUL_SAND) == 0.6
+    assert friction(BLOCK_HONEY) == 0.6
+
+    assert speed_factor(BLOCK_STONE) == 1.0
+    assert speed_factor(BLOCK_SOUL_SAND) == 0.4
+    assert speed_factor(BLOCK_HONEY) == 0.4
+
+    assert jump_factor(BLOCK_STONE) == 1.0
+    assert jump_factor(BLOCK_HONEY) == 0.5
+
+    assert has_collision(BLOCK_STONE)
+    assert has_collision(BLOCK_SOUL_SAND)
+    assert has_collision(BLOCK_HONEY)
+    assert has_collision(fence_state(0u32))
+    assert !has_collision(BLOCK_AIR)
+    assert !has_collision(BLOCK_WATER)
+    assert !has_collision(BLOCK_LAVA)
+    assert !has_collision(BLOCK_COBWEB)
+}
+
+// ---------------------------------------------------------------------------
+// Terrain service, memory world, packing, ticker
+// ---------------------------------------------------------------------------
+
+test "memory world answers the Terrain service" {
+    let w = World.new()
+    assert w.block(0, 5, 0) == BLOCK_AIR
+    w.set_block(0, 5, 0, BLOCK_STONE)
+    w.set_block(-1, 5, -1, BLOCK_ICE)
+    assert w.block(0, 5, 0) == BLOCK_STONE
+    assert w.block(-1, 5, -1) == BLOCK_ICE
+    assert w.block(10, 10, 10) == BLOCK_AIR
+    // Packed keys separate negative from positive coordinates.
+    assert pack_pos(-1, 5, -1) != pack_pos(1, 5, 1)
+    assert pack_pos(-1, -1, -1) != pack_pos(0, 0, 0)
+    w.set_flow(0, 6, 0, Flow.new(0.5, -0.25))
+    let still = w.flow(3, 3, 3)
+    assert still.x == 0.0 && still.z == 0.0
+    provide { Terrain.Memory(move w) } {
+        assert Terrain.block(0, 5, 0) == BLOCK_STONE
+        assert Terrain.block(-1, 5, -1) == BLOCK_ICE
+        assert Terrain.block(10, 10, 10) == BLOCK_AIR
+        let f = Terrain.flow(0, 6, 0)
+        assert near(f.x, 0.5, 1.0E-12) && near(f.z, -0.25, 1.0E-12)
+        let s = Terrain.flow(3, 3, 3)
+        assert s.x == 0.0 && s.z == 0.0
+    }
+    let w2 = World.new()
+    w2.fill(-1, 0, -1, 1, 1, 1, BLOCK_STONE)
+    assert w2.block(0, 0, 0) == BLOCK_STONE
+    assert w2.block(1, 1, 1) == BLOCK_STONE
+    assert w2.block(2, 0, 0) == BLOCK_AIR
+    assert w2.block(0, 2, 0) == BLOCK_AIR
+}
+
+test "stepper converts milliseconds into 20 TPS ticks with remainder" {
+    assert TICKS_PER_SECOND * TICK_MILLIS == 1000u64
+    assert near(TICK_SECONDS, 0.05, 1.0E-15)
+    let s = Stepper.new()
+    assert s.pending_ms() == 0u64
+    assert s.advance(0u64) == 0u64
+    assert s.advance(49u64) == 0u64
+    assert s.pending_ms() == 49u64
+    assert s.advance(1u64) == 1u64
+    assert s.pending_ms() == 0u64
+    assert s.advance(100u64) == 2u64
+    assert s.advance(125u64) == 2u64
+    assert s.pending_ms() == 25u64
+    assert s.advance(25u64) == 1u64
+    assert s.pending_ms() == 0u64
+    assert s.total_ticks() == 6u64
+    // 1000 ms is 20 ticks; the spiral guard caps one advance at 10.
+    assert s.advance(1000u64) == MAX_TICKS_PER_ADVANCE
+    assert s.pending_ms() == 0u64
+    assert s.total_ticks() == 6u64 + MAX_TICKS_PER_ADVANCE
+}
+
+// ---------------------------------------------------------------------------
+// Gravity, drag, jump
+// ---------------------------------------------------------------------------
+
+test "air gravity and vertical drag match the vanilla recurrence" {
+    let w = World.new()
+    provide { Terrain.Memory(move w) } {
+        let e = player(0.5, 10.0, 0.5)
+        tick_entity(mut e, MoveInput.none())
+        // Gravity is applied at the end of the tick, so the first tick has no
+        // displacement yet and ends at v = (0 - 0.08) * 0.98 = -0.0784.
+        assert near(e.y, 10.0, 1.0E-12)
+        assert near(e.vy, -0.0784, 1.0E-12)
+        tick_entity(mut e, MoveInput.none())
+        assert near(e.y, 10.0 - 0.0784, 1.0E-12)
+        assert near(e.vy, (-0.0784 - GRAVITY) * AIR_VERTICAL_DRAG, 1.0E-12)
+        let n = 0u64
+        while n < 1200u64 {
+            tick_entity(mut e, MoveInput.none())
+            n = n + 1u64
+        }
+        // Fixed point of v = (v - 0.08) * 0.98 is -3.92 blocks/tick;
+        // after 1200 ticks the 0.98^n residual is below 1e-9.
+        assert near(e.vy, -3.92, 1.0E-6)
+    }
+}
+
+test "jump impulse reaches the vanilla 1.2522 block apex" {
+    let w = flat()
+    provide { Terrain.Memory(move w) } {
+        let e = player(0.5, 1.0, 0.5)
+        settle(mut e)
+        assert e.on_ground
+        assert near(e.y, 1.0, 1.0E-12)
+        assert near(e.vy, -0.0784, 1.0E-12)
+
+        tick_entity(mut e, jump_input())
+        // Jump velocity 0.42 replaces the probe; the first tick rises 0.42.
+        assert near(e.y, 1.42, 1.0E-12)
+        assert !e.on_ground
+        assert near(e.vy, (0.42 - GRAVITY) * AIR_VERTICAL_DRAG, 1.0E-12)
+
+        let apex = e.y
+        let n = 0u64
+        while n < 60u64 {
+            tick_entity(mut e, MoveInput.none())
+            if e.y > apex {
+                apex = e.y
+            }
+            n = n + 1u64
+        }
+        // Vanilla discrete jump apex: sum of 0.42, 0.3332, 0.248136, ...
+        assert near(apex - 1.0, 1.252203340253716, 1.0E-6)
+        assert e.on_ground
+        assert near(e.y, 1.0, 1.0E-9)
+    }
+}
+
+test "sprint jump adds the 0.2 forward boost along yaw" {
+    let w = flat()
+    provide { Terrain.Memory(move w) } {
+        let e = player(0.5, 1.0, 0.5)
+        settle(mut e)
+        let inp = MoveInput { forward: 1.0, strafe: 0.0, jump: true, sneak: false, sprint: true }
+        tick_entity(mut e, inp)
+        // Ground acceleration: walk speed 0.1 * sprint 1.3 * 0.16277137 / (0.6*0.91)^3.
+        let drag = DEFAULT_FRICTION * AIR_HORIZONTAL_DRAG
+        let accel = WALK_SPEED * SPRINT_SPEED_FACTOR * GROUND_ACCEL_CONSTANT / cube(drag)
+        let expected = SPRINT_JUMP_BOOST + accel
+        assert near(e.z - 0.5, expected, 1.0E-6)
+        assert near(e.vz, expected * drag, 1.0E-6)
+        assert near(e.vy, (JUMP_VELOCITY - GRAVITY) * AIR_VERTICAL_DRAG, 1.0E-12)
+    }
+}
+
+test "ground friction sets acceleration and top speed; ice is slippery" {
+    let w = flat()
+    provide { Terrain.Memory(move w) } {
+        let e = player(0.5, 1.0, 0.5)
+        settle(mut e)
+        let drag = DEFAULT_FRICTION * AIR_HORIZONTAL_DRAG
+        let accel = WALK_SPEED * GROUND_ACCEL_CONSTANT / cube(drag)
+        tick_entity(mut e, walk())
+        assert near(e.z - 0.5, accel, 1.0E-9)
+        assert near(e.vz, accel * drag, 1.0E-9)
+
+        // Walk sixty ticks; the per-tick displacement converges to accel / (1 - drag).
+        let terminal = accel / (1.0 - drag)
+        let last = 0.0
+        let n = 0u64
+        while n < 60u64 {
+            let before = e.z
+            tick_entity(mut e, walk())
+            last = e.z - before
+            n = n + 1u64
+        }
+        assert near(last, terminal, 1.0E-6)
+        assert near(terminal, 0.22026431718061676, 1.0E-6)
+
+        // Sprinting multiplies the movement speed by 1.3.
+        let s = player(0.5, 1.0, 0.5)
+        settle(mut s)
+        let sprint_terminal = 0.0
+        let k = 0u64
+        while k < 80u64 {
+            let before = s.z
+            tick_entity(mut s, sprint_walk())
+            sprint_terminal = s.z - before
+            k = k + 1u64
+        }
+        assert near(sprint_terminal / terminal, SPRINT_SPEED_FACTOR, 1.0E-4)
+    }
+
+    // Ice: friction 0.98 gives a much smaller acceleration while keeping
+    // top speed near the default (0.1 * 0.16277137 / (0.98 * 0.91)^3).
+    let wi = World.new()
+    wi.fill(-3, 0, -3, 3, 0, 3, BLOCK_ICE)
+    provide { Terrain.Memory(move wi) } {
+        let ice = player(0.5, 1.0, 0.5)
+        settle(mut ice)
+        let ice_drag = ICE_FRICTION * AIR_HORIZONTAL_DRAG
+        let ice_accel = WALK_SPEED * GROUND_ACCEL_CONSTANT / cube(ice_drag)
+        tick_entity(mut ice, walk())
+        assert near(ice.z - 0.5, ice_accel, 1.0E-9)
+        assert ice_accel < 0.25 * WALK_SPEED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sneaking
+// ---------------------------------------------------------------------------
+
+test "sneaking multiplies horizontal speed by 0.3" {
+    let w = flat()
+    provide { Terrain.Memory(move w) } {
+        let e = player(0.5, 1.0, 0.5)
+        settle(mut e)
+        let drag = DEFAULT_FRICTION * AIR_HORIZONTAL_DRAG
+        let accel = WALK_SPEED * SNEAK_SPEED_FACTOR * GROUND_ACCEL_CONSTANT / cube(drag)
+        tick_entity(mut e, sneak_walk())
+        assert near(e.z - 0.5, accel, 1.0E-9)
+        let last = 0.0
+        let n = 0u64
+        while n < 60u64 {
+            let before = e.z
+            tick_entity(mut e, sneak_walk())
+            last = e.z - before
+            n = n + 1u64
+        }
+        let terminal = accel / (1.0 - drag)
+        assert near(last, terminal, 1.0E-6)
+        assert near(terminal, 0.3 * 0.22026431718061676, 1.0E-6)
+    }
+}
+
+test "sneaking stops the player at the block edge" {
+    let w = World.new()
+    // Platform: solid only for z <= 0 (blocks span z -2..1, the edge is z = 1).
+    w.fill(-2, 0, -2, 2, 0, 0, BLOCK_STONE)
+    provide { Terrain.Memory(move w) } {
+        let e = player(0.5, 1.0, 0.5)
+        settle(mut e)
+        let n = 0u64
+        while n < 100u64 {
+            tick_entity(mut e, sneak_walk())
+            n = n + 1u64
+        }
+        // Box min_z = z - 0.3 keeps support while strictly inside the block:
+        // the sneaking entity hangs over the edge up to z = 1.3 and no further.
+        assert e.z > 1.0
+        assert e.z <= 1.3 + 1.0E-9
+        assert e.z >= 1.2
+        assert e.on_ground
+        assert near(e.y, 1.0, 1.0E-9)
+    }
+}
+
+test "walking off the same edge without sneaking falls" {
+    let w = World.new()
+    w.fill(-2, 0, -2, 2, 0, 0, BLOCK_STONE)
+    provide { Terrain.Memory(move w) } {
+        let e = player(0.5, 1.0, 0.5)
+        settle(mut e)
+        let n = 0u64
+        while n < 40u64 {
+            tick_entity(mut e, walk())
+            n = n + 1u64
+        }
+        assert e.z > 2.0
+        assert e.y < 0.9
+        assert !e.on_ground
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step height (slab, stair, full block)
+// ---------------------------------------------------------------------------
+
+test "a bottom slab is climbed as a step" {
+    let w = flat()
+    w.set_block(0, 1, 1, BLOCK_SLAB_BOTTOM)
+    provide { Terrain.Memory(move w) } {
+        let e = player(0.5, 1.0, 0.5)
+        settle(mut e)
+        let saw_slab = false
+        let n = 0u64
+        while n < 30u64 {
+            tick_entity(mut e, walk())
+            if near(e.y, 1.5, 1.0E-9) {
+                saw_slab = true
+            }
+            n = n + 1u64
+        }
+        assert saw_slab
+    }
+}
+
+test "a full block is taller than maxUpStep and blocks the walk" {
+    let w = flat()
+    w.set_block(0, 1, 1, BLOCK_STONE)
+    provide { Terrain.Memory(move w) } {
+        let e = player(0.5, 1.0, 0.5)
+        settle(mut e)
+        let n = 0u64
+        while n < 30u64 {
+            tick_entity(mut e, walk())
+            n = n + 1u64
+        }
+        // The box stops with max_z = 1.0, i.e. centre z = 0.7.
+        assert e.z <= 0.7 + 1.0E-9
+        assert near(e.y, 1.0, 1.0E-9)
+        assert e.on_ground
+    }
+}
+
+test "stairs are climbed in half-block steps" {
+    let w = flat()
+    // Stair at y = 1 facing south (+Z): base 0.5 high everywhere, upper step
+    // 1.0 high on the +Z half. Sitting on the floor it reaches y 1.5 / 2.0.
+    w.set_block(0, 1, 1, stairs_state(FACING_SOUTH, false))
+    provide { Terrain.Memory(move w) } {
+        let e = player(0.5, 1.0, 0.5)
+        settle(mut e)
+        let saw_lower = false
+        let saw_upper = false
+        let n = 0u64
+        while n < 40u64 {
+            tick_entity(mut e, walk())
+            if near(e.y, 1.5, 1.0E-9) {
+                saw_lower = true
+            }
+            if near(e.y, 2.0, 1.0E-9) {
+                saw_upper = true
+            }
+            n = n + 1u64
+        }
+        assert saw_lower
+        assert saw_upper
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fluids
+// ---------------------------------------------------------------------------
+
+test "water applies 0.8 drag, 0.08/16 fluid gravity and the 0.014 current" {
+    let w = World.new()
+    w.fill(-2, 0, -2, 2, 3, 2, BLOCK_WATER)
+    w.set_flow(0, 1, 0, Flow.new(0.5, 0.0))
+    provide { Terrain.Memory(move w) } {
+        let e = player(0.5, 1.0, 0.5)
+        tick_entity(mut e, MoveInput.none())
+        assert e.in_water
+        assert !e.in_lava
+        // Push 0.5 * 0.014 is added before the move; afterwards x/z drag by
+        // 0.8, y drags by 0.8, and then the fluid gravity 0.08 / 16 = 0.005 is
+        // subtracted from y (LivingEntity.getFluidFallingAdjustedMovement).
+        assert near(e.x - 0.5, 0.5 * WATER_FLOW_PUSH, 1.0E-12)
+        assert near(e.vx, 0.5 * WATER_FLOW_PUSH * WATER_DRAG, 1.0E-12)
+        assert near(e.vy, 0.0 - FLUID_FALL_GRAVITY, 1.0E-12)
+        assert near(e.y, 1.0, 1.0E-12)
+
+        // Fluid input acceleration is 0.02. Sprinting uses 0.9 horizontal drag,
+        // keeps the 0.8 vertical drag and skips the fluid gravity term.
+        let swimmer = player(0.5, 1.0, 0.5)
+        tick_entity(mut swimmer, sprint_walk())
+        assert near(swimmer.z - 0.5, FLUID_ACCEL, 1.0E-12)
+        assert near(swimmer.vz, FLUID_ACCEL * WATER_SPRINT_DRAG, 1.0E-12)
+        assert near(swimmer.x - 0.5, 0.5 * WATER_FLOW_PUSH, 1.0E-12)
+        assert near(swimmer.vx, 0.5 * WATER_FLOW_PUSH * WATER_SPRINT_DRAG, 1.0E-12)
+        assert near(swimmer.vy, 0.0, 1.0E-12)
+
+        // Jumping in water adds jumpInLiquid's 0.04 on y.
+        let jumper = player(0.5, 1.0, 0.5)
+        tick_entity(mut jumper, jump_input())
+        assert near(jumper.y - 1.0, FLUID_SWIM_UP, 1.0E-12)
+        assert near(jumper.vy, FLUID_SWIM_UP * WATER_VERTICAL_DRAG - FLUID_FALL_GRAVITY, 1.0E-12)
+    }
+}
+
+test "lava takes the deep branch: 0.5 on every axis then -0.02 gravity" {
+    let w = World.new()
+    w.fill(-2, 0, -2, 2, 3, 2, BLOCK_LAVA)
+    w.set_flow(0, 1, 0, Flow.new(0.0, 1.0))
+    provide { Terrain.Memory(move w) } {
+        // A still entity fully inside a lava cell: deep-lava sub-branch, so
+        // x/z/y all scale by 0.5, then vanilla's add(0, -gravity / 4, 0) =
+        // -0.08 / 4 = -0.02. First tick: 0 * 0.5 - 0.02 = -0.02.
+        let e = player(0.5, 1.0, 0.5)
+        tick_entity(mut e, MoveInput.none())
+        assert e.in_lava
+        assert !e.in_water
+        assert near(e.z - 0.5, LAVA_FLOW_PUSH, 1.0E-12)
+        assert near(e.vz, LAVA_FLOW_PUSH * LAVA_DRAG, 1.0E-12)
+        assert near(e.vy, -0.02, 1.0E-12)
+        // Second tick: (-0.02 * 0.5) - 0.02 = -0.03.
+        tick_entity(mut e, MoveInput.none())
+        assert near(e.vy, -0.03, 1.0E-12)
+
+        let sinker = player(0.5, 1.0, 0.5)
+        sinker.vy = 0.2
+        tick_entity(mut sinker, MoveInput.none())
+        assert near(sinker.y, 1.2, 1.0E-12)
+        assert near(sinker.vy, 0.2 * LAVA_DRAG - LAVA_GRAVITY, 1.0E-12)
+
+        // jumpInLiquid still adds 0.04 on y before the move and the drag:
+        // (0 + 0.04) * 0.5 - 0.02 = 0.0.
+        let jumper = player(0.5, 1.0, 0.5)
+        tick_entity(mut jumper, jump_input())
+        assert near(jumper.y - 1.0, FLUID_SWIM_UP, 1.0E-12)
+        assert near(jumper.vy, FLUID_SWIM_UP * LAVA_DRAG - LAVA_GRAVITY, 1.0E-12)
+
+        // Sprinting keeps the -0.02: vanilla only skips the liquid gravity for
+        // no-gravity entities, and the water-only helper is not used in lava.
+        let sprinter = player(0.5, 1.0, 0.5)
+        tick_entity(mut sprinter, sprint_walk())
+        assert near(sprinter.vy, 0.0 - LAVA_GRAVITY, 1.0E-12)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cobweb, soul sand, honey
+// ---------------------------------------------------------------------------
+
+test "cobweb scales movement by 0.25/0.05/0.25 and drops velocity" {
+    let w = World.new()
+    w.set_block(0, 1, 0, BLOCK_COBWEB)
+    provide { Terrain.Memory(move w) } {
+        let e = player(0.5, 1.0, 0.5)
+        e.vx = 1.0
+        e.vy = -1.0
+        e.vz = 0.5
+        tick_entity(mut e, MoveInput.none())
+        assert e.in_cobweb
+        assert near(e.x - 0.5, 1.0 * COBWEB_MULTIPLIER_X, 1.0E-12)
+        assert near(e.y - 1.0, -1.0 * COBWEB_MULTIPLIER_Y, 1.0E-12)
+        assert near(e.z - 0.5, 0.5 * COBWEB_MULTIPLIER_Z, 1.0E-12)
+        // Velocity is dropped on entry; gravity rebuilds the downward probe.
+        assert near(e.vx, 0.0, 1.0E-12)
+        assert near(e.vz, 0.0, 1.0E-12)
+        assert near(e.vy, (0.0 - GRAVITY) * AIR_VERTICAL_DRAG, 1.0E-12)
+
+        // Next tick only the rebuilt probe moves, scaled by 0.05.
+        let before = e.y
+        tick_entity(mut e, MoveInput.none())
+        assert near(before - e.y, GRAVITY * AIR_VERTICAL_DRAG * COBWEB_MULTIPLIER_Y, 1.0E-12)
+    }
+}
+
+test "soul sand slows movement to 0.4 and honey halves the jump" {
+    let ws = World.new()
+    ws.fill(-3, 0, -3, 3, 0, 3, BLOCK_SOUL_SAND)
+    provide { Terrain.Memory(move ws) } {
+        let e = player(0.5, 1.0, 0.5)
+        let n = 0u64
+        while n < 20u64 {
+            tick_entity(mut e, MoveInput.none())
+            n = n + 1u64
+        }
+        // Soul sand collision height is 14/16: the entity rests at y = 0.875.
+        assert near(e.y, 0.875, 1.0E-9)
+        assert e.on_ground
+        tick_entity(mut e, walk())
+        let accel = WALK_SPEED * SOUL_SAND_SPEED_FACTOR * GROUND_ACCEL_CONSTANT
+            / cube(DEFAULT_FRICTION * AIR_HORIZONTAL_DRAG)
+        assert near(e.z - 0.5, accel, 1.0E-6)
+    }
+
+    let wh = World.new()
+    wh.fill(-3, 0, -3, 3, 0, 3, BLOCK_HONEY)
+    provide { Terrain.Memory(move wh) } {
+        let h = player(0.5, 1.0, 0.5)
+        settle(mut h)
+        assert h.on_ground
+        // Honey collision shape is 15/16 high: the entity rests at y = 0.9375.
+        assert near(h.y, 0.9375, 1.0E-9)
+        let inp = MoveInput { forward: 1.0, strafe: 0.0, jump: true, sneak: false, sprint: false }
+        tick_entity(mut h, inp)
+        // Jump factor 0.5: the 0.42 jump power becomes 0.21, half of a normal
+        // block's first-tick rise.
+        assert near(h.y - 0.9375, JUMP_VELOCITY * HONEY_JUMP_FACTOR, 1.0E-12)
+        assert near(h.vy, (JUMP_VELOCITY * HONEY_JUMP_FACTOR - GRAVITY) * AIR_VERTICAL_DRAG, 1.0E-12)
+        let accel = WALK_SPEED * HONEY_SPEED_FACTOR * GROUND_ACCEL_CONSTANT
+            / cube(DEFAULT_FRICTION * AIR_HORIZONTAL_DRAG)
+        assert near(h.z - 0.5, accel, 1.0E-6)
+    }
+}
+
+test "honey jump velocity is half a normal block jump" {
+    let ws = World.new()
+    ws.fill(-2, 0, -2, 2, 0, 2, BLOCK_STONE)
+    provide { Terrain.Memory(move ws) } {
+        let s = player(0.5, 1.0, 0.5)
+        settle(mut s)
+        assert near(s.y, 1.0, 1.0E-12)
+        tick_entity(mut s, jump_input())
+        // Normal block: the first tick rises the full 0.42 jump power.
+        assert near(s.y - 1.0, JUMP_VELOCITY, 1.0E-12)
+    }
+
+    let wh = World.new()
+    wh.fill(-2, 0, -2, 2, 0, 2, BLOCK_HONEY)
+    provide { Terrain.Memory(move wh) } {
+        let h = player(0.5, 0.9375, 0.5)
+        settle(mut h)
+        assert near(h.y, 0.9375, 1.0E-12)
+        tick_entity(mut h, jump_input())
+        // Honey: jump factor 0.5 halves the jump power, so the 0.21 rise is
+        // exactly half of the 0.42 rise on stone.
+        assert near(HONEY_JUMP_FACTOR, 0.5, 1.0E-12)
+        assert near(h.y - 0.9375, JUMP_VELOCITY * 0.5, 1.0E-12)
+        assert near((h.y - 0.9375) * 2.0, JUMP_VELOCITY, 1.0E-12)
+    }
+}
+
+test "falling beside a honey wall slides at -0.05 clamped velocity" {
+    let w = World.new()
+    // Honey wall: the x = 1 column for cells y 0..6, z -1..1.
+    w.fill(1, 0, -1, 1, 6, 1, BLOCK_HONEY)
+    provide { Terrain.Memory(move w) } {
+        // Honey collision starts at x = 1.0625, so a 0.6 wide box touching the
+        // wall sits at x = 0.7625: 0.7375 from the block centre, the vanilla
+        // reach 0.4375 + width / 2.
+        let e = player(0.7625, 3.0, 0.5)
+        e.vy = -0.5
+        e.vz = 0.2
+        tick_entity(mut e, MoveInput.none())
+        assert near(e.y, 2.5, 1.0E-12)
+        // Fall speed -0.5 is below -0.13: horizontal velocity scales by
+        // -0.05 / -0.5 = 0.1, then the end-of-tick drag applies.
+        assert near(e.vz, 0.2 * 0.1 * AIR_HORIZONTAL_DRAG, 1.0E-12)
+        // Slide clamp -0.05, then the usual end-of-tick gravity and drag.
+        assert near(e.vy, (0.0 - HONEY_SLIDE_SPEED - GRAVITY) * AIR_VERTICAL_DRAG, 1.0E-12)
+
+        // The next tick probes at -0.1274, above -0.13, so the clamp repeats
+        // without rescaling the horizontal velocity.
+        let vz_after = e.vz * AIR_HORIZONTAL_DRAG
+        tick_entity(mut e, MoveInput.none())
+        assert near(e.vy, (0.0 - HONEY_SLIDE_SPEED - GRAVITY) * AIR_VERTICAL_DRAG, 1.0E-12)
+        assert near(e.vz, vz_after, 1.0E-12)
+
+        // The same fall one block away from the honey does not slide.
+        let free = player(0.5, 3.0, 0.5)
+        free.vy = -0.5
+        tick_entity(mut free, MoveInput.none())
+        assert near(free.y, 2.5, 1.0E-12)
+        assert near(free.vy, (0.0 - 0.5 - GRAVITY) * AIR_VERTICAL_DRAG, 1.0E-12)
+    }
+}
+
+test "sneaking uses the 1.5 high crouching box" {
+    let tall = player(0.5, 1.0, 0.5)
+    assert near(Aabb.height(entity_box(tall)), 1.8, 1.0E-12)
+    let crouched = player(0.5, 1.0, 0.5)
+    crouched.sneaking = true
+    assert near(Aabb.height(entity_box(crouched)), SNEAK_HEIGHT, 1.0E-12)
+    assert near(SNEAK_WIDTH, 0.6, 1.0E-12)
+    assert near(SNEAK_HEIGHT, 1.5, 1.0E-12)
+    assert near(SNEAK_EYE_HEIGHT, 1.27, 1.0E-12)
+
+    // Corridor: floor top y = 1.0, top-slab ceiling with its underside at
+    // y = 2.5 from z = 2 on, leaving exactly 1.5 blocks of headroom.
+    let w = World.new()
+    w.fill(-2, 0, -2, 2, 0, 9, BLOCK_STONE)
+    w.fill(-2, 2, 2, 2, 2, 9, BLOCK_SLAB_TOP)
+    provide { Terrain.Memory(move w) } {
+        let standing = player(0.5, 1.0, 0.5)
+        settle(mut standing)
+        let n = 0u64
+        while n < 80u64 {
+            tick_entity(mut standing, walk())
+            n = n + 1u64
+        }
+        // Standing 1.8 high: the head hits the 2.5 ceiling and the walk stops
+        // with the box front at z = 2.0.
+        assert near(standing.z, 1.7, 1.0E-9)
+        assert standing.z < 2.0
+
+        let sneaking = player(0.5, 1.0, 0.5)
+        settle(mut sneaking)
+        let m = 0u64
+        while m < 80u64 {
+            tick_entity(mut sneaking, sneak_walk())
+            m = m + 1u64
+        }
+        // Sneaking 1.5 high fits under the slab and walks straight through.
+        assert sneaking.z > 2.5
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Elytra
+// ---------------------------------------------------------------------------
+
+test "elytra glide model handles level, dive and climb pitches" {
+    let w = World.new()
+    provide { Terrain.Memory(move w) } {
+        let level = player(0.5, 10.0, 0.5)
+        level.fall_flying = true
+        level.pitch = 0.0
+        tick_entity(mut level, MoveInput.none())
+        // cos^2(0) = 1: no gravity term, lift 0.04 straight ahead (+Z at yaw 0).
+        assert near(level.z - 0.5, ELYTRA_LIFT, 1.0E-12)
+        assert near(level.y, 10.0, 1.0E-12)
+        assert near(level.vz, ELYTRA_LIFT * ELYTRA_DRAG, 1.0E-12)
+        assert near(level.vy, 0.0, 1.0E-12)
+        assert level.fall_flying
+
+        let dive = player(0.5, 10.0, 0.5)
+        dive.fall_flying = true
+        dive.pitch = 90.0
+        tick_entity(mut dive, MoveInput.none())
+        // cos^2(90deg) ~ 0: full gravity, no lift.
+        assert near(dive.y - 10.0, -GRAVITY, 1.0E-12)
+        assert near(dive.vy, -GRAVITY * ELYTRA_DRAG, 1.0E-12)
+        assert dive.fall_flying
+
+        let climb = player(0.5, 10.0, 0.5)
+        climb.fall_flying = true
+        climb.pitch = -45.0
+        tick_entity(mut climb, MoveInput.none())
+        // cos^2(45deg) = 0.5: gravity -0.04, plus 0.02 lift along the upward
+        // look vector (y = sin 45deg).
+        let expected_dy = -GRAVITY * 0.5 + std.f64.sin(45.0 * DEG_TO_RAD) * ELYTRA_LIFT * 0.5
+        assert near(climb.y - 10.0, expected_dy, 1.0E-12)
+        assert dive.y < climb.y
+        assert climb.y < level.y
+    }
+}
+
+test "gliding stops on a wall or on landing" {
+    let w = World.new()
+    // Wall at z = 1 in front of a glider whose box already touches z = 1.0.
+    w.set_block(0, 10, 1, BLOCK_STONE)
+    // Floor under the landing spot.
+    w.set_block(0, 0, 0, BLOCK_STONE)
+    provide { Terrain.Memory(move w) } {
+        let wall = player(0.5, 10.0, 0.7)
+        wall.fall_flying = true
+        wall.pitch = 0.0
+        tick_entity(mut wall, MoveInput.none())
+        assert near(wall.z, 0.7, 1.0E-12)
+        assert !wall.fall_flying
+
+        let lander = player(0.5, 1.0, 0.5)
+        lander.fall_flying = true
+        lander.pitch = 90.0
+        tick_entity(mut lander, MoveInput.none())
+        assert lander.on_ground
+        assert near(lander.y, 1.0, 1.0E-12)
+        assert !lander.fall_flying
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Riding
+// ---------------------------------------------------------------------------
+
+test "a passenger follows its vehicle and drops its own momentum" {
+    let w = World.new()
+    provide { Terrain.Memory(move w) } {
+        let vehicle = player(5.0, 64.0, 5.0)
+        vehicle.on_ground = true
+        let passenger = player(0.0, 0.0, 0.0)
+        passenger.vx = 0.7
+        passenger.vy = 0.3
+        passenger.vz = -0.2
+        passenger.fall_flying = true
+        tick_passenger(mut passenger, vehicle)
+        assert near(passenger.x, 5.0, 1.0E-12)
+        assert near(passenger.y, 64.0 + RIDE_OFFSET_Y, 1.0E-12)
+        assert near(passenger.z, 5.0, 1.0E-12)
+        assert near(passenger.vx, 0.0, 1.0E-12)
+        assert near(passenger.vy, 0.0, 1.0E-12)
+        assert near(passenger.vz, 0.0, 1.0E-12)
+        assert passenger.on_ground
+        assert !passenger.fall_flying
+    }
+}
+
+test "riding a moving vehicle through the store follows the live slot" {
+    let w = flat()
+    let store = entity.EntityStore.new()
+    let car_id = store.spawn(player(0.5, 1.0, 0.5))
+    let rider_id = store.spawn(player(0.0, 0.0, 0.0))
+    provide { Terrain.Memory(move w) } {
+        // Attach the passenger and settle both entities.
+        let rider = store.snapshot(rider_id)
+        if rider is .Some(r) {
+            r.riding(car_id)
+            assert store.update(rider_id, r)
+        } else {
+            assert false
+        }
+        let car0 = store.snapshot(car_id)
+        if car0 is .Some(c) {
+            tick_entity(mut c, MoveInput.none())
+            tick_entity(mut c, MoveInput.none())
+            assert store.update(car_id, c)
+        } else {
+            assert false
+        }
+        // Drive the vehicle forward for ten ticks.
+        let car1 = store.snapshot(car_id)
+        if car1 is .Some(c) {
+            let n = 0u64
+            while n < 10u64 {
+                tick_entity(mut c, walk())
+                n = n + 1u64
+            }
+            assert store.update(car_id, c)
+        } else {
+            assert false
+        }
+        let car_now = store.snapshot(car_id)
+        let rider_now = store.snapshot(rider_id)
+        if car_now is .Some(c) {
+            if rider_now is .Some(r) {
+                let target = store.ride_target(r)
+                if target is .Some(v) {
+                    let vehicle = store.snapshot(v)
+                    if vehicle is .Some(vc) {
+                        tick_passenger(mut r, vc)
+                        assert near(r.x, c.x, 1.0E-12)
+                        assert near(r.z, c.z, 1.0E-12)
+                        assert near(r.y, c.y + RIDE_OFFSET_Y, 1.0E-12)
+                        assert c.z > 0.5
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}

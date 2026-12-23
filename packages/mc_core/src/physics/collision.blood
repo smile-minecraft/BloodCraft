@@ -1,0 +1,348 @@
+namespace physics
+
+/// Vanilla block-scan inflation (1.0E-7): a box touching a block boundary
+/// still includes the block on the far side when swept.
+pub const SCAN_EPS: f64 = 1.0E-7
+
+/// Result of resolving one movement delta against block collision shapes.
+@derive(Copy)
+pub struct MoveDelta {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// The delta was clipped on that axis (shape in the way).
+    pub hit_x: bool
+    pub hit_y: bool
+    pub hit_z: bool
+    /// The movement was lifted onto a step (maxUpStep) instead of stopped.
+    pub stepped_up: bool
+    /// Ground contact at the end of this movement (clipped downward move).
+    pub on_ground: bool
+}
+
+fn floor_to_i32(v: f64) -> i32 {
+    std.f64.floor(v).to_i32()
+}
+
+/// Collision shapes of every block a box may touch while moving by the delta.
+/// The scan range is the swept box inflated by SCAN_EPS, matching vanilla
+/// Level.getBlockCollisions's floor(min - 1e-7) .. floor(max + 1e-7).
+fn collect_shapes(box: Aabb, dx: f64, dy: f64, dz: f64) -> Vec<Aabb> needs { Terrain } {
+    let swept = box.expand(dx, dy, dz)
+    let x0 = floor_to_i32(swept.min_x - SCAN_EPS)
+    let x1 = floor_to_i32(swept.max_x + SCAN_EPS)
+    let y0 = floor_to_i32(swept.min_y - SCAN_EPS)
+    let y1 = floor_to_i32(swept.max_y + SCAN_EPS)
+    let z0 = floor_to_i32(swept.min_z - SCAN_EPS)
+    let z1 = floor_to_i32(swept.max_z + SCAN_EPS)
+    let out = Vec.new<Aabb>()
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                let state = Terrain.block(bx, by, bz)
+                if has_collision(state) {
+                    let boxes = collision_boxes(state, bx, by, bz)
+                    let view = boxes.view_of()
+                    let i = 0u64
+                    while i < boxes.len() {
+                        let shape = view[i]
+                        out.push(shape)
+                        i = i + 1u64
+                    }
+                }
+                bz = bz + 1i32
+            }
+            by = by + 1i32
+        }
+        bx = bx + 1i32
+    }
+    out
+}
+
+/// Vanilla Shapes.collide for the Y axis: the largest displacement not
+/// exceeding dy that keeps the box out of every shape overlapping in X/Z.
+fn clip_y(box: Aabb, dy: f64, shapes: Vec<Aabb>) -> f64 {
+    if dy == 0.0 {
+        return 0.0
+    }
+    let d = dy
+    let view = shapes.view_of()
+    let i = 0u64
+    while i < shapes.len() {
+        let s = view[i]
+        if box.max_x > s.min_x && box.min_x < s.max_x && box.max_z > s.min_z
+            && box.min_z < s.max_z {
+            if dy > 0.0 {
+                if s.max_y > box.min_y {
+                    let limit = s.min_y - box.max_y
+                    if limit < d {
+                        d = limit
+                    }
+                }
+            } else {
+                if s.min_y < box.max_y {
+                    let limit = s.max_y - box.min_y
+                    if limit > d {
+                        d = limit
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if dy > 0.0 {
+        if d < 0.0 {
+            0.0
+        } else {
+            d
+        }
+    } else {
+        if d > 0.0 {
+            0.0
+        } else {
+            d
+        }
+    }
+}
+
+fn clip_x(box: Aabb, dx: f64, shapes: Vec<Aabb>) -> f64 {
+    if dx == 0.0 {
+        return 0.0
+    }
+    let d = dx
+    let view = shapes.view_of()
+    let i = 0u64
+    while i < shapes.len() {
+        let s = view[i]
+        if box.max_y > s.min_y && box.min_y < s.max_y && box.max_z > s.min_z
+            && box.min_z < s.max_z {
+            if dx > 0.0 {
+                if s.max_x > box.min_x {
+                    let limit = s.min_x - box.max_x
+                    if limit < d {
+                        d = limit
+                    }
+                }
+            } else {
+                if s.min_x < box.max_x {
+                    let limit = s.max_x - box.min_x
+                    if limit > d {
+                        d = limit
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if dx > 0.0 {
+        if d < 0.0 {
+            0.0
+        } else {
+            d
+        }
+    } else {
+        if d > 0.0 {
+            0.0
+        } else {
+            d
+        }
+    }
+}
+
+fn clip_z(box: Aabb, dz: f64, shapes: Vec<Aabb>) -> f64 {
+    if dz == 0.0 {
+        return 0.0
+    }
+    let d = dz
+    let view = shapes.view_of()
+    let i = 0u64
+    while i < shapes.len() {
+        let s = view[i]
+        if box.max_x > s.min_x && box.min_x < s.max_x && box.max_y > s.min_y
+            && box.min_y < s.max_y {
+            if dz > 0.0 {
+                if s.max_z > box.min_z {
+                    let limit = s.min_z - box.max_z
+                    if limit < d {
+                        d = limit
+                    }
+                }
+            } else {
+                if s.min_z < box.max_z {
+                    let limit = s.max_z - box.min_z
+                    if limit > d {
+                        d = limit
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if dz > 0.0 {
+        if d < 0.0 {
+            0.0
+        } else {
+            d
+        }
+    } else {
+        if d > 0.0 {
+            0.0
+        } else {
+            d
+        }
+    }
+}
+
+/// Resolve a movement delta with vanilla's axis order: Y first, then X on the
+/// box already shifted in Y, then Z on the box shifted in X and Y. This is
+/// the ordering of Entity.collideBoundingBox / Shapes.collide.
+pub fn collide_axes(box: Aabb, dx: f64, dy: f64, dz: f64) -> Vec3 needs { Terrain } {
+    let shapes = collect_shapes(box, dx, dy, dz)
+    let cy = clip_y(box, dy, shapes)
+    let after_y = box.offset(0.0, cy, 0.0)
+    let cx = clip_x(after_y, dx, shapes)
+    let after_x = after_y.offset(cx, 0.0, 0.0)
+    let cz = clip_z(after_x, dz, shapes)
+    Vec3.new(cx, cy, cz)
+}
+
+/// Full Entity.collide: axis clipping plus the maxUpStep logic.
+///
+/// When the entity is on ground (or was moving down and got clipped) and the
+/// direct move is blocked horizontally, vanilla retries the move lifted by
+/// step_height, picks whichever horizontal progress is larger (stepped vs
+/// flat), then drops the box back down onto the surface.
+pub fn collide_movement(box: Aabb, dx: f64, dy: f64, dz: f64, step_height: f64, on_ground: bool) -> MoveDelta needs { Terrain } {
+    let actual = collide_axes(box, dx, dy, dz)
+    let rx = actual.x
+    let ry = actual.y
+    let rz = actual.z
+    let stepped = false
+    let hit_y = std.f64.abs(actual.y - dy) > SCAN_EPS
+    let groundish = on_ground || (hit_y && dy < 0.0)
+    if step_height > 0.0 && groundish
+        && (std.f64.abs(actual.x - dx) > SCAN_EPS || std.f64.abs(actual.z - dz) > SCAN_EPS) {
+        let step_up = collide_axes(box, dx, step_height, dz)
+        let lifted = box.offset(0.0, step_up.y, 0.0)
+        let forward = collide_axes(lifted, dx, 0.0, dz)
+        let flat = collide_axes(box, dx, 0.0, dz)
+        let horiz = forward
+        if flat.horizontal_length_sqr() > forward.horizontal_length_sqr() {
+            horiz = flat
+        }
+        if horiz.horizontal_length_sqr() > actual.horizontal_length_sqr() {
+            let down_dy = 0.0 - step_up.y + dy
+            let drop_box = box.offset(horiz.x, step_up.y, horiz.z)
+            let down = collide_axes(drop_box, 0.0, down_dy, 0.0)
+            rx = horiz.x
+            ry = step_up.y + down.y
+            rz = horiz.z
+            stepped = true
+        }
+    }
+    let hit_x = std.f64.abs(rx - dx) > SCAN_EPS
+    let hit_z = std.f64.abs(rz - dz) > SCAN_EPS
+    let final_hit_y = std.f64.abs(ry - dy) > SCAN_EPS
+    let landed = dy < 0.0 && ry - dy > SCAN_EPS
+    MoveDelta {
+        x: rx,
+        y: ry,
+        z: rz,
+        hit_x: hit_x,
+        hit_y: final_hit_y,
+        hit_z: hit_z,
+        stepped_up: stepped,
+        on_ground: landed,
+    }
+}
+
+/// True when the box touches any block collision shape (no movement).
+/// This is the check vanilla's noCollision(entity, aabb) performs for the
+/// sneak edge guard.
+pub fn box_has_collision(box: Aabb) -> bool needs { Terrain } {
+    let shapes = collect_shapes(box, 0.0, 0.0, 0.0)
+    let view = shapes.view_of()
+    let i = 0u64
+    while i < shapes.len() {
+        let s = view[i]
+        if box.intersects(s) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Player.maybeBackOffFromEdge: while sneaking on the ground (and not gliding),
+/// shrink the horizontal move in SNEAK_EDGE_STEP (0.05) steps until the box
+/// moved down by maxUpStep still touches a block, so the player cannot walk
+/// off a ledge. X, then Z, then the combined XZ move are checked in that order.
+pub fn back_off_from_edge(box: Aabb, dx: f64, dz: f64, max_up_step: f64) -> Vec3 needs { Terrain } {
+    let x = dx
+    let z = dz
+    while x != 0.0 && !box_has_collision(box.offset(x, 0.0 - max_up_step, 0.0)) {
+        if x < SNEAK_EDGE_STEP && x >= 0.0 - SNEAK_EDGE_STEP {
+            x = 0.0
+        } else if x > 0.0 {
+            x = x - SNEAK_EDGE_STEP
+        } else {
+            x = x + SNEAK_EDGE_STEP
+        }
+    }
+    while z != 0.0 && !box_has_collision(box.offset(0.0, 0.0 - max_up_step, z)) {
+        if z < SNEAK_EDGE_STEP && z >= 0.0 - SNEAK_EDGE_STEP {
+            z = 0.0
+        } else if z > 0.0 {
+            z = z - SNEAK_EDGE_STEP
+        } else {
+            z = z + SNEAK_EDGE_STEP
+        }
+    }
+    while x != 0.0 && z != 0.0 && !box_has_collision(box.offset(x, 0.0 - max_up_step, z)) {
+        if x < SNEAK_EDGE_STEP && x >= 0.0 - SNEAK_EDGE_STEP {
+            x = 0.0
+        } else if x > 0.0 {
+            x = x - SNEAK_EDGE_STEP
+        } else {
+            x = x + SNEAK_EDGE_STEP
+        }
+        if z < SNEAK_EDGE_STEP && z >= 0.0 - SNEAK_EDGE_STEP {
+            z = 0.0
+        } else if z > 0.0 {
+            z = z - SNEAK_EDGE_STEP
+        } else {
+            z = z + SNEAK_EDGE_STEP
+        }
+    }
+    Vec3.new(x, 0.0, z)
+}
+
+/// True when any block cell overlapping the box (inset by SCAN_EPS like
+/// Entity.checkInsideBlocks) carries the given predicate state class.
+pub fn box_contains_state(box: Aabb, state: u32) -> bool needs { Terrain } {
+    let x0 = floor_to_i32(box.min_x + SCAN_EPS)
+    let x1 = floor_to_i32(box.max_x - SCAN_EPS)
+    let y0 = floor_to_i32(box.min_y + SCAN_EPS)
+    let y1 = floor_to_i32(box.max_y - SCAN_EPS)
+    let z0 = floor_to_i32(box.min_z + SCAN_EPS)
+    let z1 = floor_to_i32(box.max_z - SCAN_EPS)
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                if Terrain.block(bx, by, bz) == state {
+                    return true
+                }
+                bz = bz + 1i32
+            }
+            by = by + 1i32
+        }
+        bx = bx + 1i32
+    }
+    false
+}

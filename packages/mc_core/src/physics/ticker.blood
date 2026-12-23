@@ -1,0 +1,43 @@
+namespace physics
+
+/// Spiral-of-death guard: Stepper.advance produces at most this many whole
+/// ticks in one call and drops any further backlog. This is an
+/// implementation limit, not a vanilla constant.
+pub const MAX_TICKS_PER_ADVANCE: u64 = 10u64
+
+/// Fixed-step 20 TPS clock: elapsed real milliseconds in, whole 50 ms ticks
+/// out, remainder carried to the next call.
+pub struct Stepper {
+    accumulator_ms: u64,
+    total_ticks: u64,
+}
+
+pub fn Stepper.new() -> Stepper {
+    Stepper { accumulator_ms: 0u64, total_ticks: 0u64 }
+}
+
+/// Milliseconds not yet consumed by a whole tick.
+pub fn Stepper.pending_ms(s: Stepper) -> u64 {
+    s.accumulator_ms
+}
+
+/// Whole ticks produced since the stepper was created.
+pub fn Stepper.total_ticks(s: Stepper) -> u64 {
+    s.total_ticks
+}
+
+/// Add elapsed milliseconds and report how many whole ticks are due now.
+pub fn Stepper.advance(mut s: Stepper, elapsed_ms: u64) -> u64 {
+    s.accumulator_ms = s.accumulator_ms + elapsed_ms
+    let due = s.accumulator_ms / TICK_MILLIS
+    if due > MAX_TICKS_PER_ADVANCE {
+        // Drop the backlog rather than spiral; the caller already ran the
+        // maximum it is allowed to in one go.
+        s.accumulator_ms = 0u64
+        s.total_ticks = s.total_ticks + MAX_TICKS_PER_ADVANCE
+        return MAX_TICKS_PER_ADVANCE
+    }
+    s.accumulator_ms = s.accumulator_ms % TICK_MILLIS
+    s.total_ticks = s.total_ticks + due
+    due
+}
