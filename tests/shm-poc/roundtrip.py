@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""Phase 0 acceptance: Blood and an independent Python process, 100,000 rounds.
+"""Cross-process acceptance: Blood and an independent Python process, 100,000 rounds.
 
-Run by 'make shm-roundtrip'. Shapes of the run:
+Run by 'make shm-roundtrip'. The run has three participants:
 
-    token                      -> random per run, shared by both processes
-    peer.py --token <token>    -> the other process, maps the same segment
-    mcbot --shm-roundtrip T    -> creates the channel, pushes one observation
-                                  per round, waits for the peer's answer,
-                                  checks the sequence and payload, repeats
-    negative.py                -> header-tampering cases, in this process
+    mcbot --shm-roundtrip <token>   creates the channel, pushes one
+                                    McObservationFrame per round, waits for the
+                                    answer, checks every answer word
+    peer.py --token <token>         the other process: verifies every
+                                    observation word, writes the answer
+    negative.run(library)           header tampering, dead-owner reclaim and
+                                    concurrent create cases, in this process
 
-This script is a harness, not a participant: it never touches a counter. It
-asserts that both processes agree on the token, the round count and the ring
-sizes, that both exited 0, that the segment is gone afterwards, and it reports
-the memory numbers it measured. Anything it could not verify is printed as such
-rather than counted as a pass.
+This script is a harness, not a participant: it never touches a ring or a
+counter. It asserts that both processes agree on the token, the round count
+and the ring sizes, that both exited 0, that the segment is gone afterwards,
+and it reports the numbers it measured. Anything it could not verify is
+printed as such rather than counted as a pass.
 """
 
 from __future__ import annotations
@@ -42,10 +43,7 @@ SAMPLE_INTERVAL_S = 0.05
 
 
 def resolve_mcbot(explicit: str | None) -> pathlib.Path:
-    if explicit:
-        path = pathlib.Path(explicit)
-    else:
-        path = shm.find_checkout() / "build" / "bin" / "mcbot"
+    path = pathlib.Path(explicit) if explicit else shm.find_checkout() / "build" / "bin" / "mcbot"
     if not path.is_file():
         raise SystemExit(f"roundtrip: mcbot binary not found at {path}; run 'make build'")
     return path
@@ -61,12 +59,11 @@ def rss_kib(pid: int) -> int | None:
     return int(text) if text.isdigit() else None
 
 
-def kv(line: str) -> dict[str, str]:
-    found = KV_PATTERN.findall(line)
-    return {key: value for key, value in found}
+def kv(line: str) -> dict:
+    return {key: value for key, value in KV_PATTERN.findall(line)}
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mcbot", default=None)
     parser.add_argument("--count", type=int, default=100000)
@@ -81,11 +78,8 @@ def main(argv: list[str] | None = None) -> int:
     token = secrets.randbits(63) | 1
     print(f"roundtrip: mcbot={mcbot} token={token} count={args.count}")
 
-    failures: list[str] = []
-    mcbot_output = ""
-    peer_output = ""
-    rss_samples: list[int] = []
-
+    failures: list = []
+    rss_samples: list = []
     peer = subprocess.Popen(
         [
             sys.executable,
@@ -109,7 +103,6 @@ def main(argv: list[str] | None = None) -> int:
         stderr=subprocess.STDOUT,
         text=True,
     )
-
     started = time.monotonic()
     try:
         while blood.poll() is None or peer.poll() is None:
@@ -136,7 +129,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"roundtrip: mcbot> {line}")
     for line in peer_output.strip().splitlines():
         print(f"roundtrip: peer>  {line}")
-
     if blood.returncode != 0:
         failures.append(f"mcbot exited {blood.returncode}")
     if peer.returncode != 0:
@@ -152,7 +144,6 @@ def main(argv: list[str] | None = None) -> int:
         )
     if peer_match is None:
         failures.append("peer did not report a completed round trip")
-
     if blood_match and peer_match:
         blood_token, blood_rounds, blood_slots = (int(value) for value in blood_match.groups())
         peer_token, peer_count, peer_obs, peer_act = (int(value) for value in peer_match.groups())
@@ -162,48 +153,43 @@ def main(argv: list[str] | None = None) -> int:
             failures.append(f"round count mismatch: expected={args.count} mcbot={blood_rounds} peer={peer_count}")
         if blood_slots != peer_obs or blood_slots != peer_act:
             failures.append(f"ring size mismatch: mcbot={blood_slots} peer obs={peer_obs} act={peer_act}")
-        peer_fields = kv(peer_output)
+        fields = kv(peer_output)
         print(
             "roundtrip: peer numbers: elapsed_ms={} rate_per_s={} peak_rss_start={} peak_rss_end={}"
-            " numpy={} segment_cleaned={}".format(
-                peer_fields.get("elapsed_ms", "?"),
-                peer_fields.get("rate_per_s", "?"),
-                peer_fields.get("peak_rss_start", "?"),
-                peer_fields.get("peak_rss_end", "?"),
-                peer_fields.get("numpy", "?"),
-                peer_fields.get("segment_cleaned", "?"),
+            " torn_reads={} segment_cleaned={}".format(
+                fields.get("elapsed_ms", "?"),
+                fields.get("rate_per_s", "?"),
+                fields.get("peak_rss_start", "?"),
+                fields.get("peak_rss_end", "?"),
+                fields.get("torn_reads", "?"),
+                fields.get("segment_cleaned", "?"),
             )
         )
-        if peer_fields.get("segment_cleaned") != "yes":
+        if fields.get("torn_reads") != "0":
+            failures.append("the peer reported a torn read")
+        if fields.get("segment_cleaned") != "yes":
             failures.append("the peer did not observe the segment being cleaned up")
-        # The peer's own peak RSS must not grow across the run: it allocates
-        # nothing per round, so a growing peak means something kept allocating.
         try:
-            start_peak = int(peer_fields["peak_rss_start"])
-            end_peak = int(peer_fields["peak_rss_end"])
-            growth = end_peak - start_peak
+            growth = int(fields["peak_rss_end"]) - int(fields["peak_rss_start"])
             print(f"roundtrip: peer peak RSS growth over {args.count} rounds: {growth} bytes")
             if growth > 4 * 1024 * 1024:
                 failures.append(f"peer peak RSS grew by {growth} bytes during the round trip")
         except (KeyError, ValueError):
             failures.append("the peer did not report its peak RSS")
-
     if rss_samples:
-        print(
-            f"roundtrip: mcbot RSS samples (KiB, n={len(rss_samples)}):"
-            f" min={min(rss_samples)} max={max(rss_samples)}"
-        )
-        if max(rss_samples) - min(rss_samples) > 4 * 1024:
-            failures.append(f"mcbot resident memory grew by {max(rss_samples) - min(rss_samples)} KiB")
+        spread = (max(rss_samples) - min(rss_samples)) * 1024
+        print(f"roundtrip: mcbot RSS samples (n={len(rss_samples)}): min_kib={min(rss_samples)} max_kib={max(rss_samples)}")
+        if spread > 4 * 1024 * 1024:
+            failures.append(f"mcbot resident memory grew by {spread} bytes")
     else:
         print("roundtrip: mcbot RSS could not be sampled (ps unavailable in this environment)")
 
-    leftover = int(library.mcbot_shm_open(token))
+    leftover = library.open(token)
     if leftover != 0:
-        library.mcbot_shm_destroy(leftover)
+        library.destroy(leftover)
         failures.append("the shared memory segment survived the round trip")
     else:
-        last = int(library.mcbot_shm_last_error())
+        last = library.last_error()
         print(f"roundtrip: segment after the run: {shm.code_name(last)}")
         if last != shm.NO_SEGMENT:
             failures.append(f"unexpected open result after the run: {shm.code_name(last)}")

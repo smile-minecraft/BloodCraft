@@ -117,23 +117,29 @@ on the descriptor, so everything is inspected through the mapping.
   `memory_order_acquire`-loads that head before touching the payload and advances
   its tail with a `memory_order_release` store.
 - Python has no atomics and arm64 is weakly ordered, so the Python peer never
-  loads or stores a counter itself. It calls `mcbot_shm_ready`/`wait`/`next`/
-  `consume`/`reserve`/`commit`, which do the acquire and release in C on the same
+  loads or stores a counter itself. It calls `mcbot_shm_consume_ready`,
+  `mcbot_shm_wait`, `mcbot_shm_consume_address`, `mcbot_shm_consume_release`,
+  `mcbot_shm_produce_reserve`, `mcbot_shm_produce_put` and
+  `mcbot_shm_produce_commit`, which do the acquire and release in C on the same
   counters, and touches only payload words, through the address those calls
   return. The body stays zero-copy; the barriers stay in C. An aligned 64-bit
   load or store is single-copy atomic on arm64 and x86-64, and the call boundary
   is the compiler barrier on both sides of it.
 - Not covered: more than one producer or consumer per direction, crash atomicity
-  (a peer that dies mid-write leaves what it wrote), liveness (the header carries
-  no heartbeat, so "the peer is gone" is always a caller timeout), durability
-  across reboot, and trust in a third process that maps the segment and ignores
-  the protocol.
+  (a peer that dies mid-write leaves what it wrote), peer liveness (the header
+  carries the core's own heartbeat, but nothing in it proves the peer is alive:
+  an unanswered tick is a caller timeout and the core falls back to its safe
+  default action), durability across reboot, and trust in a third process that
+  maps the segment and ignores the protocol.
 
 ### The header is untrusted input
 
 A peer can rewrite the header, so ffi-thin validates the geometry once at
 create/open and caches it in the per-process handle; the hot path never reads
-capacity, offsets or the segment size from shared memory again. The head and
+capacity, offsets or the segment size from shared memory again. The validator
+reloads the published magic after it has read the geometry and hands the values
+it verified back to its caller, and the rings are built from that copy, so a
+header rewritten between validation and attach cannot move a ring. The head and
 tail counters are still read from shared memory on every access, so they are
 validated as untrusted input: `head < tail`, or more words in flight than the
 cached capacity, is `MCBOT_SHM_CORRUPT` rather than an index. That is why a zeroed
@@ -143,18 +149,63 @@ the end of its ring. `tests/shm-poc/negative.py` and
 outside the protocol, with a canary word in the neighbouring ring to prove it was
 not touched.
 
+### The frames, and the tick when the peer is late
+
+Both frames are fixed-size structs of 64-bit words, so no single field can tear:
+`McObservationFrame` (152 words: sequence and tick, own position, velocity,
+view, health, hunger, flags and dimension, 8 entity slots, Top-K 8 cluster
+slots, `goal_dims`, `goal_hash` and a 16-dimension `goal_embedding`) and
+`McActionFrame` (16 words: forward and strafe, yaw and pitch delta, an 8-bit
+button mask, the action code, flags, hotbar slot and an optional target). Every
+word has a `MCBOT_SHM_OBS_WORD_*` / `MCBOT_SHM_ACT_WORD_*` index and a
+`mcbot_shm_observation_offset` / `mcbot_shm_action_offset` accessor, so neither
+side hard-codes an offset; the field tables in the header are the contract.
+
+`mc_core.write_observation` stamps an observation with the sequence and the
+core's monotonic clock (`mcbot_shm_monotonic_ms`, CLOCK_MONOTONIC) and zeroes
+all six reserved words; the tick is the clock, never the sequence, so a policy
+can subtract two observations' ticks for elapsed time and a heartbeat_ms and
+policy_ms are readings of the same clock.
+
+`mc_core.core_tick` is the per-tick protocol: heartbeat the tick, publish one
+observation, then wait up to the caller's millisecond timeout for an answer
+carrying the same sequence. The timeout is one deadline taken once when the
+answer phase starts: every re-wait after a stale answer spends only the time
+that is left of it, so no number of stale answers, and never a full timeout
+each, can stretch a tick past the timeout it was given. An answer for another sequence is dropped and
+counted in `control.stale_count`; no answer at all is counted in
+`control.default_count` and the core takes the safe default action
+(`ACTION_NONE`, `ACTION_FLAG_SAFE_DEFAULT`, no movement, no look delta, no
+buttons held) instead of inventing one. The heartbeat keeps advancing through
+both cases, so a late policy costs a tick of policy, never the channel's
+liveness.
+
 ### Bounded waits and cleanup
 
 Every wait takes a millisecond timeout (`nanosleep` polling) and returns 0 when it
-expires, so nothing spins without a limit. A missing peer is `NO_SEGMENT`, and a
+expires, so nothing spins without a limit. A POSIX shm object may be reported
+rounded up to a whole page (macOS does that), so every path that reads a size
+from `fstat` - open, the create-time reclaim probe and the owner probe behind
+destroy - accepts at most `mcbot_shm_max_object_bytes()`, the geometry cap
+rounded to one page, and `open` still validates the geometry the header claims
+against the mapping. A missing peer is `NO_SEGMENT`, and a
 creator that has created the name but not yet published its header is
 `NOT_PUBLISHED`; the peer retries both until its attach timeout.
 `create` never replaces a segment whose recorded creator is still alive
 (`BUSY`), so use `mcbot_shm_process_token` or a random token per run. A creator
 that died before recording its pid needs an explicit `mcbot_shm_unlink`. A wrong magic,
 ABI version or size is an immediate, explicit code. The creator unlinks on
-destroy, and create() clears a stale segment left by an aborted run before
-mapping a fresh one.
+destroy.
+
+`create` never clears a segment because it looks stale. When the name already
+exists it reads `owner_pid` out of the mapped header and reclaims the segment
+only if that pid is a valid pid (`1..INT32_MAX`) and `kill(pid, 0)` reports it
+gone; the claim is a compare-and-swap from the dead pid to 0, so of N creators
+racing on one abandoned segment exactly one wins the swap and the rest get
+`BUSY`. A pid of 0 or a negative or out-of-range value is never signalled and
+never reclaimed: it counts as live, `create` returns `BUSY`, and the segment
+needs an explicit `mcbot_shm_unlink`. The winner unlinks the claimed name and
+retries `shm_open(O_CREAT|O_EXCL)`, so the segment it publishes is its own.
 
 ### Python: do not reach for multiprocessing.shared_memory
 
@@ -171,6 +222,11 @@ Some agent sandboxes refuse `shm_open` with `EPERM`. That is a limit of the
 sandbox, not of macOS or Blood: do not replace the backing with a regular file to
 get a green run. The gates then fail with the returned code (`IO`, -9) and the
 rest is reported as unverified outside the sandbox.
+
+On Linux, `shm_open` and `shm_unlink` live in `librt` before glibc 2.34, so any
+link that includes `ffi-thin` needs `-lrt` there. The Makefile sets `SHM_LIBS`
+to `-lrt` on Linux for the shared library and the AddressSanitizer driver; a
+Blood binary built on an older glibc needs the same flag on its final link.
 
 ## Testing
 

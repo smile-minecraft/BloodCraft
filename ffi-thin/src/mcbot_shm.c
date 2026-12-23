@@ -1,30 +1,13 @@
 /*
- * mcbot_shm: the whole implementation of ffi-thin/include/mcbot_shm.h.
+ * mcbot_shm: the versioned shared-memory channel described in mcbot_shm.h.
  *
- * Only POSIX symbols are used (shm_open, shm_unlink, ftruncate, fstat, mmap,
- * munmap, close, clock_gettime, nanosleep) and the handle table is static, so
- * this file allocates nothing and cannot leak. Every access to shared state
- * goes through the C11 atomics documented in the header.
- *
- * Trust model, since the segment is shared with another process:
- *   - the capacities, payload offsets and segment size are validated once at
- *     create()/open() and then cached in the per-process handle. The hot path
- *     never reads them from shared memory again, so a peer rewriting the
- *     header cannot make a slot index run past the end of the ring.
- *   - the head and tail counters are untrusted input on every access: a pair
- *     that is inconsistent (head < tail, or more words in flight than the
- *     cached capacity) is refused with MCBOT_SHM_CORRUPT instead of being
- *     turned into an index, so a corrupted counter can neither wrap the
- *     arithmetic nor divide by zero.
- *   - the magic word is the only field checked atomically on every access; it
- *     is what create() publishes last, so a peer that maps the segment too
- *     early sees 0 and is told MCBOT_SHM_NOT_PUBLISHED rather than garbage.
+ * This file holds the layout, the two SPSC rings, the sequence-locked control
+ * block, and the OS calls behind them. It knows nothing about packets,
+ * sessions, goals or gameplay: every decision about what a frame means
+ * belongs to the Blood side (or, for the policy, to the Python peer).
  */
 
-#if defined(__linux__)
-#define _POSIX_C_SOURCE 200809L
-#endif
-
+#include "mcbot.h"
 #include "mcbot_shm.h"
 
 #include <errno.h>
@@ -37,803 +20,1193 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Handles live in this fixed table; a handle is an index into it, never a
- * pointer, so nothing about this process's memory layout crosses a process. */
-#define MCBOT_SHM_MAX_CHANNELS 32
-/* macOS limits shared-memory names to 31 bytes including the leading slash. */
-#define MCBOT_SHM_NAME_BYTES 32
-/* Counters and payloads start on 64-byte lines. */
-#define MCBOT_SHM_LINE_BYTES 64
+/* Handles are slots 1..MCBOT_SHM_MAX_HANDLES in this process's table. */
+#define MCBOT_SHM_MAX_HANDLES 8
 
-#define MCBOT_SHM_ALIGN_UP(value, align_) \
-    ((((uint64_t)(value) + ((uint64_t)(align_) - 1u)) / (uint64_t)(align_)) * (uint64_t)(align_))
+/* create() retries when another process wins the name while we are claiming
+ * a stale segment; it never loops without a limit. */
+#define MCBOT_SHM_CREATE_TRIES 8
 
-/* The worst case segment is exactly MCBOT_SHM_MAX_SEGMENT_BYTES: header plus
- * two full rings, with the act ring aligned to a 64-byte line. */
-_Static_assert(MCBOT_SHM_ALIGN_UP((uint64_t)MCBOT_SHM_HEADER_BYTES +
-                                      (uint64_t)MCBOT_SHM_MAX_SLOTS * (uint64_t)sizeof(uint64_t),
-                                  (uint64_t)MCBOT_SHM_LINE_BYTES) +
-                       (uint64_t)MCBOT_SHM_MAX_SLOTS * (uint64_t)sizeof(uint64_t) ==
-                   (uint64_t)MCBOT_SHM_MAX_SEGMENT_BYTES,
-               "MCBOT_SHM_MAX_SEGMENT_BYTES must be the geometry of two full rings");
+/* A sequence-lock reader retries at most this many times before giving up. */
+#define MCBOT_SHM_SEQLOCK_TRIES 4096u
 
-struct mcbot_shm_handle {
-    int32_t live;
-    int32_t owner;        /* 1 when this handle created the segment */
-    int32_t obs_producer; /* 1 for the creator, 0 for the peer */
-    int32_t fd;
-    uint64_t token;
-    uint64_t segment_bytes;
-    uint64_t obs_slots; /* cached at create/open, never re-read */
-    uint64_t act_slots; /* cached at create/open, never re-read */
-    uint64_t obs_offset;
-    uint64_t act_offset;
-    void *base;
-};
+/* wait() sleeps between samples, backing off up to the cap. */
+#define MCBOT_SHM_POLL_US 200u
+#define MCBOT_SHM_POLL_MAX_US 20000u
 
-/* One ring as this handle sees it: the two counters it may touch, the payload
- * it may address and whether it produces or consumes them. */
 struct mcbot_shm_ring {
     _Atomic uint64_t *head;
     _Atomic uint64_t *tail;
     uint8_t *payload;
     uint64_t capacity;
-    int32_t producer;
+    uint64_t slot_bytes;
+    uint32_t words;
+    int32_t producer; /* 1 when this handle is the ring's producer */
 };
 
-static struct mcbot_shm_handle mcbot_channels[MCBOT_SHM_MAX_CHANNELS];
-static uint64_t mcbot_live_channels;
-static int32_t mcbot_last_error = MCBOT_SHM_OK;
+struct mcbot_shm_handle {
+    int32_t live;
+    int32_t creator;
+    int32_t fd;
+    uint64_t token;
+    uint64_t segment_bytes;
+    uint8_t *base;
+    struct mcbot_shm_channel *header;
+    struct mcbot_shm_ring obs;
+    struct mcbot_shm_ring act;
+    int32_t reserving;       /* ring with a reserved slot, or -1 */
+    uint64_t reserved_index; /* absolute slot index of that reservation */
+    int32_t control_open;    /* a control-block update is open */
+};
 
-/* --- geometry and names ---------------------------------------------------- */
+static struct mcbot_shm_handle g_handles[MCBOT_SHM_MAX_HANDLES];
+static int32_t g_last_error = MCBOT_SHM_OK;
 
-static uint64_t align_up(uint64_t value, uint64_t align) {
-    return (value + (align - 1u)) & ~(align - 1u);
+static int32_t fail(int32_t code) {
+    g_last_error = code;
+    return code;
 }
 
-static uint64_t act_offset_for(uint64_t obs_slots) {
-    return align_up((uint64_t)MCBOT_SHM_HEADER_BYTES + obs_slots * (uint64_t)sizeof(uint64_t),
-                    (uint64_t)MCBOT_SHM_LINE_BYTES);
+int32_t mcbot_shm_last_error(void) {
+    return g_last_error;
 }
 
-static uint64_t segment_bytes_for(uint64_t obs_slots, uint64_t act_slots) {
-    return act_offset_for(obs_slots) + act_slots * (uint64_t)sizeof(uint64_t);
+/* ---- small helpers -------------------------------------------------------- */
+
+/* Only a positive int32 pid may be handed to kill(): kill(-n, 0) addresses a
+ * process group and kill(0, 0) our own. Anything else in the shared header is
+ * a corrupted or hostile value and must stay un-signalled. */
+static int32_t mcbot_shm_pid_is_valid(uint32_t pid) {
+    return pid != 0u && pid <= (uint32_t)INT32_MAX;
 }
 
-/* macOS reports a shared-memory object rounded up to whole pages, Linux reports
- * the exact size, so a valid object is anywhere in [bytes, round_to_page(bytes)]. */
-static uint64_t round_to_page(uint64_t bytes) {
-    long page = sysconf(_SC_PAGESIZE);
-    return page > 0 ? align_up(bytes, (uint64_t)page) : bytes;
+/* A pid whose process may still run counts as alive; only ESRCH proves a
+ * process is gone. EPERM means it exists and belongs to someone else. */
+static int32_t mcbot_shm_pid_alive(uint32_t pid) {
+    if (!mcbot_shm_pid_is_valid(pid)) {
+        return 1;
+    }
+    if (kill((pid_t)pid, 0) == 0) {
+        return 1;
+    }
+    return errno != ESRCH;
 }
 
-/* The name depends on the token only, so the creator and the peer compute the
- * same object name without exchanging a pid or a file path. */
-static int32_t name_for(uint64_t token, char *out, size_t capacity) {
-    int written = snprintf(out, capacity, "/mcb2_%016llx", (unsigned long long)token);
-    if (written <= 0 || (size_t)written >= capacity) {
-        return MCBOT_SHM_BAD_ARGUMENT;
+uint64_t mcbot_shm_monotonic_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return 0u;
+    }
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)(now.tv_nsec / 1000000L);
+}
+
+static void mcbot_shm_sleep_us(uint64_t micros) {
+    struct timespec nap;
+    nap.tv_sec = (time_t)(micros / 1000000u);
+    nap.tv_nsec = (long)((micros % 1000000u) * 1000u);
+    (void)nanosleep(&nap, NULL);
+}
+
+static uint64_t mcbot_shm_align_up(uint64_t value, uint64_t alignment) {
+    return (value + alignment - 1u) / alignment * alignment;
+}
+
+static int32_t mcbot_shm_frame_bytes(int32_t ring) {
+    switch (ring) {
+    case MCBOT_SHM_RING_OBS:
+        return (int32_t)sizeof(struct mcbot_shm_observation);
+    case MCBOT_SHM_RING_ACT:
+        return (int32_t)sizeof(struct mcbot_shm_action);
+    default:
+        return 0;
+    }
+}
+
+/* The name is derived from the token alone so both processes compute it
+ * without sharing a pid. 22 bytes plus the NUL fits macOS's 31-byte limit. */
+static int32_t mcbot_shm_name(uint64_t token, char *out, size_t cap) {
+    int written = snprintf(out, cap, "/mcb2_%016llx", (unsigned long long)token);
+    if (written < 0 || (size_t)written >= cap) {
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
     }
     return MCBOT_SHM_OK;
 }
 
-uint64_t mcbot_shm_process_token(uint32_t salt) {
-    return ((uint64_t)(uint32_t)getpid() << 32) | (uint64_t)salt;
+/* Geometry is a pure function of the two slot counts: obs payload at the end
+ * of the fixed header, act payload 64-byte aligned after the obs payload. */
+static void mcbot_shm_geometry(uint64_t obs_slots, uint64_t act_slots, uint64_t *obs_offset, uint64_t *act_offset,
+                               uint64_t *segment_bytes) {
+    uint64_t obs = (uint64_t)MCBOT_SHM_HEADER_BYTES;
+    uint64_t act = mcbot_shm_align_up(obs + obs_slots * (uint64_t)sizeof(struct mcbot_shm_observation), 64u);
+    *obs_offset = obs;
+    *act_offset = act;
+    *segment_bytes = act + act_slots * (uint64_t)sizeof(struct mcbot_shm_action);
 }
 
-/* Reads the creator pid of the named segment. 0 means "cannot tell": the object
- * is missing, not sized yet, or the creator has not recorded itself. */
-static uint32_t owner_of(const char *name) {
-    int fd = shm_open(name, O_RDWR, 0);
-    if (fd < 0) {
-        return 0u;
-    }
-    uint32_t owner = 0u;
-    struct stat info;
-    if (fstat(fd, &info) == 0 && info.st_size >= (off_t)MCBOT_SHM_HEADER_BYTES) {
-        void *base = mmap(NULL, (size_t)MCBOT_SHM_HEADER_BYTES, PROT_READ, MAP_SHARED, fd, 0);
-        if (base != MAP_FAILED) {
-            owner = ((const struct mcbot_shm_channel *)base)->owner_pid;
-            (void)munmap(base, (size_t)MCBOT_SHM_HEADER_BYTES);
-        }
-    }
-    (void)close(fd);
-    return owner;
-}
+/* ---- handles -------------------------------------------------------------- */
 
-/* Only a segment whose recorded creator no longer exists is safe to replace.
- * "Cannot tell" counts as in use: a creator that died before recording its pid
- * leaves a name that mcbot_shm_unlink() clears explicitly. */
-static int32_t abandoned(const char *name) {
-    uint32_t owner = owner_of(name);
-    return owner != 0u && kill((pid_t)owner, 0) != 0 && errno == ESRCH;
-}
-
-/* --- handle table ---------------------------------------------------------- */
-
-static void reset_handle(struct mcbot_shm_handle *handle) {
-    handle->live = 0;
-    handle->owner = 0;
-    handle->obs_producer = 0;
-    handle->fd = -1;
-    handle->token = 0u;
-    handle->segment_bytes = 0u;
-    handle->obs_slots = 0u;
-    handle->act_slots = 0u;
-    handle->obs_offset = 0u;
-    handle->act_offset = 0u;
-    handle->base = NULL;
-}
-
-static struct mcbot_shm_handle *handle_of(int64_t channel) {
-    if (channel <= 0) {
+static struct mcbot_shm_handle *mcbot_shm_handle_of(int64_t channel) {
+    if (channel < 1 || channel > MCBOT_SHM_MAX_HANDLES) {
         return NULL;
     }
-    uint64_t index = (uint64_t)channel;
-    if (index > (uint64_t)MCBOT_SHM_MAX_CHANNELS) {
+    struct mcbot_shm_handle *handle = &g_handles[channel - 1];
+    if (!handle->live) {
         return NULL;
     }
-    struct mcbot_shm_handle *handle = &mcbot_channels[index - 1u];
-    return handle->live ? handle : NULL;
+    return handle;
 }
 
-/* Takes a free slot and returns its handle; the caller installs the mapping. */
-static int64_t claim_handle(void) {
-    for (uint64_t i = 0u; i < (uint64_t)MCBOT_SHM_MAX_CHANNELS; i += 1u) {
-        if (!mcbot_channels[i].live) {
-            reset_handle(&mcbot_channels[i]);
-            mcbot_channels[i].live = 1;
-            mcbot_live_channels += 1u;
-            return (int64_t)(i + 1u);
+static struct mcbot_shm_ring *mcbot_shm_ring_of(struct mcbot_shm_handle *handle, int32_t ring) {
+    switch (ring) {
+    case MCBOT_SHM_RING_OBS:
+        return &handle->obs;
+    case MCBOT_SHM_RING_ACT:
+        return &handle->act;
+    default:
+        return NULL;
+    }
+}
+
+/* Every access re-checks the published magic: an unpublished or rewritten
+ * header is refused instead of trusted. */
+static int32_t mcbot_shm_published(const struct mcbot_shm_handle *handle) {
+    uint32_t magic = atomic_load_explicit(&handle->header->magic, memory_order_acquire);
+    if (magic == 0u) {
+        return fail(MCBOT_SHM_NOT_PUBLISHED);
+    }
+    if (magic != MCBOT_SHM_MAGIC) {
+        return fail(MCBOT_SHM_BAD_MAGIC);
+    }
+    return MCBOT_SHM_OK;
+}
+
+/* The largest object any platform reports for one segment: the geometry cap
+ * rounded up to a whole page, which is as far as macOS rounds an object. An
+ * object above that cannot hold a legal geometry, so every path that reads a
+ * size from fstat() refuses it. */
+static uint64_t mcbot_shm_object_limit(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) {
+        return (uint64_t)MCBOT_SHM_MAX_SEGMENT_BYTES;
+    }
+    return mcbot_shm_align_up((uint64_t)MCBOT_SHM_MAX_SEGMENT_BYTES, (uint64_t)page);
+}
+
+/* macOS reports a POSIX shm object rounded up to whole pages, so the object may
+ * be larger than the geometry, but only by less than one page. */
+static int32_t mcbot_shm_object_holds(uint64_t object_bytes, uint64_t segment_bytes) {
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || object_bytes < segment_bytes) {
+        return 0;
+    }
+    uint64_t rounded = (segment_bytes + (uint64_t)page - 1u) / (uint64_t)page * (uint64_t)page;
+    return object_bytes <= rounded;
+}
+
+/* What validation proved about the header: the slot counts and offsets that
+ * fit the mapped object. init_ring() takes every capacity and payload address
+ * from here, never from a second read of the shared header. */
+struct mcbot_shm_layout {
+    uint64_t obs_slots;
+    uint64_t act_slots;
+    uint64_t obs_offset;
+    uint64_t act_offset;
+    uint64_t segment_bytes;
+};
+
+/* Validates a mapped header against this build and against the cached size.
+ * On MCBOT_SHM_OK the verified geometry is copied to out (when it is not
+ * NULL), so the caller caches exactly the values it checked. */
+static int32_t mcbot_shm_validate(const struct mcbot_shm_handle *handle, struct mcbot_shm_layout *out) {
+    const struct mcbot_shm_channel *header = handle->header;
+    uint32_t magic = atomic_load_explicit(&header->magic, memory_order_acquire);
+    if (magic == 0u) {
+        return fail(MCBOT_SHM_NOT_PUBLISHED);
+    }
+    if (magic != MCBOT_SHM_MAGIC) {
+        return fail(MCBOT_SHM_BAD_MAGIC);
+    }
+    if (header->abi_version != (uint16_t)MCBOT_SHM_ABI_VERSION ||
+        header->header_bytes != (uint16_t)MCBOT_SHM_HEADER_BYTES) {
+        return fail(MCBOT_SHM_BAD_VERSION);
+    }
+    uint64_t obs_slots = (uint64_t)header->obs_slots;
+    uint64_t act_slots = (uint64_t)header->act_slots;
+    if (obs_slots == 0u || obs_slots > (uint64_t)MCBOT_SHM_MAX_SLOTS || act_slots == 0u ||
+        act_slots > (uint64_t)MCBOT_SHM_MAX_SLOTS) {
+        return fail(MCBOT_SHM_BAD_SIZE);
+    }
+    uint64_t obs_offset = 0u;
+    uint64_t act_offset = 0u;
+    uint64_t segment_bytes = 0u;
+    mcbot_shm_geometry(obs_slots, act_slots, &obs_offset, &act_offset, &segment_bytes);
+    if (header->obs_offset != obs_offset || header->act_offset != act_offset ||
+        header->segment_bytes != segment_bytes || !mcbot_shm_object_holds(handle->segment_bytes, segment_bytes)) {
+        return fail(MCBOT_SHM_BAD_SIZE);
+    }
+    uint64_t obs_bytes = obs_slots * (uint64_t)sizeof(struct mcbot_shm_observation);
+    uint64_t act_bytes = act_slots * (uint64_t)sizeof(struct mcbot_shm_action);
+    if (segment_bytes != act_offset + act_bytes || act_offset < obs_offset + obs_bytes) {
+        return fail(MCBOT_SHM_BAD_SIZE);
+    }
+    /* The geometry above was read without the writer's cooperation, so the
+     * publish marker is loaded again after those reads: a header rewritten
+     * underneath this check is refused instead of being cached. */
+    if (atomic_load_explicit(&header->magic, memory_order_acquire) != MCBOT_SHM_MAGIC) {
+        return fail(MCBOT_SHM_BAD_MAGIC);
+    }
+    if (out != NULL) {
+        out->obs_slots = obs_slots;
+        out->act_slots = act_slots;
+        out->obs_offset = obs_offset;
+        out->act_offset = act_offset;
+        out->segment_bytes = segment_bytes;
+    }
+    return MCBOT_SHM_OK;
+}
+
+/* Builds one ring from the geometry the caller already verified. The capacity
+ * and the payload address come from that local copy, so nothing the header
+ * says after validation can move the ring out of the mapping. */
+static int32_t mcbot_shm_init_ring(struct mcbot_shm_handle *handle, struct mcbot_shm_ring *ring, int32_t which,
+                                   int32_t producer, const struct mcbot_shm_layout *layout) {
+    uint64_t frame = (uint64_t)mcbot_shm_frame_bytes(which);
+    if (frame == 0u) {
+        return MCBOT_SHM_BAD_ARGUMENT;
+    }
+    if (layout->segment_bytes > handle->segment_bytes) {
+        return MCBOT_SHM_BAD_SIZE;
+    }
+    ring->slot_bytes = frame;
+    ring->words = (uint32_t)(frame / 8u);
+    ring->producer = producer;
+    if (which == MCBOT_SHM_RING_OBS) {
+        ring->head = &handle->header->obs_head.value;
+        ring->tail = &handle->header->obs_tail.value;
+        ring->capacity = layout->obs_slots;
+        ring->payload = handle->base + layout->obs_offset;
+    } else {
+        ring->head = &handle->header->act_head.value;
+        ring->tail = &handle->header->act_tail.value;
+        ring->capacity = layout->act_slots;
+        ring->payload = handle->base + layout->act_offset;
+    }
+    return MCBOT_SHM_OK;
+}
+
+static int32_t mcbot_shm_attach(struct mcbot_shm_handle *handle, int32_t fd, int32_t creator, uint8_t *base,
+                                uint64_t segment_bytes, const struct mcbot_shm_layout *layout) {
+    handle->base = base;
+    handle->header = (struct mcbot_shm_channel *)(void *)base;
+    handle->fd = fd;
+    handle->creator = creator;
+    handle->segment_bytes = segment_bytes;
+    handle->reserving = -1;
+    handle->control_open = 0;
+    handle->reserved_index = 0u;
+    int32_t code = mcbot_shm_init_ring(handle, &handle->obs, MCBOT_SHM_RING_OBS, creator, layout);
+    if (code == MCBOT_SHM_OK) {
+        code = mcbot_shm_init_ring(handle, &handle->act, MCBOT_SHM_RING_ACT, !creator, layout);
+    }
+    if (code != MCBOT_SHM_OK) {
+        return fail(code);
+    }
+    return MCBOT_SHM_OK;
+}
+
+static int64_t mcbot_shm_install(struct mcbot_shm_handle *handle, uint64_t token) {
+    for (int32_t slot = 0; slot < MCBOT_SHM_MAX_HANDLES; slot += 1) {
+        if (!g_handles[slot].live) {
+            g_handles[slot] = *handle;
+            g_handles[slot].live = 1;
+            g_handles[slot].token = token;
+            return (int64_t)slot + 1;
         }
     }
     return 0;
 }
 
-static struct mcbot_shm_handle *release_handle(int64_t channel) {
-    struct mcbot_shm_handle *handle = handle_of(channel);
-    if (handle == NULL) {
-        return NULL;
-    }
-    if (mcbot_live_channels > 0u) {
-        mcbot_live_channels -= 1u;
-    }
-    return handle;
+/* ---- ownership ------------------------------------------------------------ */
+
+uint64_t mcbot_shm_process_token(uint32_t salt) {
+    return ((uint64_t)(uint32_t)getpid() << 32) | (uint64_t)salt;
 }
 
-/* --- mapping helpers ------------------------------------------------------- */
-
-static struct mcbot_shm_channel *channel_of(const struct mcbot_shm_handle *handle) {
-    return (struct mcbot_shm_channel *)handle->base;
-}
-
-/* The magic word is what create() publishes last, with a release store, so an
- * acquire load of it is enough to know the header belongs to this build. */
-static int32_t published(struct mcbot_shm_handle *handle) {
-    struct mcbot_shm_channel *channel = channel_of(handle);
-    uint32_t magic = atomic_load_explicit(&channel->magic, memory_order_acquire);
-    if (magic == (uint32_t)MCBOT_SHM_MAGIC) {
-        return MCBOT_SHM_OK;
-    }
-    return magic == 0u ? MCBOT_SHM_NOT_PUBLISHED : MCBOT_SHM_BAD_MAGIC;
-}
-
-/* Resolves a ring out of the cached geometry. No shared field is read here. */
-static int32_t ring_of(const struct mcbot_shm_handle *handle, int32_t ring, struct mcbot_shm_ring *out) {
-    struct mcbot_shm_channel *channel = channel_of(handle);
-    if (ring == MCBOT_SHM_RING_OBS) {
-        out->head = &channel->obs_head.value;
-        out->tail = &channel->obs_tail.value;
-        out->payload = (uint8_t *)handle->base + handle->obs_offset;
-        out->capacity = handle->obs_slots;
-        out->producer = handle->obs_producer;
-    } else if (ring == MCBOT_SHM_RING_ACT) {
-        out->head = &channel->act_head.value;
-        out->tail = &channel->act_tail.value;
-        out->payload = (uint8_t *)handle->base + handle->act_offset;
-        out->capacity = handle->act_slots;
-        out->producer = handle->obs_producer == 0;
-    } else {
-        return MCBOT_SHM_BAD_ARGUMENT;
-    }
-    /* Unreachable after create/open validation; kept so the modulo below can
-     * never divide by zero even if the table were corrupted from inside. */
-    if (out->capacity == 0u) {
-        return MCBOT_SHM_BAD_SIZE;
-    }
-    return MCBOT_SHM_OK;
-}
-
-static uint8_t *slot_address(const struct mcbot_shm_ring *ring, uint64_t index) {
-    uint64_t offset = (index % ring->capacity) * (uint64_t)sizeof(uint64_t);
-    return ring->payload + offset;
-}
-
-/* --- counter views --------------------------------------------------------- */
-
-/* Producer view: own head (relaxed) and the peer's tail (acquire). */
-static int32_t producer_used(const struct mcbot_shm_ring *ring, uint64_t *head_out, uint64_t *used_out) {
-    uint64_t head = atomic_load_explicit(ring->head, memory_order_relaxed);
-    uint64_t tail = atomic_load_explicit(ring->tail, memory_order_acquire);
-    if (tail > head) {
-        return MCBOT_SHM_CORRUPT;
-    }
-    uint64_t used = head - tail;
-    if (used > ring->capacity) {
-        return MCBOT_SHM_CORRUPT;
-    }
-    *head_out = head;
-    *used_out = used;
-    return MCBOT_SHM_OK;
-}
-
-/* Consumer view: the peer's head (acquire) and own tail (relaxed). */
-static int32_t consumer_pending(const struct mcbot_shm_ring *ring, uint64_t *tail_out, uint64_t *pending_out) {
-    uint64_t head = atomic_load_explicit(ring->head, memory_order_acquire);
-    uint64_t tail = atomic_load_explicit(ring->tail, memory_order_relaxed);
-    if (head < tail) {
-        return MCBOT_SHM_CORRUPT;
-    }
-    uint64_t pending = head - tail;
-    if (pending > ring->capacity) {
-        return MCBOT_SHM_CORRUPT;
-    }
-    *tail_out = tail;
-    *pending_out = pending;
-    return MCBOT_SHM_OK;
-}
-
-static uint64_t monotonic_ms(void) {
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-        return 0u;
-    }
-    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
-}
-
-/* --- create / open / destroy ----------------------------------------------- */
-
-uint64_t mcbot_shm_create(uint64_t token, uint64_t obs_slots, uint64_t act_slots) {
-    mcbot_last_error = MCBOT_SHM_OK;
-    if (obs_slots == 0u || act_slots == 0u || obs_slots > (uint64_t)MCBOT_SHM_MAX_SLOTS ||
-        act_slots > (uint64_t)MCBOT_SHM_MAX_SLOTS) {
-        mcbot_last_error = MCBOT_SHM_BAD_ARGUMENT;
-        return 0u;
-    }
-    uint64_t bytes = segment_bytes_for(obs_slots, act_slots);
-    if (bytes > (uint64_t)MCBOT_SHM_MAX_SEGMENT_BYTES) {
-        mcbot_last_error = MCBOT_SHM_BAD_ARGUMENT;
-        return 0u;
-    }
-    char name[MCBOT_SHM_NAME_BYTES];
-    if (name_for(token, name, sizeof(name)) != MCBOT_SHM_OK) {
-        mcbot_last_error = MCBOT_SHM_BAD_ARGUMENT;
-        return 0u;
-    }
-    int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
-    if (fd < 0 && errno == EEXIST) {
-        if (!abandoned(name)) {
-            mcbot_last_error = MCBOT_SHM_BUSY;
-            return 0u;
-        }
-        /* The previous creator died before it could unlink its name. */
-        (void)shm_unlink(name);
-        fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
-    }
+/*
+ * Claims a segment whose creator is provably gone, so create() may unlink it
+ * and build a fresh one. The claim is one atomic compare-and-exchange of
+ * owner_pid from the dead pid to 0: exactly one creator can win it, and any
+ * other creator sees either the claimed 0 (unknown -> busy) or, after the
+ * unlink, the name either absent or owned by the winner. That closes the
+ * check-then-unlink race two concurrent create() calls used to lose.
+ */
+static int32_t mcbot_shm_claim_dead(const char *name) {
+    int fd = shm_open(name, O_RDWR, 0);
     if (fd < 0) {
-        mcbot_last_error = errno == EEXIST ? MCBOT_SHM_BUSY : MCBOT_SHM_IO;
-        return 0u;
+        return 0;
     }
-    /* macOS sizes a shared-memory object exactly once; this is that once. */
-    if (ftruncate(fd, (off_t)bytes) != 0) {
+    struct stat info;
+    if (fstat(fd, &info) != 0 || info.st_size < (off_t)MCBOT_SHM_HEADER_BYTES ||
+        (uint64_t)info.st_size > mcbot_shm_object_limit()) {
         (void)close(fd);
-        (void)shm_unlink(name);
-        mcbot_last_error = MCBOT_SHM_IO;
-        return 0u;
+        return 0;
     }
-    void *base = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *base = mmap(NULL, (size_t)MCBOT_SHM_HEADER_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (base == MAP_FAILED) {
         (void)close(fd);
-        (void)shm_unlink(name);
-        mcbot_last_error = MCBOT_SHM_IO;
-        return 0u;
+        return 0;
     }
-    int64_t channel = claim_handle();
-    if (channel == 0) {
-        (void)munmap(base, (size_t)bytes);
-        (void)close(fd);
-        (void)shm_unlink(name);
-        mcbot_last_error = MCBOT_SHM_BAD_ARGUMENT;
-        return 0u;
-    }
-    memset(base, 0, (size_t)bytes);
     struct mcbot_shm_channel *header = (struct mcbot_shm_channel *)base;
-    header->owner_pid = (uint32_t)getpid();
+    uint32_t owner = atomic_load_explicit(&header->owner_pid, memory_order_acquire);
+    int32_t claimed = 0;
+    if (mcbot_shm_pid_is_valid(owner) && !mcbot_shm_pid_alive(owner)) {
+        uint32_t expected = owner;
+        if (atomic_compare_exchange_strong_explicit(&header->owner_pid, &expected, 0u, memory_order_acq_rel,
+                                                    memory_order_acquire)) {
+            claimed = 1;
+        }
+    }
+    (void)munmap(base, (size_t)MCBOT_SHM_HEADER_BYTES);
+    (void)close(fd);
+    return claimed;
+}
+
+/* The recorded creator pid of a named segment, or 0 when the object is absent,
+ * too small to hold a header, or records something that is not a valid pid. */
+static uint32_t mcbot_shm_owner_of(const char *name) {
+    int fd = shm_open(name, O_RDWR, 0);
+    if (fd < 0) {
+        return 0u;
+    }
+    struct stat info;
+    if (fstat(fd, &info) != 0 || info.st_size < (off_t)MCBOT_SHM_HEADER_BYTES ||
+        (uint64_t)info.st_size > mcbot_shm_object_limit()) {
+        (void)close(fd);
+        return 0u;
+    }
+    void *base = mmap(NULL, (size_t)MCBOT_SHM_HEADER_BYTES, PROT_READ, MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED) {
+        (void)close(fd);
+        return 0u;
+    }
+    const struct mcbot_shm_channel *header = (const struct mcbot_shm_channel *)base;
+    uint32_t owner = atomic_load_explicit(&header->owner_pid, memory_order_acquire);
+    (void)munmap(base, (size_t)MCBOT_SHM_HEADER_BYTES);
+    (void)close(fd);
+    return mcbot_shm_pid_is_valid(owner) ? owner : 0u;
+}
+
+/* ---- lifecycle ------------------------------------------------------------ */
+
+/* Rolls back a half-built segment: the name is ours (we created it), so losing
+ * it too is the only clean failure. */
+static void mcbot_shm_discard(const char *name, int32_t fd, void *base, uint64_t bytes) {
+    if (base != NULL) {
+        (void)munmap(base, (size_t)bytes);
+    }
+    if (fd >= 0) {
+        (void)close(fd);
+    }
+    (void)shm_unlink(name);
+}
+
+uint64_t mcbot_shm_create(uint64_t token, uint64_t obs_slots, uint64_t act_slots) {
+    g_last_error = MCBOT_SHM_OK;
+    if (obs_slots == 0u || obs_slots > (uint64_t)MCBOT_SHM_MAX_SLOTS || act_slots == 0u ||
+        act_slots > (uint64_t)MCBOT_SHM_MAX_SLOTS) {
+        (void)fail(MCBOT_SHM_BAD_ARGUMENT);
+        return 0u;
+    }
+    uint64_t obs_offset = 0u;
+    uint64_t act_offset = 0u;
+    uint64_t segment_bytes = 0u;
+    mcbot_shm_geometry(obs_slots, act_slots, &obs_offset, &act_offset, &segment_bytes);
+    if (segment_bytes > (uint64_t)MCBOT_SHM_MAX_SEGMENT_BYTES) {
+        (void)fail(MCBOT_SHM_BAD_SIZE);
+        return 0u;
+    }
+    char name[64];
+    if (mcbot_shm_name(token, name, sizeof name) != MCBOT_SHM_OK) {
+        return 0u;
+    }
+    int32_t fd = -1;
+    for (int32_t attempt = 0; attempt < MCBOT_SHM_CREATE_TRIES; attempt += 1) {
+        fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno != EEXIST) {
+            (void)fail(MCBOT_SHM_IO);
+            return 0u;
+        }
+        /* The name exists. Reclaim it only when its creator is provably gone
+         * and we win the atomic claim on owner_pid; otherwise this name is
+         * busy and we leave it exactly as it is. */
+        if (!mcbot_shm_claim_dead(name)) {
+            (void)fail(MCBOT_SHM_BUSY);
+            return 0u;
+        }
+        if (shm_unlink(name) != 0 && errno != ENOENT) {
+            (void)fail(MCBOT_SHM_IO);
+            return 0u;
+        }
+    }
+    if (fd < 0) {
+        (void)fail(MCBOT_SHM_BUSY);
+        return 0u;
+    }
+    if (ftruncate(fd, (off_t)segment_bytes) != 0) {
+        mcbot_shm_discard(name, fd, NULL, 0u);
+        (void)fail(MCBOT_SHM_IO);
+        return 0u;
+    }
+    void *base = mmap(NULL, (size_t)segment_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED) {
+        mcbot_shm_discard(name, fd, NULL, 0u);
+        (void)fail(MCBOT_SHM_IO);
+        return 0u;
+    }
+    memset(base, 0, (size_t)MCBOT_SHM_HEADER_BYTES);
+    struct mcbot_shm_channel *header = (struct mcbot_shm_channel *)base;
     header->abi_version = (uint16_t)MCBOT_SHM_ABI_VERSION;
     header->header_bytes = (uint16_t)MCBOT_SHM_HEADER_BYTES;
     header->obs_slots = (uint32_t)obs_slots;
     header->act_slots = (uint32_t)act_slots;
-    header->segment_bytes = bytes;
-    header->obs_offset = (uint64_t)MCBOT_SHM_HEADER_BYTES;
-    header->act_offset = act_offset_for(obs_slots);
+    header->segment_bytes = segment_bytes;
+    header->obs_offset = obs_offset;
+    header->act_offset = act_offset;
     header->flags = 0u;
-    atomic_store_explicit(&header->obs_head.value, 0u, memory_order_relaxed);
-    atomic_store_explicit(&header->obs_tail.value, 0u, memory_order_relaxed);
-    atomic_store_explicit(&header->act_head.value, 0u, memory_order_relaxed);
-    atomic_store_explicit(&header->act_tail.value, 0u, memory_order_relaxed);
-    /* Publish last: a peer that maps the segment before this store reads 0 and
-     * is told NOT_PUBLISHED instead of a half-written header. */
-    atomic_store_explicit(&header->magic, (uint32_t)MCBOT_SHM_MAGIC, memory_order_release);
-
-    struct mcbot_shm_handle *handle = &mcbot_channels[(uint64_t)channel - 1u];
-    handle->owner = 1;
-    handle->obs_producer = 1;
-    handle->fd = fd;
-    handle->token = token;
-    handle->segment_bytes = bytes;
-    handle->obs_slots = obs_slots;
-    handle->act_slots = act_slots;
-    handle->obs_offset = (uint64_t)MCBOT_SHM_HEADER_BYTES;
-    handle->act_offset = act_offset_for(obs_slots);
-    handle->base = base;
+    atomic_store_explicit(&header->owner_pid, (uint32_t)getpid(), memory_order_relaxed);
+    /* Published last: a peer that acquire-loads the magic also sees the
+     * geometry, the owner and the zeroed counters above. */
+    atomic_store_explicit(&header->magic, MCBOT_SHM_MAGIC, memory_order_release);
+    /* The geometry this call just computed is the geometry the rings use; the
+     * header is never read back for capacities or offsets. */
+    struct mcbot_shm_layout layout;
+    memset(&layout, 0, sizeof layout);
+    layout.obs_slots = obs_slots;
+    layout.act_slots = act_slots;
+    layout.obs_offset = obs_offset;
+    layout.act_offset = act_offset;
+    layout.segment_bytes = segment_bytes;
+    struct mcbot_shm_handle handle;
+    memset(&handle, 0, sizeof handle);
+    if (mcbot_shm_attach(&handle, fd, 1, (uint8_t *)base, segment_bytes, &layout) != MCBOT_SHM_OK) {
+        mcbot_shm_discard(name, fd, base, segment_bytes);
+        return 0u;
+    }
+    int64_t channel = mcbot_shm_install(&handle, token);
+    if (channel == 0) {
+        mcbot_shm_discard(name, fd, base, segment_bytes);
+        (void)fail(MCBOT_SHM_FULL);
+        return 0u;
+    }
     return (uint64_t)channel;
 }
 
 uint64_t mcbot_shm_open(uint64_t token) {
-    mcbot_last_error = MCBOT_SHM_OK;
-    char name[MCBOT_SHM_NAME_BYTES];
-    if (name_for(token, name, sizeof(name)) != MCBOT_SHM_OK) {
-        mcbot_last_error = MCBOT_SHM_BAD_ARGUMENT;
+    g_last_error = MCBOT_SHM_OK;
+    char name[64];
+    if (mcbot_shm_name(token, name, sizeof name) != MCBOT_SHM_OK) {
         return 0u;
     }
-    int fd = shm_open(name, O_RDWR, 0);
+    int32_t fd = shm_open(name, O_RDWR, 0);
     if (fd < 0) {
-        mcbot_last_error = errno == ENOENT ? MCBOT_SHM_NO_SEGMENT : MCBOT_SHM_IO;
+        (void)fail(errno == ENOENT ? MCBOT_SHM_NO_SEGMENT : MCBOT_SHM_IO);
         return 0u;
     }
     struct stat info;
     if (fstat(fd, &info) != 0) {
         (void)close(fd);
-        mcbot_last_error = MCBOT_SHM_IO;
+        (void)fail(MCBOT_SHM_IO);
         return 0u;
     }
-    uint64_t mapped_bytes = (uint64_t)info.st_size;
-    if (mapped_bytes == 0u) {
-        /* Between shm_open and ftruncate in the creator: retry, not an error. */
+    if (info.st_size == 0) {
         (void)close(fd);
-        mcbot_last_error = MCBOT_SHM_NOT_PUBLISHED;
+        (void)fail(MCBOT_SHM_NOT_PUBLISHED);
         return 0u;
     }
-    if (mapped_bytes < (uint64_t)MCBOT_SHM_HEADER_BYTES ||
-        mapped_bytes > round_to_page((uint64_t)MCBOT_SHM_MAX_SEGMENT_BYTES)) {
+    if (info.st_size < (off_t)MCBOT_SHM_HEADER_BYTES || (uint64_t)info.st_size > mcbot_shm_object_limit()) {
         (void)close(fd);
-        mcbot_last_error = MCBOT_SHM_BAD_SIZE;
+        (void)fail(MCBOT_SHM_BAD_SIZE);
         return 0u;
     }
-    void *base = mmap(NULL, (size_t)mapped_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    uint64_t segment_bytes = (uint64_t)info.st_size;
+    void *base = mmap(NULL, (size_t)segment_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (base == MAP_FAILED) {
         (void)close(fd);
-        mcbot_last_error = MCBOT_SHM_IO;
+        (void)fail(MCBOT_SHM_IO);
         return 0u;
     }
-    struct mcbot_shm_channel *header = (struct mcbot_shm_channel *)base;
-    /* The creator wrote every other field before its release store of magic,
-     * so this acquire load orders all of the reads below after them. */
-    uint32_t magic = atomic_load_explicit(&header->magic, memory_order_acquire);
-    int32_t code = MCBOT_SHM_OK;
-    if (magic == 0u) {
-        code = MCBOT_SHM_NOT_PUBLISHED;
-    } else if (magic != (uint32_t)MCBOT_SHM_MAGIC) {
-        code = MCBOT_SHM_BAD_MAGIC;
-    } else if (header->abi_version != (uint16_t)MCBOT_SHM_ABI_VERSION ||
-               header->header_bytes != (uint16_t)MCBOT_SHM_HEADER_BYTES) {
-        code = MCBOT_SHM_BAD_VERSION;
-    }
-    uint64_t obs_slots = header->obs_slots;
-    uint64_t act_slots = header->act_slots;
-    if (code == MCBOT_SHM_OK) {
-        if (obs_slots == 0u || act_slots == 0u || obs_slots > (uint64_t)MCBOT_SHM_MAX_SLOTS ||
-            act_slots > (uint64_t)MCBOT_SHM_MAX_SLOTS || header->obs_offset != (uint64_t)MCBOT_SHM_HEADER_BYTES ||
-            header->act_offset != act_offset_for(obs_slots) ||
-            header->segment_bytes != segment_bytes_for(obs_slots, act_slots) ||
-            header->segment_bytes > mapped_bytes || mapped_bytes > round_to_page(header->segment_bytes)) {
-            code = MCBOT_SHM_BAD_SIZE;
-        }
-    }
-    if (code == MCBOT_SHM_OK) {
-        uint64_t head = atomic_load_explicit(&header->obs_head.value, memory_order_acquire);
-        uint64_t tail = atomic_load_explicit(&header->obs_tail.value, memory_order_acquire);
-        if (head < tail || head - tail > obs_slots) {
-            code = MCBOT_SHM_CORRUPT;
-        }
-        head = atomic_load_explicit(&header->act_head.value, memory_order_acquire);
-        tail = atomic_load_explicit(&header->act_tail.value, memory_order_acquire);
-        if (code == MCBOT_SHM_OK && (head < tail || head - tail > act_slots)) {
-            code = MCBOT_SHM_CORRUPT;
-        }
-    }
-    if (code != MCBOT_SHM_OK) {
-        (void)munmap(base, (size_t)mapped_bytes);
+    struct mcbot_shm_handle handle;
+    memset(&handle, 0, sizeof handle);
+    handle.base = (uint8_t *)base;
+    handle.header = (struct mcbot_shm_channel *)base;
+    handle.segment_bytes = segment_bytes;
+    struct mcbot_shm_layout layout;
+    memset(&layout, 0, sizeof layout);
+    if (mcbot_shm_validate(&handle, &layout) != MCBOT_SHM_OK) {
+        (void)munmap(base, (size_t)segment_bytes);
         (void)close(fd);
-        mcbot_last_error = code;
         return 0u;
     }
-    int64_t channel = claim_handle();
+    if (mcbot_shm_attach(&handle, fd, 0, (uint8_t *)base, segment_bytes, &layout) != MCBOT_SHM_OK) {
+        (void)munmap(base, (size_t)segment_bytes);
+        (void)close(fd);
+        return 0u;
+    }
+    int64_t channel = mcbot_shm_install(&handle, token);
     if (channel == 0) {
-        (void)munmap(base, (size_t)mapped_bytes);
+        (void)munmap(base, (size_t)segment_bytes);
         (void)close(fd);
-        mcbot_last_error = MCBOT_SHM_BAD_ARGUMENT;
+        (void)fail(MCBOT_SHM_FULL);
         return 0u;
     }
-    struct mcbot_shm_handle *handle = &mcbot_channels[(uint64_t)channel - 1u];
-    handle->owner = 0;
-    handle->obs_producer = 0;
-    handle->fd = fd;
-    handle->token = token;
-    handle->segment_bytes = mapped_bytes;
-    handle->obs_slots = obs_slots;
-    handle->act_slots = act_slots;
-    handle->obs_offset = (uint64_t)MCBOT_SHM_HEADER_BYTES;
-    handle->act_offset = act_offset_for(obs_slots);
-    handle->base = base;
     return (uint64_t)channel;
 }
 
 int32_t mcbot_shm_destroy(int64_t channel) {
-    struct mcbot_shm_handle *handle = release_handle(channel);
+    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
     if (handle == NULL) {
-        return MCBOT_SHM_BAD_HANDLE;
+        return fail(MCBOT_SHM_BAD_HANDLE);
     }
     int32_t code = MCBOT_SHM_OK;
-    if (handle->base != NULL) {
-        if (munmap(handle->base, (size_t)handle->segment_bytes) != 0) {
-            code = MCBOT_SHM_IO;
+    if (handle->creator) {
+        char name[64];
+        if (mcbot_shm_name(handle->token, name, sizeof name) == MCBOT_SHM_OK) {
+            /* Unlink only a segment that still records us as its owner, so a
+             * stale handle can never remove a successor's segment. */
+            if (mcbot_shm_owner_of(name) == (uint32_t)getpid()) {
+                if (shm_unlink(name) != 0 && errno != ENOENT) {
+                    code = fail(MCBOT_SHM_IO);
+                }
+            }
         }
     }
-    if (handle->fd >= 0 && close(handle->fd) != 0) {
-        code = MCBOT_SHM_IO;
-    }
-    if (handle->owner) {
-        char name[MCBOT_SHM_NAME_BYTES];
-        /* The name may have been unlinked and reused since; leave another
-         * process's segment alone. */
-        if (name_for(handle->token, name, sizeof(name)) == MCBOT_SHM_OK &&
-            owner_of(name) == (uint32_t)getpid() && shm_unlink(name) != 0 && errno != ENOENT) {
-            code = MCBOT_SHM_IO;
-        }
-    }
-    reset_handle(handle);
+    (void)munmap(handle->base, (size_t)handle->segment_bytes);
+    (void)close(handle->fd);
+    memset(handle, 0, sizeof *handle); /* live = 0: the slot is free again */
     return code;
 }
 
 int32_t mcbot_shm_unlink(uint64_t token) {
-    char name[MCBOT_SHM_NAME_BYTES];
-    if (name_for(token, name, sizeof(name)) != MCBOT_SHM_OK) {
-        return MCBOT_SHM_BAD_ARGUMENT;
+    char name[64];
+    if (mcbot_shm_name(token, name, sizeof name) != MCBOT_SHM_OK) {
+        return g_last_error;
     }
     if (shm_unlink(name) != 0) {
-        return errno == ENOENT ? MCBOT_SHM_NO_SEGMENT : MCBOT_SHM_IO;
+        return fail(errno == ENOENT ? MCBOT_SHM_NO_SEGMENT : MCBOT_SHM_IO);
     }
     return MCBOT_SHM_OK;
 }
 
-int32_t mcbot_shm_last_error(void) {
-    return mcbot_last_error;
+/* ---- ring access ---------------------------------------------------------- */
+
+/* Payload address of absolute slot index, wrapped by the ring capacity. The
+ * capacity and slot size were validated or fixed before the handle went live,
+ * so this cannot leave the mapping. */
+static _Atomic uint64_t *mcbot_shm_slot(const struct mcbot_shm_ring *ring, uint64_t index) {
+    uint64_t offset = (index % ring->capacity) * ring->slot_bytes;
+    return (_Atomic uint64_t *)(void *)(ring->payload + offset);
 }
 
-/* --- data path ------------------------------------------------------------- */
-
-int32_t mcbot_shm_push(int64_t channel, int32_t ring, uint64_t value) {
-    struct mcbot_shm_handle *handle = handle_of(channel);
+static int32_t mcbot_shm_ring_for(int64_t channel, int32_t ring, struct mcbot_shm_handle **out_handle,
+                                 struct mcbot_shm_ring **out_ring) {
+    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
     if (handle == NULL) {
-        return MCBOT_SHM_BAD_HANDLE;
+        return fail(MCBOT_SHM_BAD_HANDLE);
     }
-    int32_t code = published(handle);
-    if (code != MCBOT_SHM_OK) {
-        return code;
+    int32_t ok = mcbot_shm_published(handle);
+    if (ok != MCBOT_SHM_OK) {
+        return ok;
     }
-    struct mcbot_shm_ring view;
-    code = ring_of(handle, ring, &view);
-    if (code != MCBOT_SHM_OK) {
-        return code;
+    struct mcbot_shm_ring *selected = mcbot_shm_ring_of(handle, ring);
+    if (selected == NULL || selected->capacity == 0u) {
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
     }
-    if (!view.producer) {
-        return MCBOT_SHM_WRONG_ROLE;
-    }
-    if (value == 0u) {
-        return MCBOT_SHM_BAD_ARGUMENT; /* 0 is the empty sentinel pop() returns */
-    }
-    uint64_t head = 0u;
-    uint64_t used = 0u;
-    code = producer_used(&view, &head, &used);
-    if (code != MCBOT_SHM_OK) {
-        return code;
-    }
-    if (used == view.capacity) {
-        return MCBOT_SHM_FULL;
-    }
-    _Atomic uint64_t *slot = (_Atomic uint64_t *)slot_address(&view, head);
-    atomic_store_explicit(slot, value, memory_order_relaxed);
-    /* The release store publishes the body written above; a consumer that
-     * acquire-loads this head observes that body. */
-    atomic_store_explicit(view.head, head + 1u, memory_order_release);
+    *out_handle = handle;
+    *out_ring = selected;
     return MCBOT_SHM_OK;
 }
 
-uint64_t mcbot_shm_reserve(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = handle_of(channel);
-    if (handle == NULL || published(handle) != MCBOT_SHM_OK) {
-        return 0u;
-    }
-    struct mcbot_shm_ring view;
-    if (ring_of(handle, ring, &view) != MCBOT_SHM_OK || !view.producer) {
-        return 0u;
-    }
-    uint64_t head = 0u;
-    uint64_t used = 0u;
-    if (producer_used(&view, &head, &used) != MCBOT_SHM_OK || used == view.capacity) {
-        return 0u;
-    }
-    return (uint64_t)(uintptr_t)slot_address(&view, head);
-}
-
-int32_t mcbot_shm_commit(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = handle_of(channel);
-    if (handle == NULL) {
-        return MCBOT_SHM_BAD_HANDLE;
-    }
-    int32_t code = published(handle);
+int32_t mcbot_shm_produce_reserve(int64_t channel, int32_t ring) {
+    struct mcbot_shm_handle *handle = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    int32_t code = mcbot_shm_ring_for(channel, ring, &handle, &selected);
     if (code != MCBOT_SHM_OK) {
         return code;
     }
-    struct mcbot_shm_ring view;
-    code = ring_of(handle, ring, &view);
-    if (code != MCBOT_SHM_OK) {
-        return code;
+    if (!selected->producer) {
+        return fail(MCBOT_SHM_WRONG_ROLE);
     }
-    if (!view.producer) {
-        return MCBOT_SHM_WRONG_ROLE;
+    if (handle->reserving >= 0) {
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
     }
-    uint64_t head = 0u;
-    uint64_t used = 0u;
-    code = producer_used(&view, &head, &used);
-    if (code != MCBOT_SHM_OK) {
-        return code;
+    uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
+    uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
+    if (head < tail) {
+        return fail(MCBOT_SHM_CORRUPT);
     }
-    atomic_store_explicit(view.head, head + 1u, memory_order_release);
+    if (head - tail >= selected->capacity) {
+        return fail(MCBOT_SHM_FULL);
+    }
+    handle->reserving = ring;
+    handle->reserved_index = head;
     return MCBOT_SHM_OK;
 }
 
-uint64_t mcbot_shm_next(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = handle_of(channel);
-    if (handle == NULL || published(handle) != MCBOT_SHM_OK) {
+uint64_t mcbot_shm_produce_address(int64_t channel, int32_t ring) {
+    struct mcbot_shm_handle *handle = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    if (mcbot_shm_ring_for(channel, ring, &handle, &selected) != MCBOT_SHM_OK) {
         return 0u;
     }
-    struct mcbot_shm_ring view;
-    if (ring_of(handle, ring, &view) != MCBOT_SHM_OK || view.producer) {
+    if (!selected->producer || handle->reserving != ring) {
         return 0u;
     }
-    uint64_t tail = 0u;
-    uint64_t pending = 0u;
-    if (consumer_pending(&view, &tail, &pending) != MCBOT_SHM_OK || pending == 0u) {
-        return 0u;
-    }
-    return (uint64_t)(uintptr_t)slot_address(&view, tail);
+    return (uint64_t)(uintptr_t)mcbot_shm_slot(selected, handle->reserved_index);
 }
 
-int32_t mcbot_shm_consume(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = handle_of(channel);
-    if (handle == NULL) {
-        return MCBOT_SHM_BAD_HANDLE;
-    }
-    int32_t code = published(handle);
+int32_t mcbot_shm_produce_put(int64_t channel, int32_t ring, uint32_t word, uint64_t value) {
+    struct mcbot_shm_handle *handle = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    int32_t code = mcbot_shm_ring_for(channel, ring, &handle, &selected);
     if (code != MCBOT_SHM_OK) {
         return code;
     }
-    struct mcbot_shm_ring view;
-    code = ring_of(handle, ring, &view);
-    if (code != MCBOT_SHM_OK) {
-        return code;
+    if (!selected->producer || handle->reserving != ring) {
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
     }
-    if (view.producer) {
-        return MCBOT_SHM_WRONG_ROLE;
+    if (word >= selected->words) {
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
     }
-    uint64_t tail = 0u;
-    uint64_t pending = 0u;
-    code = consumer_pending(&view, &tail, &pending);
-    if (code != MCBOT_SHM_OK) {
-        return code;
-    }
-    if (pending == 0u) {
-        return MCBOT_SHM_EMPTY;
-    }
-    atomic_store_explicit(view.tail, tail + 1u, memory_order_release);
+    _Atomic uint64_t *slot = mcbot_shm_slot(selected, handle->reserved_index);
+    atomic_store_explicit(&slot[word], value, memory_order_relaxed);
     return MCBOT_SHM_OK;
 }
 
-uint64_t mcbot_shm_pop(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = handle_of(channel);
-    if (handle == NULL || published(handle) != MCBOT_SHM_OK) {
-        return 0u;
+int32_t mcbot_shm_produce_commit(int64_t channel, int32_t ring) {
+    struct mcbot_shm_handle *handle = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    int32_t code = mcbot_shm_ring_for(channel, ring, &handle, &selected);
+    if (code != MCBOT_SHM_OK) {
+        return code;
     }
-    struct mcbot_shm_ring view;
-    if (ring_of(handle, ring, &view) != MCBOT_SHM_OK || view.producer) {
-        return 0u;
+    if (!selected->producer || handle->reserving != ring) {
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
     }
-    uint64_t tail = 0u;
-    uint64_t pending = 0u;
-    if (consumer_pending(&view, &tail, &pending) != MCBOT_SHM_OK || pending == 0u) {
-        return 0u;
-    }
-    _Atomic uint64_t *slot = (_Atomic uint64_t *)slot_address(&view, tail);
-    uint64_t word = atomic_load_explicit(slot, memory_order_relaxed);
-    atomic_store_explicit(view.tail, tail + 1u, memory_order_release);
-    return word;
+    /* Release store: every relaxed word store of the slot happens before a
+     * consumer's acquire load of this head can see the new value. */
+    atomic_store_explicit(selected->head, handle->reserved_index + 1u, memory_order_release);
+    handle->reserving = -1;
+    handle->reserved_index = 0u;
+    return MCBOT_SHM_OK;
 }
 
-int32_t mcbot_shm_ready(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = handle_of(channel);
-    if (handle == NULL) {
-        return MCBOT_SHM_BAD_HANDLE;
-    }
-    int32_t code = published(handle);
+int32_t mcbot_shm_produce_abort(int64_t channel, int32_t ring) {
+    struct mcbot_shm_handle *handle = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    int32_t code = mcbot_shm_ring_for(channel, ring, &handle, &selected);
     if (code != MCBOT_SHM_OK) {
         return code;
     }
-    struct mcbot_shm_ring view;
-    code = ring_of(handle, ring, &view);
+    if (!selected->producer || handle->reserving != ring) {
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
+    }
+    handle->reserving = -1;
+    handle->reserved_index = 0u;
+    return MCBOT_SHM_OK;
+}
+
+int32_t mcbot_shm_consume_ready(int64_t channel, int32_t ring) {
+    struct mcbot_shm_handle *handle = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    int32_t code = mcbot_shm_ring_for(channel, ring, &handle, &selected);
     if (code != MCBOT_SHM_OK) {
         return code;
     }
-    if (view.producer) {
-        return MCBOT_SHM_WRONG_ROLE;
+    (void)handle;
+    if (selected->producer) {
+        return fail(MCBOT_SHM_WRONG_ROLE);
     }
-    uint64_t tail = 0u;
-    uint64_t pending = 0u;
-    code = consumer_pending(&view, &tail, &pending);
+    uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
+    uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
+    if (head < tail) {
+        return fail(MCBOT_SHM_CORRUPT);
+    }
+    return head > tail ? 1 : 0;
+}
+
+uint64_t mcbot_shm_consume_address(int64_t channel, int32_t ring) {
+    struct mcbot_shm_handle *handle = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    if (mcbot_shm_ring_for(channel, ring, &handle, &selected) != MCBOT_SHM_OK) {
+        return 0u;
+    }
+    (void)handle;
+    if (selected->producer) {
+        (void)fail(MCBOT_SHM_WRONG_ROLE);
+        return 0u;
+    }
+    uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
+    uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
+    if (head <= tail) {
+        if (head < tail) {
+            (void)fail(MCBOT_SHM_CORRUPT);
+        }
+        return 0u;
+    }
+    return (uint64_t)(uintptr_t)mcbot_shm_slot(selected, tail);
+}
+
+uint64_t mcbot_shm_consume_get(int64_t channel, int32_t ring, uint32_t word) {
+    struct mcbot_shm_handle *handle = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    if (mcbot_shm_ring_for(channel, ring, &handle, &selected) != MCBOT_SHM_OK) {
+        return 0u;
+    }
+    (void)handle;
+    if (selected->producer) {
+        (void)fail(MCBOT_SHM_WRONG_ROLE);
+        return 0u;
+    }
+    if (word >= selected->words) {
+        return 0u;
+    }
+    uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
+    uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
+    if (head <= tail) {
+        return 0u;
+    }
+    _Atomic uint64_t *slot = mcbot_shm_slot(selected, tail);
+    return atomic_load_explicit(&slot[word], memory_order_relaxed);
+}
+
+int32_t mcbot_shm_consume_release(int64_t channel, int32_t ring) {
+    struct mcbot_shm_handle *handle = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    int32_t code = mcbot_shm_ring_for(channel, ring, &handle, &selected);
     if (code != MCBOT_SHM_OK) {
         return code;
     }
-    return pending > 0u ? 1 : 0;
+    (void)handle;
+    if (selected->producer) {
+        return fail(MCBOT_SHM_WRONG_ROLE);
+    }
+    uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
+    uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
+    if (head < tail) {
+        return fail(MCBOT_SHM_CORRUPT);
+    }
+    if (head == tail) {
+        return fail(MCBOT_SHM_EMPTY);
+    }
+    /* Release store: the next slot this frees for the producer cannot be
+     * reused before our reads of it are complete. */
+    atomic_store_explicit(selected->tail, tail + 1u, memory_order_release);
+    return MCBOT_SHM_OK;
 }
 
 int32_t mcbot_shm_wait(int64_t channel, int32_t ring, int32_t what, uint64_t timeout_ms) {
-    struct mcbot_shm_handle *handle = handle_of(channel);
-    if (handle == NULL) {
-        return MCBOT_SHM_BAD_HANDLE;
+    struct mcbot_shm_handle *handle = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    int32_t code = mcbot_shm_ring_for(channel, ring, &handle, &selected);
+    if (code != MCBOT_SHM_OK) {
+        return code;
     }
+    (void)handle;
     if (what != MCBOT_SHM_WAIT_READY && what != MCBOT_SHM_WAIT_SPACE) {
-        return MCBOT_SHM_BAD_ARGUMENT;
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
     }
-    int32_t code = published(handle);
-    if (code != MCBOT_SHM_OK) {
-        return code;
+    if (what == MCBOT_SHM_WAIT_READY && selected->producer) {
+        return fail(MCBOT_SHM_WRONG_ROLE);
     }
-    struct mcbot_shm_ring view;
-    code = ring_of(handle, ring, &view);
-    if (code != MCBOT_SHM_OK) {
-        return code;
+    if (what == MCBOT_SHM_WAIT_SPACE && !selected->producer) {
+        return fail(MCBOT_SHM_WRONG_ROLE);
     }
-    int32_t wants_ready = what == MCBOT_SHM_WAIT_READY;
-    if (view.producer == (wants_ready != 0)) {
-        return MCBOT_SHM_WRONG_ROLE;
-    }
-    uint64_t started = monotonic_ms();
-    uint64_t spins = 0u;
-    /* If the monotonic clock were unavailable the elapsed time would read as 0
-     * forever, so the sleep count is a second, independent bound: 5 sleeps of
-     * 200 us per millisecond of timeout. */
-    uint64_t sleeps = 0u;
-    uint64_t sleep_budget = timeout_ms * 5u;
+    uint64_t started = mcbot_shm_monotonic_ms();
+    uint64_t delay = MCBOT_SHM_POLL_US;
     for (;;) {
-        uint64_t counter = 0u;
-        uint64_t outstanding = 0u;
-        if (wants_ready) {
-            code = consumer_pending(&view, &counter, &outstanding);
-        } else {
-            code = producer_used(&view, &counter, &outstanding);
+        uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
+        uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
+        if (head < tail) {
+            return fail(MCBOT_SHM_CORRUPT);
         }
-        if (code != MCBOT_SHM_OK) {
-            return code;
-        }
-        int32_t satisfied = wants_ready ? outstanding > 0u : outstanding < view.capacity;
-        if (satisfied) {
+        uint64_t pending = head - tail;
+        if (what == MCBOT_SHM_WAIT_READY ? pending > 0u : pending < selected->capacity) {
             return 1;
         }
-        uint64_t elapsed = monotonic_ms() - started;
-        if (elapsed >= timeout_ms || sleeps >= sleep_budget) {
+        if (mcbot_shm_monotonic_ms() - started >= timeout_ms) {
             return 0;
         }
-        /* The peer is usually microseconds away, so poll briefly before paying
-         * for a timer: a 200 us sleep per word would dominate a 100k run. */
-        if (spins < 1024u) {
-            spins += 1u;
-            continue;
+        mcbot_shm_sleep_us(delay);
+        if (delay < (uint64_t)MCBOT_SHM_POLL_MAX_US) {
+            delay *= 2u;
         }
-        sleeps += 1u;
-        struct timespec pause;
-        pause.tv_sec = 0;
-        pause.tv_nsec = 200000L; /* 200 us: a bounded, cheap poll */
-        (void)nanosleep(&pause, NULL);
     }
-}
-
-/* --- introspection --------------------------------------------------------- */
-
-uint64_t mcbot_shm_capacity(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = handle_of(channel);
-    if (handle == NULL) {
-        return 0u;
-    }
-    struct mcbot_shm_ring view;
-    if (ring_of(handle, ring, &view) != MCBOT_SHM_OK) {
-        return 0u;
-    }
-    return view.capacity;
-}
-
-uint64_t mcbot_shm_live_channels(void) {
-    return mcbot_live_channels;
 }
 
 int32_t mcbot_shm_status(int64_t channel) {
-    struct mcbot_shm_handle *handle = handle_of(channel);
+    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
     if (handle == NULL) {
-        return MCBOT_SHM_BAD_HANDLE;
+        return fail(MCBOT_SHM_BAD_HANDLE);
     }
-    return published(handle);
+    return mcbot_shm_validate(handle, NULL);
+}
+
+uint64_t mcbot_shm_live_channels(void) {
+    uint64_t live = 0u;
+    for (int32_t slot = 0; slot < MCBOT_SHM_MAX_HANDLES; slot += 1) {
+        if (g_handles[slot].live) {
+            live += 1u;
+        }
+    }
+    return live;
+}
+
+uint64_t mcbot_shm_capacity(int64_t channel, int32_t ring) {
+    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
+    if (handle == NULL) {
+        return 0u;
+    }
+    struct mcbot_shm_ring *selected = mcbot_shm_ring_of(handle, ring);
+    if (selected == NULL) {
+        return 0u;
+    }
+    return selected->capacity;
 }
 
 uint64_t mcbot_shm_base_address(int64_t channel) {
-    struct mcbot_shm_handle *handle = handle_of(channel);
-    return handle == NULL ? 0u : (uint64_t)(uintptr_t)handle->base;
+    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
+    if (handle == NULL) {
+        return 0u;
+    }
+    return (uint64_t)(uintptr_t)handle->base;
 }
 
+/* ---- the sequence-locked control block ------------------------------------ */
+
+static _Atomic uint64_t *mcbot_shm_control_field(struct mcbot_shm_control *control, uint32_t field) {
+    switch (field) {
+    case MCBOT_SHM_CONTROL_HEARTBEAT:
+        return &control->heartbeat;
+    case MCBOT_SHM_CONTROL_HEARTBEAT_MS:
+        return &control->heartbeat_ms;
+    case MCBOT_SHM_CONTROL_POLICY_SEQ:
+        return &control->policy_seq;
+    case MCBOT_SHM_CONTROL_POLICY_MS:
+        return &control->policy_ms;
+    case MCBOT_SHM_CONTROL_POLICY_COUNT:
+        return &control->policy_count;
+    case MCBOT_SHM_CONTROL_DEFAULT_COUNT:
+        return &control->default_count;
+    case MCBOT_SHM_CONTROL_STALE_COUNT:
+        return &control->stale_count;
+    default:
+        return NULL;
+    }
+}
+
+/* The sequence becomes odd before any field store, and a release fence keeps
+ * those stores after it, so no reader can see a half-written control block as
+ * even. A sequence left odd by a writer that died is stepped past. */
+static void mcbot_shm_sequence_open(struct mcbot_shm_control *control) {
+    uint64_t sequence = atomic_load_explicit(&control->seq, memory_order_relaxed);
+    if ((sequence & 1u) != 0u) {
+        sequence += 1u;
+    }
+    atomic_store_explicit(&control->seq, sequence + 1u, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+}
+
+static void mcbot_shm_sequence_close(struct mcbot_shm_control *control) {
+    uint64_t sequence = atomic_load_explicit(&control->seq, memory_order_relaxed);
+    atomic_store_explicit(&control->seq, (sequence | 1u) + 1u, memory_order_release);
+}
+
+int32_t mcbot_shm_control_begin(int64_t channel) {
+    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
+    if (handle == NULL) {
+        return fail(MCBOT_SHM_BAD_HANDLE);
+    }
+    int32_t code = mcbot_shm_published(handle);
+    if (code != MCBOT_SHM_OK) {
+        return code;
+    }
+    if (!handle->creator) {
+        return fail(MCBOT_SHM_WRONG_ROLE);
+    }
+    if (handle->control_open) {
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
+    }
+    mcbot_shm_sequence_open(&handle->header->control);
+    handle->control_open = 1;
+    return MCBOT_SHM_OK;
+}
+
+int32_t mcbot_shm_control_put(int64_t channel, uint32_t field, uint64_t value) {
+    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
+    if (handle == NULL) {
+        return fail(MCBOT_SHM_BAD_HANDLE);
+    }
+    int32_t code = mcbot_shm_published(handle);
+    if (code != MCBOT_SHM_OK) {
+        return code;
+    }
+    if (!handle->creator || !handle->control_open) {
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
+    }
+    _Atomic uint64_t *slot = mcbot_shm_control_field(&handle->header->control, field);
+    if (slot == NULL) {
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
+    }
+    atomic_store_explicit(slot, value, memory_order_relaxed);
+    return MCBOT_SHM_OK;
+}
+
+int32_t mcbot_shm_control_commit(int64_t channel) {
+    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
+    if (handle == NULL) {
+        return fail(MCBOT_SHM_BAD_HANDLE);
+    }
+    int32_t code = mcbot_shm_published(handle);
+    if (code != MCBOT_SHM_OK) {
+        return code;
+    }
+    if (!handle->creator || !handle->control_open) {
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
+    }
+    mcbot_shm_sequence_close(&handle->header->control);
+    handle->control_open = 0;
+    return MCBOT_SHM_OK;
+}
+
+int32_t mcbot_shm_heartbeat(int64_t channel, uint64_t tick) {
+    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
+    if (handle == NULL) {
+        return fail(MCBOT_SHM_BAD_HANDLE);
+    }
+    int32_t code = mcbot_shm_published(handle);
+    if (code != MCBOT_SHM_OK) {
+        return code;
+    }
+    if (!handle->creator) {
+        return fail(MCBOT_SHM_WRONG_ROLE);
+    }
+    if (handle->control_open) {
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
+    }
+    struct mcbot_shm_control *control = &handle->header->control;
+    mcbot_shm_sequence_open(control);
+    atomic_store_explicit(&control->heartbeat, tick, memory_order_relaxed);
+    atomic_store_explicit(&control->heartbeat_ms, mcbot_shm_monotonic_ms(), memory_order_relaxed);
+    mcbot_shm_sequence_close(control);
+    return MCBOT_SHM_OK;
+}
+
+uint64_t mcbot_shm_control_get(int64_t channel, uint32_t field) {
+    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
+    if (handle == NULL) {
+        return 0u;
+    }
+    if (mcbot_shm_published(handle) != MCBOT_SHM_OK) {
+        return 0u;
+    }
+    struct mcbot_shm_control *control = &handle->header->control;
+    _Atomic uint64_t *slot = mcbot_shm_control_field(control, field);
+    if (slot == NULL) {
+        return 0u;
+    }
+    for (uint32_t attempt = 0; attempt < MCBOT_SHM_SEQLOCK_TRIES; attempt += 1) {
+        uint64_t first = atomic_load_explicit(&control->seq, memory_order_acquire);
+        if ((first & 1u) != 0u) {
+            continue;
+        }
+        uint64_t value = atomic_load_explicit(slot, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t second = atomic_load_explicit(&control->seq, memory_order_relaxed);
+        if (first == second) {
+            return value;
+        }
+    }
+    return 0u;
+}
+
+int32_t mcbot_shm_control_snapshot(int64_t channel, uint64_t *out) {
+    if (out == NULL) {
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
+    }
+    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
+    if (handle == NULL) {
+        return fail(MCBOT_SHM_BAD_HANDLE);
+    }
+    int32_t code = mcbot_shm_published(handle);
+    if (code != MCBOT_SHM_OK) {
+        return code;
+    }
+    struct mcbot_shm_control *control = &handle->header->control;
+    for (uint32_t attempt = 0; attempt < MCBOT_SHM_SEQLOCK_TRIES; attempt += 1) {
+        uint64_t first = atomic_load_explicit(&control->seq, memory_order_acquire);
+        if ((first & 1u) != 0u) {
+            continue;
+        }
+        uint64_t snapshot[MCBOT_SHM_CONTROL_WORDS];
+        snapshot[MCBOT_SHM_CONTROL_SEQ] = first;
+        snapshot[MCBOT_SHM_CONTROL_HEARTBEAT] = atomic_load_explicit(&control->heartbeat, memory_order_relaxed);
+        snapshot[MCBOT_SHM_CONTROL_HEARTBEAT_MS] = atomic_load_explicit(&control->heartbeat_ms, memory_order_relaxed);
+        snapshot[MCBOT_SHM_CONTROL_POLICY_SEQ] = atomic_load_explicit(&control->policy_seq, memory_order_relaxed);
+        snapshot[MCBOT_SHM_CONTROL_POLICY_MS] = atomic_load_explicit(&control->policy_ms, memory_order_relaxed);
+        snapshot[MCBOT_SHM_CONTROL_POLICY_COUNT] = atomic_load_explicit(&control->policy_count, memory_order_relaxed);
+        snapshot[MCBOT_SHM_CONTROL_DEFAULT_COUNT] = atomic_load_explicit(&control->default_count, memory_order_relaxed);
+        snapshot[MCBOT_SHM_CONTROL_STALE_COUNT] = atomic_load_explicit(&control->stale_count, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t second = atomic_load_explicit(&control->seq, memory_order_relaxed);
+        if (first == second) {
+            memcpy(out, snapshot, sizeof snapshot);
+            return MCBOT_SHM_OK;
+        }
+    }
+    return fail(MCBOT_SHM_CORRUPT);
+}
+
+/* ---- introspection -------------------------------------------------------- */
+
+static const int64_t g_channel_offsets[24] = {
+    (int64_t)offsetof(struct mcbot_shm_channel, magic),
+    (int64_t)offsetof(struct mcbot_shm_channel, abi_version),
+    (int64_t)offsetof(struct mcbot_shm_channel, header_bytes),
+    (int64_t)offsetof(struct mcbot_shm_channel, obs_slots),
+    (int64_t)offsetof(struct mcbot_shm_channel, act_slots),
+    (int64_t)offsetof(struct mcbot_shm_channel, segment_bytes),
+    (int64_t)offsetof(struct mcbot_shm_channel, obs_offset),
+    (int64_t)offsetof(struct mcbot_shm_channel, act_offset),
+    (int64_t)offsetof(struct mcbot_shm_channel, flags),
+    (int64_t)offsetof(struct mcbot_shm_channel, obs_head),
+    (int64_t)offsetof(struct mcbot_shm_channel, obs_tail),
+    (int64_t)offsetof(struct mcbot_shm_channel, act_head),
+    (int64_t)offsetof(struct mcbot_shm_channel, act_tail),
+    (int64_t)offsetof(struct mcbot_shm_channel, owner_pid),
+    (int64_t)offsetof(struct mcbot_shm_channel, reserved1),
+    (int64_t)offsetof(struct mcbot_shm_channel, reserved2),
+    (int64_t)(offsetof(struct mcbot_shm_channel, control) + offsetof(struct mcbot_shm_control, seq)),
+    (int64_t)(offsetof(struct mcbot_shm_channel, control) + offsetof(struct mcbot_shm_control, heartbeat)),
+    (int64_t)(offsetof(struct mcbot_shm_channel, control) + offsetof(struct mcbot_shm_control, heartbeat_ms)),
+    (int64_t)(offsetof(struct mcbot_shm_channel, control) + offsetof(struct mcbot_shm_control, policy_seq)),
+    (int64_t)(offsetof(struct mcbot_shm_channel, control) + offsetof(struct mcbot_shm_control, policy_ms)),
+    (int64_t)(offsetof(struct mcbot_shm_channel, control) + offsetof(struct mcbot_shm_control, policy_count)),
+    (int64_t)(offsetof(struct mcbot_shm_channel, control) + offsetof(struct mcbot_shm_control, default_count)),
+    (int64_t)(offsetof(struct mcbot_shm_channel, control) + offsetof(struct mcbot_shm_control, stale_count)),
+};
+
+static const int64_t g_observation_offsets[24] = {
+    (int64_t)offsetof(struct mcbot_shm_observation, seq),
+    (int64_t)offsetof(struct mcbot_shm_observation, tick_ms),
+    (int64_t)offsetof(struct mcbot_shm_observation, pos_x),
+    (int64_t)offsetof(struct mcbot_shm_observation, pos_y),
+    (int64_t)offsetof(struct mcbot_shm_observation, pos_z),
+    (int64_t)offsetof(struct mcbot_shm_observation, yaw_milli),
+    (int64_t)offsetof(struct mcbot_shm_observation, pitch_milli),
+    (int64_t)offsetof(struct mcbot_shm_observation, vel_x),
+    (int64_t)offsetof(struct mcbot_shm_observation, vel_y),
+    (int64_t)offsetof(struct mcbot_shm_observation, vel_z),
+    (int64_t)offsetof(struct mcbot_shm_observation, health_milli),
+    (int64_t)offsetof(struct mcbot_shm_observation, hunger_milli),
+    (int64_t)offsetof(struct mcbot_shm_observation, own_flags),
+    (int64_t)offsetof(struct mcbot_shm_observation, dimension),
+    (int64_t)offsetof(struct mcbot_shm_observation, entity_count),
+    (int64_t)offsetof(struct mcbot_shm_observation, cluster_count),
+    (int64_t)offsetof(struct mcbot_shm_observation, goal_dims),
+    (int64_t)offsetof(struct mcbot_shm_observation, goal_hash),
+    (int64_t)offsetof(struct mcbot_shm_observation, goal_embedding),
+    (int64_t)offsetof(struct mcbot_shm_observation, entities),
+    (int64_t)offsetof(struct mcbot_shm_observation, clusters),
+    (int64_t)offsetof(struct mcbot_shm_observation, reserved),
+    (int64_t)sizeof(struct mcbot_shm_entity),
+    (int64_t)sizeof(struct mcbot_shm_cluster),
+};
+
+static const int64_t g_action_offsets[15] = {
+    (int64_t)offsetof(struct mcbot_shm_action, seq),
+    (int64_t)offsetof(struct mcbot_shm_action, tick_ms),
+    (int64_t)offsetof(struct mcbot_shm_action, move_forward_milli),
+    (int64_t)offsetof(struct mcbot_shm_action, move_strafe_milli),
+    (int64_t)offsetof(struct mcbot_shm_action, look_yaw_milli),
+    (int64_t)offsetof(struct mcbot_shm_action, look_pitch_milli),
+    (int64_t)offsetof(struct mcbot_shm_action, buttons),
+    (int64_t)offsetof(struct mcbot_shm_action, action_code),
+    (int64_t)offsetof(struct mcbot_shm_action, flags),
+    (int64_t)offsetof(struct mcbot_shm_action, hotbar_slot),
+    (int64_t)offsetof(struct mcbot_shm_action, target_entity),
+    (int64_t)offsetof(struct mcbot_shm_action, target_x),
+    (int64_t)offsetof(struct mcbot_shm_action, target_y),
+    (int64_t)offsetof(struct mcbot_shm_action, target_z),
+    (int64_t)offsetof(struct mcbot_shm_action, reserved),
+};
+
 uint32_t mcbot_shm_magic(void) {
-    return (uint32_t)MCBOT_SHM_MAGIC;
+    return MCBOT_SHM_MAGIC;
 }
 
 uint32_t mcbot_shm_channel_abi_version(void) {
-    return (uint32_t)MCBOT_SHM_ABI_VERSION;
+    return MCBOT_SHM_ABI_VERSION;
 }
 
 uint64_t mcbot_shm_header_bytes(void) {
     return (uint64_t)MCBOT_SHM_HEADER_BYTES;
 }
 
+uint64_t mcbot_shm_max_object_bytes(void) {
+    return mcbot_shm_object_limit();
+}
+
 uint64_t mcbot_shm_channel_size(void) {
     return (uint64_t)sizeof(struct mcbot_shm_channel);
 }
 
+uint64_t mcbot_shm_observation_size(void) {
+    return (uint64_t)sizeof(struct mcbot_shm_observation);
+}
+
+uint64_t mcbot_shm_action_size(void) {
+    return (uint64_t)sizeof(struct mcbot_shm_action);
+}
+
+uint64_t mcbot_shm_observation_words(void) {
+    return (uint64_t)MCBOT_SHM_OBS_WORDS;
+}
+
+uint64_t mcbot_shm_action_words(void) {
+    return (uint64_t)MCBOT_SHM_ACT_WORDS;
+}
+
+uint64_t mcbot_shm_control_words(void) {
+    return (uint64_t)MCBOT_SHM_CONTROL_WORDS;
+}
+
 int64_t mcbot_shm_offset(int32_t field) {
-    switch (field) {
-        case MCBOT_SHM_FIELD_MAGIC:
-            return (int64_t)offsetof(struct mcbot_shm_channel, magic);
-        case MCBOT_SHM_FIELD_ABI_VERSION:
-            return (int64_t)offsetof(struct mcbot_shm_channel, abi_version);
-        case MCBOT_SHM_FIELD_HEADER_BYTES:
-            return (int64_t)offsetof(struct mcbot_shm_channel, header_bytes);
-        case MCBOT_SHM_FIELD_OBS_SLOTS:
-            return (int64_t)offsetof(struct mcbot_shm_channel, obs_slots);
-        case MCBOT_SHM_FIELD_ACT_SLOTS:
-            return (int64_t)offsetof(struct mcbot_shm_channel, act_slots);
-        case MCBOT_SHM_FIELD_SEGMENT_BYTES:
-            return (int64_t)offsetof(struct mcbot_shm_channel, segment_bytes);
-        case MCBOT_SHM_FIELD_OBS_OFFSET:
-            return (int64_t)offsetof(struct mcbot_shm_channel, obs_offset);
-        case MCBOT_SHM_FIELD_ACT_OFFSET:
-            return (int64_t)offsetof(struct mcbot_shm_channel, act_offset);
-        case MCBOT_SHM_FIELD_FLAGS:
-            return (int64_t)offsetof(struct mcbot_shm_channel, flags);
-        case MCBOT_SHM_FIELD_OBS_HEAD:
-            return (int64_t)offsetof(struct mcbot_shm_channel, obs_head);
-        case MCBOT_SHM_FIELD_OBS_TAIL:
-            return (int64_t)offsetof(struct mcbot_shm_channel, obs_tail);
-        case MCBOT_SHM_FIELD_ACT_HEAD:
-            return (int64_t)offsetof(struct mcbot_shm_channel, act_head);
-        case MCBOT_SHM_FIELD_ACT_TAIL:
-            return (int64_t)offsetof(struct mcbot_shm_channel, act_tail);
-        default:
-            return -1;
+    if (field < 0 || field >= (int32_t)(sizeof g_channel_offsets / sizeof g_channel_offsets[0])) {
+        return -1;
     }
+    return g_channel_offsets[field];
+}
+
+int64_t mcbot_shm_observation_offset(uint32_t field) {
+    if (field >= (uint32_t)(sizeof g_observation_offsets / sizeof g_observation_offsets[0])) {
+        return -1;
+    }
+    return g_observation_offsets[field];
+}
+
+int64_t mcbot_shm_action_offset(uint32_t field) {
+    if (field >= (uint32_t)(sizeof g_action_offsets / sizeof g_action_offsets[0])) {
+        return -1;
+    }
+    return g_action_offsets[field];
+}
+
+int64_t mcbot_shm_control_offset(uint32_t field) {
+    if (field >= (uint32_t)MCBOT_SHM_CONTROL_WORDS) {
+        return -1;
+    }
+    return (int64_t)offsetof(struct mcbot_shm_channel, control) + (int64_t)field * 8;
 }

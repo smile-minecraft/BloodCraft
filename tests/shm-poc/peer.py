@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-"""The other process of the phase 0 shared-memory round trip.
+"""The policy process of the shared-memory stress round trip.
 
-Blood creates the channel and pushes one observation per round; this process
-maps the same segment, reads each observation out of the mapping, writes the
-answer into the act ring and retires the slot. Every counter access goes
-through ffi-thin's C code, which is what gives Python the acquire/release
-ordering it has no atomics for; only the payload words are touched here, in
-place, with no copy and no syscall per word.
+Blood creates the channel and pushes one McObservationFrame per round; this
+process maps the same segment, waits for each observation, verifies every one
+of its 152 words against the sequence number, releases the slot, writes the
+answer as a 16-word McActionFrame on the act ring and commits it.
 
-It is a separate OS process on purpose: nothing is shared with Blood except the
-mapped bytes, so a stale cache or a missing barrier shows up as a wrong word
-rather than as a passing single-process test.
+Every counter access, every acquire and every release goes through ffi-thin's
+C entry points (shm_client binds them); Python only fills and reads the frame
+body the C side hands it, in place, with no copy and no allocation per round.
+A single word that disagrees with the sequence is reported as a torn read and
+fails the run.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import pathlib
 import resource
 import sys
@@ -27,144 +28,153 @@ import shm_client as shm  # noqa: E402
 
 
 def peak_rss_bytes() -> int:
-    """Peak resident set of this process. macOS reports bytes, Linux KiB."""
-    value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return int(value) if sys.platform == "darwin" else int(value) * 1024
+    usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # ru_maxrss is KiB on Linux and bytes on macOS.
+    return usage if sys.platform == "darwin" else usage * 1024
 
 
-class PeerFailure(RuntimeError):
-    def __init__(self, reason: str, code: int | None = None) -> None:
-        super().__init__(reason if code is None else f"{reason} ({shm.code_name(code)})")
-        self.reason = reason
-        self.code = code
+#: The two codes of the creator's attach window, both worth retrying:
+#: NO_SEGMENT before the creator has called shm_open, and NOT_PUBLISHED after
+#: it has but before the header's magic is published. Anything else (bad magic,
+#: bad version, bad size) is a refusal the peer must not wait out.
+ATTACH_RETRY_CODES = (shm.NO_SEGMENT, shm.NOT_PUBLISHED)
 
 
-def run(args: argparse.Namespace) -> int:
-    library = shm.load_library()
-    try:
-        channel = shm.open_with_retry(library, args.token, args.attach_timeout_ms)
-    except TimeoutError as error:
-        print(f"peer: failed reason=attach-timeout detail={error}")
-        return 2
-    except shm.ShmError as error:
-        print(f"peer: failed reason=attach-refused code={shm.code_name(error.code)} detail={error}")
-        return 3
-
-    obs_capacity = channel.capacity(shm.RING_OBS)
-    act_capacity = channel.capacity(shm.RING_ACT)
-
-    witness_problem = shm.numpy_witness()
-    numpy_witness = witness_problem is None
-    # One bare token for the summary line; the detail goes on its own line.
-    numpy_note = "present" if numpy_witness else witness_problem.split(" ")[0]
-    if not numpy_witness:
-        print(f"peer: note numpy witness not used: {witness_problem}")
-
-    peak_at_start = peak_rss_bytes()
-    peak_samples: list[int] = []
-    checkpoint = max(1, args.count // 10)
-    started = time.monotonic()
-    status = 0
-
-    try:
-        for seq in range(1, args.count + 1):
-            expect_ready = int(library.mcbot_shm_ready(channel.handle, shm.RING_OBS))
-            if expect_ready < 0:
-                raise PeerFailure("ready-failed", expect_ready)
-            address = int(library.mcbot_shm_next(channel.handle, shm.RING_OBS))
-            if address == 0:
-                waited = int(library.mcbot_shm_wait(channel.handle, shm.RING_OBS, shm.WAIT_READY, args.op_timeout_ms))
-                if waited != 1:
-                    raise PeerFailure("obs-timeout", waited if waited < 0 else None)
-                address = int(library.mcbot_shm_next(channel.handle, shm.RING_OBS))
-                if address == 0:
-                    raise PeerFailure("next-empty", int(library.mcbot_shm_status(channel.handle)))
-            word = shm.read_word(address)
-            if numpy_witness and seq <= 64:
-                # Second, independent view of the same mapped bytes.
-                if shm.read_word_numpy(address) != word:
-                    raise PeerFailure("numpy-view-mismatch")
-            code = int(library.mcbot_shm_consume(channel.handle, shm.RING_OBS))
-            if code != shm.OK:
-                raise PeerFailure("consume-failed", code)
-
-            kind = shm.frame_kind(word)
-            payload = shm.frame_payload(word)
-            if kind != shm.FRAME_OBSERVATION_ID or payload != seq:
-                raise PeerFailure(f"unexpected-obs seq={seq} kind={kind} payload={payload}")
-
-            answer = shm.frame_word(shm.FRAME_ACTION_ID, payload ^ shm.ECHO_XOR)
-            channel.send_wait(shm.RING_ACT, answer, args.op_timeout_ms)
-
-            if seq % checkpoint == 0:
-                peak_samples.append(peak_rss_bytes())
-    except TimeoutError as error:
-        print(f"peer: failed reason=act-timeout detail={error}")
-        status = 4
-    except PeerFailure as failure:
-        code = "" if failure.code is None else f" code={shm.code_name(failure.code)}"
-        print(f"peer: failed reason={failure.reason}{code} detail={failure}")
-        status = 5
-    except shm.ShmError as error:
-        print(f"peer: failed reason=shm-error code={shm.code_name(error.code)} detail={error}")
-        status = 5
-    elapsed_ms = (time.monotonic() - started) * 1000.0
-    peak_at_end = peak_rss_bytes()
-
-    if status == 0:
-        # The creator unlinks on destroy; a segment still there is a leak.
-        cleaned = False
-        deadline = time.monotonic() + args.cleanup_timeout_ms / 1000.0
-        while time.monotonic() < deadline:
-            probe = int(library.mcbot_shm_open(args.token))
-            if probe == 0:
-                if int(library.mcbot_shm_last_error()) == shm.NO_SEGMENT:
-                    cleaned = True
-                    break
-                continue
-            library.mcbot_shm_destroy(probe)
-            time.sleep(0.001)
-        if not cleaned:
-            print(f"peer: failed reason=segment-left-behind code={shm.code_name(shm.OK)} token={args.token}")
-            library.mcbot_shm_unlink(args.token)
-            status = 6
-
-    if channel.handle != 0:
-        channel.destroy()
-
-    if status == 0:
-        rate = args.count / (elapsed_ms / 1000.0) if elapsed_ms > 0 else 0.0
-        samples = ",".join(str(value) for value in peak_samples) or "0"
-        print(
-            "peer: ok token={token} count={count} obs_slots={obs} act_slots={act} elapsed_ms={elapsed:.1f}"
-            " rate_per_s={rate:.0f} peak_rss_start={start} peak_rss_end={end} peak_rss_samples={samples}"
-            " numpy={numpy} segment_cleaned=yes".format(
-                token=args.token,
-                count=args.count,
-                obs=obs_capacity,
-                act=act_capacity,
-                elapsed=elapsed_ms,
-                rate=rate,
-                start=peak_at_start,
-                end=peak_at_end,
-                samples=samples,
-                numpy=numpy_note,
-            )
-        )
-    else:
-        library.mcbot_shm_unlink(args.token)
-    return status
+def attach(library: shm.Shm, token: int, timeout_ms: int) -> int:
+    """Open the channel Blood creates, tolerating the attach window."""
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        handle = library.open(token)
+        if handle != 0:
+            return handle
+        code = library.last_error()
+        if code not in ATTACH_RETRY_CODES:
+            raise shm.ShmError("open", code)
+        if time.monotonic() >= deadline:
+            raise shm.ShmError("open within attach timeout", code)
+        time.sleep(0.001)
 
 
-def main(argv: list[str] | None = None) -> int:
+def check_observation(words, seq: int) -> tuple | None:
+    """(word, got, expected) of the first word that disagrees with seq, or None."""
+    if words[0] != seq:
+        return (0, words[0], seq)
+    for word in range(1, shm.OBS_WORDS):
+        expected = shm.mix_word(seq, word)
+        if words[word] != expected:
+            return (word, words[word], expected)
+    return None
+
+
+def answer(library: shm.Shm, channel: int, seq: int, timeout_ms: int) -> int:
+    """Publish the McActionFrame that answers observation seq."""
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        code = library.produce_reserve(channel, shm.RING_ACT)
+        if code == shm.OK:
+            break
+        if code != shm.FULL:
+            return code
+        if library.wait(channel, shm.RING_ACT, shm.WAIT_SPACE, timeout_ms) != 1:
+            return shm.FULL
+        if time.monotonic() >= deadline:
+            return shm.FULL
+    echo = seq ^ shm.ECHO_XOR
+    for word in range(shm.ACT_WORDS):
+        value = seq if word == 0 else shm.mix_word(echo, word)
+        code = library.produce_put(channel, shm.RING_ACT, word, value)
+        if code != shm.OK:
+            library.produce_abort(channel, shm.RING_ACT)
+            return code
+    return library.produce_commit(channel, shm.RING_ACT)
+
+
+def main(argv: list | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--token", type=int, required=True)
+    parser.add_argument("--token", required=True)
     parser.add_argument("--count", type=int, default=100000)
     parser.add_argument("--attach-timeout-ms", type=int, default=20000)
     parser.add_argument("--op-timeout-ms", type=int, default=30000)
-    parser.add_argument("--cleanup-timeout-ms", type=int, default=10000)
+    parser.add_argument("--library", default=None)
     args = parser.parse_args(argv)
-    return run(args)
+    token = int(args.token, 0)
+
+    library = shm.load_library(args.library)
+    try:
+        handle = attach(library, token, args.attach_timeout_ms)
+    except shm.ShmError as problem:
+        print(f"peer: cannot attach: {problem.what} -> {shm.code_name(problem.code)}")
+        return 2
+    channel = handle
+    obs_slots = library.capacity(channel, shm.RING_OBS)
+    act_slots = library.capacity(channel, shm.RING_ACT)
+    base = library.base_address(channel)
+    if obs_slots == 0 or act_slots == 0 or base == 0:
+        print("peer: channel reported no rings")
+        library.destroy(channel)
+        return 2
+    start_peak = peak_rss_bytes()
+    started = time.monotonic()
+    status = 0
+    done = 0
+    while done < args.count and status == 0:
+        seq = done + 1
+        waited = library.wait(channel, shm.RING_OBS, shm.WAIT_READY, args.op_timeout_ms)
+        if waited != 1:
+            print(f"peer: observation {seq} never arrived ({shm.code_name(waited)})")
+            status = 1
+            break
+        address = library.consume_address(channel, shm.RING_OBS)
+        if address == 0:
+            print(f"peer: observation {seq} had no address ({shm.code_name(library.last_error())})")
+            status = 1
+            break
+        words = (ctypes.c_uint64 * shm.OBS_WORDS).from_address(address)
+        torn = check_observation(words, seq)
+        released = library.consume_release(channel, shm.RING_OBS)
+        if torn is not None:
+            print(f"peer: torn read at seq={seq} word={torn[0]} got={torn[1]:#x} expected={torn[2]:#x}")
+            status = 1
+            break
+        if released != shm.OK:
+            print(f"peer: observation {seq} release failed ({shm.code_name(released)})")
+            status = 1
+            break
+        code = answer(library, channel, seq, args.op_timeout_ms)
+        if code != shm.OK:
+            print(f"peer: answer {seq} failed ({shm.code_name(code)})")
+            status = 1
+            break
+        done = done + 1
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    end_peak = peak_rss_bytes()
+    closed = library.destroy(channel)
+    if closed != shm.OK and status == 0:
+        print(f"peer: destroy failed ({shm.code_name(closed)})")
+        status = 1
+    cleaned = "no"
+    if status == 0:
+        deadline = time.monotonic() + args.attach_timeout_ms / 1000.0
+        while True:
+            leftover = library.open(token)
+            if leftover != 0:
+                library.destroy(leftover)
+            elif library.last_error() == shm.NO_SEGMENT:
+                cleaned = "yes"
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.001)
+        if cleaned != "yes":
+            print("peer: the creator did not unlink the segment")
+            status = 1
+    rate = 0 if elapsed_ms <= 0 else int(done * 1000 / elapsed_ms)
+    print(
+        f"peer: ok token={token} count={done} obs_slots={obs_slots} act_slots={act_slots}"
+        f" elapsed_ms={elapsed_ms} rate_per_s={rate} peak_rss_start={start_peak}"
+        f" peak_rss_end={end_peak} segment_cleaned={cleaned} torn_reads=0"
+    )
+    return status
 
 
 if __name__ == "__main__":

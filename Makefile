@@ -49,7 +49,14 @@ MCBOT_CFLAGS ?= -Wall -Wextra -Werror -fPIC -mmacosx-version-min=$(MACOSX_DEPLOY
 else
 MCBOT_CFLAGS ?= -Wall -Wextra -Werror -fPIC
 endif
-export CFLAGS MCBOT_CFLAGS MACOSX_DEPLOYMENT_TARGET
+# glibc before 2.34 keeps shm_open/shm_unlink in librt, so every link this
+# Makefile drives needs -lrt on Linux (see docs/blood-notes.md).
+ifeq ($(UNAME_S),Linux)
+SHM_LIBS ?= -lrt
+else
+SHM_LIBS ?=
+endif
+export CFLAGS MCBOT_CFLAGS MACOSX_DEPLOYMENT_TARGET SHM_LIBS
 
 .PHONY: all verify dirs toolchain ffi-thin-lib ffi-thin-dylib codegen codegen-check unittest \
         c-warnings dep-matrix blood-check blood-warnings blood-test build smoke \
@@ -94,7 +101,7 @@ endif
 ffi-thin-dylib: $(FFI_THIN_SO)
 
 $(FFI_THIN_SO): $(FFI_THIN_OBJ)
-	@$(CC) $(FFI_THIN_SO_FLAGS) -o $@ $(FFI_THIN_OBJ)
+	@$(CC) $(FFI_THIN_SO_FLAGS) -o $@ $(FFI_THIN_OBJ) $(SHM_LIBS)
 	@printf 'ffi-thin: $@ (the ctypes peer loads this)\n'
 
 $(FFI_THIN_LIB): $(FFI_THIN_OBJ)
@@ -178,6 +185,6 @@ shm-roundtrip: dirs ffi-thin-dylib build
 shm-asan: dirs
 	@mkdir -p $(BUILD)/ffi-thin
 	@$(CC) $(CFLAGS) $(MCBOT_CFLAGS) -fsanitize=address -I$(ROOT)/ffi-thin/include \
-		$(ROOT)/tests/shm-poc/asan_driver.c $(ROOT)/ffi-thin/src/mcbot_shm.c -o $(BUILD)/ffi-thin/shm_asan
+		$(ROOT)/tests/shm-poc/asan_driver.c $(ROOT)/ffi-thin/src/mcbot_shm.c $(SHM_LIBS) -o $(BUILD)/ffi-thin/shm_asan
 	@$(BUILD)/ffi-thin/shm_asan
 	@printf 'shm-asan: clean under AddressSanitizer\n'

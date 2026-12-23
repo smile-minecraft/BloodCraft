@@ -1,402 +1,512 @@
 #!/usr/bin/env python3
-"""Negative cases for the shared-memory channel: a header rewritten from outside.
+"""Header-tampering, ownership and concurrency cases for the shared-memory channel.
 
-Review finding this exists to keep fixed: push/pop used to trust the capacities
-in the shared header, so a peer that raised them made the writer run past the
-end of the ring (observed on the 2043rd word) and a peer that zeroed them made
-the reader divide by zero. ffi-thin now validates the geometry once at
-create/open, caches it per process and treats the head and tail counters as
-untrusted on every access.
+Run by 'make shm-roundtrip' (off the hot path, after the 100,000 rounds) and
+callable on its own:
 
-Each case below maps a live segment, rewrites a header word *from outside the
-protocol* (a plain ctypes store into the mapping, which is exactly what a
-hostile or buggy third process can do) and then asserts that ffi-thin refuses
-with a code instead of touching memory it does not own. The canary case proves
-the absence of an out-of-bounds write, not just the presence of an error code.
+    python3 tests/shm-poc/negative.py
+
+Every case builds a real channel on a token of its own, tampers with the mapped
+header the way a crashing peer or a stale writer would, and asserts that
+ffi-thin refuses the segment with a named MCBOT_SHM_* code instead of trusting
+it. Two cases spawn processes: reclaiming a segment whose owner has died, and
+racing N creators on one dead segment, which must leave exactly one winner.
 """
 
 from __future__ import annotations
 
-import _posixshmem
-import ctypes
 import os
-import subprocess
 import pathlib
+import subprocess
 import sys
+import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import shm_client as shm  # noqa: E402
 
-# Unique per process, so parallel checkouts never share a segment name.
-TOKEN_BASE = (os.getpid() << 32) | 0x6D636279
+HERE = pathlib.Path(__file__).resolve().parent
+RACERS = 4
+RACE_ROUNDS = 30
+
+DEAD_OWNER_CHILD = (
+    "import sys, shm_client as sc\n"
+    "lib = sc.load_library()\n"
+    "token = int(sys.argv[1])\n"
+    "handle = lib.create(token, 4, 4)\n"
+    "print('child', handle, lib.last_error(), flush=True)\n"
+)
+
+RACER = (
+    "import sys, time, shm_client as sc\n"
+    "lib = sc.load_library()\n"
+    "token = int(sys.argv[1])\n"
+    "start = float(sys.argv[2])\n"
+    "while time.time() < start:\n"
+    "    time.sleep(0.0002)\n"
+    "handle = lib.create(token, 4, 4)\n"
+    "print('racer', handle, lib.last_error(), flush=True)\n"
+)
 
 
-def _base(library: ctypes.CDLL, channel: shm.Channel) -> int:
-    base = channel.base_address()
-    if base == 0:
-        raise shm.ShmError("base_address", shm.BAD_HANDLE)
-    return base
+def _env() -> dict:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(HERE) + os.pathsep + env.get("PYTHONPATH", "")
+    return env
 
 
-def _write_u16(library: ctypes.CDLL, channel: shm.Channel, field: str, value: int) -> None:
-    ctypes.c_uint16.from_address(_base(library, channel) + shm.OFFSETS[field]).value = value
+def fresh_token(library: shm.Shm, salt: int) -> int:
+    """A token no other case uses, with any leftover segment of that name gone."""
+    token = (library.process_token(salt) | 1) & 0x7FFFFFFFFFFFFFFF
+    library.unlink(token)
+    return token
 
 
-def _write_u32(library: ctypes.CDLL, channel: shm.Channel, field: str, value: int) -> None:
-    ctypes.c_uint32.from_address(_base(library, channel) + shm.OFFSETS[field]).value = value
-
-
-def _write_u64(library: ctypes.CDLL, channel: shm.Channel, field: str, value: int) -> None:
-    ctypes.c_uint64.from_address(_base(library, channel) + shm.OFFSETS[field]).value = value
-
-
-def _fill(library: ctypes.CDLL, channel: shm.Channel, ring: int, count: int) -> int:
-    """Pushes count words (1..count); returns the last code it saw."""
-    code = shm.OK
-    for value in range(1, count + 1):
-        code = int(library.mcbot_shm_push(channel.handle, ring, value))
-        if code != shm.OK:
-            break
-    return code
-
-
-def _pair(library: ctypes.CDLL, token: int, slots: int) -> tuple[shm.Channel, shm.Channel]:
-    creator = shm.Channel.create(library, token, slots, slots)
-    peer = shm.Channel.open(library, token)
-    return creator, peer
-
-
-def _destroy(*channels: shm.Channel) -> None:
-    for channel in channels:
-        if channel.handle != 0:
-            channel.destroy()
-
-
-def case_capacity_zeroed(library: ctypes.CDLL) -> tuple[bool, str]:
-    """obs_slots = 0 must not divide by zero or let one more word through."""
-    creator, peer = _pair(library, TOKEN_BASE + 1, 8)
-    try:
-        if _fill(library, creator, shm.RING_OBS, 8) != shm.OK:
-            return False, "could not fill the ring"
-        if int(library.mcbot_shm_push(creator.handle, shm.RING_OBS, 99)) != shm.FULL:
-            return False, "the ninth push should be FULL"
-        _write_u32(library, creator, "obs_slots", 0)
-        code = int(library.mcbot_shm_push(creator.handle, shm.RING_OBS, 99))
-        if code != shm.FULL:
-            return False, f"a zeroed capacity let a push through: {shm.code_name(code)}"
-        cached = int(library.mcbot_shm_capacity(creator.handle, shm.RING_OBS))
-        if cached != 8:
-            return False, f"the cached capacity changed to {cached}"
-        drained = []
-        for _ in range(8):
-            word = int(library.mcbot_shm_pop(peer.handle, shm.RING_OBS))
-            if word == 0:
-                return False, "the peer could not drain the ring after the tamper"
-            drained.append(word)
-        if drained != list(range(1, 9)):
-            return False, f"drained words changed: {drained}"
-        return True, "zeroed capacity: no divide by zero, cached capacity still 8, ring drained in order"
-    finally:
-        _destroy(peer, creator)
-
-
-def case_capacity_huge(library: ctypes.CDLL) -> tuple[bool, str]:
-    """A raised capacity must not write past the obs ring into the act ring."""
-    creator, peer = _pair(library, TOKEN_BASE + 2, 8)
-    try:
-        canary_address = int(library.mcbot_shm_reserve(peer.handle, shm.RING_ACT))
-        if canary_address == 0:
-            return False, "could not reserve the canary slot"
-        canary = 0x0C0FFEE0DEADBEEF
-        shm.write_word(canary_address, canary)
-        if _fill(library, creator, shm.RING_OBS, 8) != shm.OK:
-            return False, "could not fill the ring"
-        _write_u32(library, creator, "obs_slots", 0xFFFFFFFF)
-        code = int(library.mcbot_shm_push(creator.handle, shm.RING_OBS, 99))
-        if code != shm.FULL:
-            return False, f"a raised capacity let a push through: {shm.code_name(code)}"
-        if shm.read_word(canary_address) != canary:
-            return False, "the tampered push overwrote the neighbouring act slot"
-        return True, "raised capacity: push still FULL, act-ring canary untouched"
-    finally:
-        _destroy(peer, creator)
-
-
-def case_head_huge(library: ctypes.CDLL) -> tuple[bool, str]:
-    """A garbage head counter must be refused, not turned into an index."""
-    creator, peer = _pair(library, TOKEN_BASE + 3, 8)
-    try:
-        if _fill(library, creator, shm.RING_OBS, 1) != shm.OK:
-            return False, "could not push one word"
-        _write_u64(library, creator, "obs_head", 0xFFFFFFFFFFFFFFFF)
-        code = int(library.mcbot_shm_push(creator.handle, shm.RING_OBS, 99))
-        if code != shm.CORRUPT:
-            return False, f"push with a garbage head returned {shm.code_name(code)}"
-        ready = int(library.mcbot_shm_ready(peer.handle, shm.RING_OBS))
-        if ready != shm.CORRUPT:
-            return False, f"ready with a garbage head returned {shm.code_name(ready)}"
-        if int(library.mcbot_shm_next(peer.handle, shm.RING_OBS)) != 0:
-            return False, "next handed out an address for a garbage head"
-        if int(library.mcbot_shm_pop(peer.handle, shm.RING_OBS)) != 0:
-            return False, "pop returned a word for a garbage head"
-        return True, "garbage head: push, ready, next and pop all refuse with CORRUPT"
-    finally:
-        _destroy(peer, creator)
-
-
-def case_head_gap(library: ctypes.CDLL) -> tuple[bool, str]:
-    """More words in flight than the ring holds is corrupt, not a wrapped index."""
-    creator, peer = _pair(library, TOKEN_BASE + 4, 4)
-    try:
-        if _fill(library, creator, shm.RING_OBS, 2) != shm.OK:
-            return False, "could not push two words"
-        _write_u64(library, creator, "obs_head", 7)
-        code = int(library.mcbot_shm_push(creator.handle, shm.RING_OBS, 99))
-        if code != shm.CORRUPT:
-            return False, f"push with an oversized gap returned {shm.code_name(code)}"
-        ready = int(library.mcbot_shm_ready(peer.handle, shm.RING_OBS))
-        if ready != shm.CORRUPT:
-            return False, f"ready with an oversized gap returned {shm.code_name(ready)}"
-        return True, "oversized gap: push and ready refuse with CORRUPT"
-    finally:
-        _destroy(peer, creator)
-
-
-def case_tail_ahead(library: ctypes.CDLL) -> tuple[bool, str]:
-    """A tail past the head is corrupt on both sides."""
-    creator, peer = _pair(library, TOKEN_BASE + 5, 8)
-    try:
-        if _fill(library, creator, shm.RING_OBS, 1) != shm.OK:
-            return False, "could not push one word"
-        _write_u64(library, creator, "obs_tail", 5)
-        code = int(library.mcbot_shm_push(creator.handle, shm.RING_OBS, 99))
-        if code != shm.CORRUPT:
-            return False, f"push with tail ahead of head returned {shm.code_name(code)}"
-        ready = int(library.mcbot_shm_ready(peer.handle, shm.RING_OBS))
-        if ready != shm.CORRUPT:
-            return False, f"ready with tail ahead of head returned {shm.code_name(ready)}"
-        return True, "tail ahead of head: push and ready refuse with CORRUPT"
-    finally:
-        _destroy(peer, creator)
-
-
-def case_magic_rewritten(library: ctypes.CDLL) -> tuple[bool, str]:
-    """A rewritten magic is refused on the live handle and on a fresh open."""
-    creator, peer = _pair(library, TOKEN_BASE + 6, 8)
-    try:
-        _write_u32(library, creator, "magic", 0xDEADBEEF)
-        code = int(library.mcbot_shm_push(creator.handle, shm.RING_OBS, 1))
-        if code != shm.BAD_MAGIC:
-            return False, f"push after a rewritten magic returned {shm.code_name(code)}"
-        status = int(library.mcbot_shm_status(creator.handle))
-        if status != shm.BAD_MAGIC:
-            return False, f"status after a rewritten magic returned {shm.code_name(status)}"
-        handle = int(library.mcbot_shm_open(TOKEN_BASE + 6))
-        if handle != 0:
-            library.mcbot_shm_destroy(handle)
-            return False, "open accepted a rewritten magic"
-        last = int(library.mcbot_shm_last_error())
-        if last != shm.BAD_MAGIC:
-            return False, f"open reported {shm.code_name(last)} for a rewritten magic"
-        return True, "rewritten magic: push, status and open all refuse with BAD_MAGIC"
-    finally:
-        _destroy(peer, creator)
-
-
-def case_version_mismatch(library: ctypes.CDLL) -> tuple[bool, str]:
-    """A header from another ABI revision is a clear BAD_VERSION, not a hang."""
-    creator, peer = _pair(library, TOKEN_BASE + 7, 8)
-    try:
-        _write_u16(library, creator, "abi_version", 99)
-        handle = int(library.mcbot_shm_open(TOKEN_BASE + 7))
-        if handle != 0:
-            library.mcbot_shm_destroy(handle)
-            return False, "open accepted an unknown ABI revision"
-        last = int(library.mcbot_shm_last_error())
-        if last != shm.BAD_VERSION:
-            return False, f"open reported {shm.code_name(last)} for a wrong version"
-        return True, "wrong abi_version: open refuses with BAD_VERSION"
-    finally:
-        _destroy(peer, creator)
-
-
-def case_size_mismatch(library: ctypes.CDLL) -> tuple[bool, str]:
-    """Geometry that no longer matches the segment is a clear BAD_SIZE."""
-    creator, peer = _pair(library, TOKEN_BASE + 8, 8)
-    try:
-        _write_u32(library, creator, "act_slots", 7)
-        handle = int(library.mcbot_shm_open(TOKEN_BASE + 8))
-        if handle != 0:
-            library.mcbot_shm_destroy(handle)
-            return False, "open accepted a geometry that does not fit the segment"
-        last = int(library.mcbot_shm_last_error())
-        if last != shm.BAD_SIZE:
-            return False, f"open reported {shm.code_name(last)} for a stale geometry"
-        _write_u32(library, creator, "act_slots", 8)
-        _write_u64(library, creator, "segment_bytes", 999999)
-        handle = int(library.mcbot_shm_open(TOKEN_BASE + 8))
-        if handle != 0:
-            library.mcbot_shm_destroy(handle)
-            return False, "open accepted a segment_bytes that does not match the mapping"
-        last = int(library.mcbot_shm_last_error())
-        if last != shm.BAD_SIZE:
-            return False, f"open reported {shm.code_name(last)} for a wrong segment_bytes"
-        return True, "wrong slots or segment_bytes: open refuses with BAD_SIZE"
-    finally:
-        _destroy(peer, creator)
-
-
-def case_not_published(library: ctypes.CDLL) -> tuple[bool, str]:
-    """A creator that has not published its header yet is retried, not fatal."""
-    creator, peer = _pair(library, TOKEN_BASE + 9, 8)
-    try:
-        _write_u32(library, creator, "magic", 0)
-        handle = int(library.mcbot_shm_open(TOKEN_BASE + 9))
-        if handle != 0:
-            library.mcbot_shm_destroy(handle)
-            return False, "open accepted an unpublished header"
-        last = int(library.mcbot_shm_last_error())
-        if last != shm.NOT_PUBLISHED:
-            return False, f"open reported {shm.code_name(last)} for an unpublished header"
-        return True, "unpublished header: open reports NOT_PUBLISHED so a peer can retry"
-    finally:
-        _destroy(peer, creator)
-
-
-def case_zero_word_and_roles(library: ctypes.CDLL) -> tuple[bool, str]:
-    """0 is never a word, and a handle may only touch the rings it owns."""
-    creator, peer = _pair(library, TOKEN_BASE + 10, 4)
-    try:
-        if int(library.mcbot_shm_push(creator.handle, shm.RING_OBS, 0)) != shm.BAD_ARGUMENT:
-            return False, "push accepted the 0 sentinel"
-        if int(library.mcbot_shm_push(creator.handle, shm.RING_ACT, 1)) != shm.WRONG_ROLE:
-            return False, "the creator pushed on the act ring"
-        if int(library.mcbot_shm_ready(creator.handle, shm.RING_OBS)) != shm.WRONG_ROLE:
-            return False, "the creator consumed its own obs ring"
-        if int(library.mcbot_shm_push(peer.handle, shm.RING_OBS, 1)) != shm.WRONG_ROLE:
-            return False, "the peer pushed on the obs ring"
-        return True, "0 refused as a word; both handles refused on the other ring"
-    finally:
-        _destroy(peer, creator)
-
-
-def case_absent_segment(library: ctypes.CDLL) -> tuple[bool, str]:
-    """An absent segment is NO_SEGMENT for open and unlink, never a hang."""
-    token = TOKEN_BASE + 11
-    library.mcbot_shm_unlink(token)
-    handle = int(library.mcbot_shm_open(token))
-    if handle != 0:
-        library.mcbot_shm_destroy(handle)
-        return False, "open found a segment that was never created"
-    last = int(library.mcbot_shm_last_error())
-    if last != shm.NO_SEGMENT:
-        return False, f"open reported {shm.code_name(last)} for an absent segment"
-    if int(library.mcbot_shm_unlink(token)) != shm.NO_SEGMENT:
-        return False, "unlink did not report NO_SEGMENT for an absent segment"
-    return True, "absent segment: open and unlink both report NO_SEGMENT"
-
-
-def case_live_owner_is_not_replaced(library: ctypes.CDLL) -> tuple[bool, str]:
-    """A second create() on a live channel is BUSY and leaves the first intact."""
-    token = TOKEN_BASE + 12
-    creator, peer = _pair(library, token, 4)
-    try:
-        second = int(library.mcbot_shm_create(token, 4, 4))
-        if second != 0:
-            library.mcbot_shm_destroy(second)
-            return False, "a second create() took over a live segment"
-        last = int(library.mcbot_shm_last_error())
-        if last != shm.BUSY:
-            return False, f"the second create() reported {shm.code_name(last)}"
-        again = shm.Channel.open(library, token)
-        again.destroy()
-        return True, "live owner: second create() reports BUSY, first segment still opens"
-    finally:
-        _destroy(peer, creator)
-
-
-def case_dead_owner_is_reclaimed(library: ctypes.CDLL) -> tuple[bool, str]:
-    """A segment left by a process that exited without destroy() is replaced."""
-    token = TOKEN_BASE + 13
-    child = (
-        "import os, sys; sys.path.insert(0, sys.argv[1]); import shm_client as shm;"
-        "lib = shm.load_library(); shm.Channel.create(lib, int(sys.argv[2]), 4, 4); os._exit(0)"
+def run_child(library: shm.Shm, code: str, *extra: str) -> str:
+    done = subprocess.run(
+        [sys.executable, "-c", code, *extra],
+        capture_output=True,
+        text=True,
+        env=_env(),
+        timeout=60,
     )
-    here = os.path.dirname(os.path.abspath(__file__))
-    subprocess.run([sys.executable, "-c", child, here, str(token)], check=True, timeout=30)
-    creator = int(library.mcbot_shm_create(token, 4, 4))
+    if done.returncode != 0:
+        raise RuntimeError(f"child exited {done.returncode}: {done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+def die_leaving_segment(library: shm.Shm, token: int) -> int:
+    """Create a channel in a child that exits without destroying it; return its pid."""
+    done = subprocess.Popen(
+        [sys.executable, "-c", DEAD_OWNER_CHILD, str(token)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_env(),
+    )
+    out, err = done.communicate(timeout=60)
+    if done.returncode != 0 or not out.startswith("child"):
+        raise RuntimeError(f"dead-owner child failed: {out!r} {err!r}")
+    handle = int(out.split()[1])
+    if handle == 0:
+        raise RuntimeError("dead-owner child could not create the channel")
+    return done.pid
+
+
+def case_absent_segment(library: shm.Shm):
+    token = fresh_token(library, 101)
+    handle = library.open(token)
+    code = library.last_error()
+    return handle == 0 and code == shm.NO_SEGMENT, f"open -> {shm.code_name(code)}"
+
+
+def case_zero_sized_object(library: shm.Shm):
+    token = fresh_token(library, 102)
+    library.raw_create(token, 0)
+    opened = library.open(token)
+    open_code = library.last_error()
+    created = library.create(token, 4, 4)
+    create_code = library.last_error()
+    library.raw_unlink(token)
+    passed = opened == 0 and open_code == shm.NOT_PUBLISHED and created == 0 and create_code == shm.BUSY
+    return passed, f"open -> {shm.code_name(open_code)}, create -> {shm.code_name(create_code)}"
+
+
+def case_undersized_object(library: shm.Shm):
+    token = fresh_token(library, 103)
+    library.raw_create(token, 64)
+    opened = library.open(token)
+    open_code = library.last_error()
+    created = library.create(token, 4, 4)
+    create_code = library.last_error()
+    library.raw_unlink(token)
+    # macOS rounds a shm object up to a whole page, so 64 bytes reads back as a
+    # full page of zeros there: indistinguishable from an unpublished header.
+    expected = shm.NOT_PUBLISHED if sys.platform == "darwin" else shm.BAD_SIZE
+    passed = opened == 0 and open_code == expected and created == 0 and create_code == shm.BUSY
+    return passed, f"open -> {shm.code_name(open_code)}, create -> {shm.code_name(create_code)}"
+
+
+def case_header_tamper(library: shm.Shm):
+    """magic, abi_version, header_bytes, geometry, slots: each refusal expected."""
+    token = fresh_token(library, 104)
+    creator = library.create(token, 4, 4)
     if creator == 0:
-        last = int(library.mcbot_shm_last_error())
-        library.mcbot_shm_unlink(token)
-        return False, f"a dead owner's segment was not reclaimed: {shm.code_name(last)}"
-    library.mcbot_shm_destroy(creator)
-    return True, "dead owner: the abandoned segment is replaced"
-
-
-def case_unsized_object(library: ctypes.CDLL) -> tuple[bool, str]:
-    """shm_open before ftruncate is a state to retry, not a size error."""
-    token = TOKEN_BASE + 14
-    name = f"/mcb2_{token:016x}"
-    os.close(_posixshmem.shm_open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+        return False, f"create -> {shm.code_name(library.last_error())}"
+    peer = library.open(token)
+    if peer == 0:
+        library.destroy(creator)
+        return False, f"open -> {shm.code_name(library.last_error())}"
+    base = library.base_address(creator)
+    problems = []
+    magic = base + library.channel_offset("magic")
+    version = base + library.channel_offset("abi_version")
+    header_bytes = base + library.channel_offset("header_bytes")
+    act_offset = base + library.channel_offset("act_offset")
+    obs_slots = base + library.channel_offset("obs_slots")
     try:
-        handle = int(library.mcbot_shm_open(token))
-        if handle != 0:
-            library.mcbot_shm_destroy(handle)
-            return False, "open accepted an unsized object"
-        last = int(library.mcbot_shm_last_error())
-        if last != shm.NOT_PUBLISHED:
-            return False, f"open reported {shm.code_name(last)} for an unsized object"
-        if int(library.mcbot_shm_create(token, 4, 4)) != 0:
-            return False, "create() replaced an object whose owner it cannot know"
-        return True, "unsized object: open says retry, create() leaves it alone"
+        for name, address, size, value, expected in (
+            ("magic", magic, 4, 0xDEADBEEF, shm.BAD_MAGIC),
+            ("abi_version", version, 2, shm.SHM_ABI_VERSION + 1, shm.BAD_VERSION),
+            ("header_bytes", header_bytes, 2, shm.SHM_HEADER_BYTES - 64, shm.BAD_VERSION),
+            ("act_offset", act_offset, 8, library.read_u64(act_offset) + 64, shm.BAD_SIZE),
+            ("obs_slots", obs_slots, 4, 0, shm.BAD_SIZE),
+        ):
+            if size == 4:
+                saved = library.read_u32(address)
+                library.write_u32(address, value)
+            elif size == 2:
+                saved = int.from_bytes(address_bytes(address, 2), "little")
+                library.write_u16(address, value)
+            else:
+                saved = library.read_u64(address)
+                library.write_u64(address, value)
+            opened = library.open(token)
+            code = library.last_error()
+            status = library.status(creator)
+            if opened != 0:
+                library.destroy(opened)
+                problems.append(f"{name} accepted")
+            elif code != expected:
+                problems.append(f"{name} -> {shm.code_name(code)} not {shm.code_name(expected)}")
+            if status != expected:
+                problems.append(f"{name} status -> {shm.code_name(status)}")
+            if size == 4:
+                library.write_u32(address, saved)
+            elif size == 2:
+                library.write_u16(address, saved)
+            else:
+                library.write_u64(address, saved)
+        reopened = library.open(token)
+        if reopened == 0:
+            problems.append(f"restored header refused: {shm.code_name(library.last_error())}")
+        else:
+            library.destroy(reopened)
     finally:
-        library.mcbot_shm_unlink(token)
+        library.destroy(peer)
+        library.destroy(creator)
+        library.unlink(token)
+    return not problems, "; ".join(problems) if problems else "all five tampers refused with their codes"
 
 
-CASES = [
-    ("capacity zeroed", case_capacity_zeroed),
-    ("capacity raised above the segment", case_capacity_huge),
-    ("head counter garbage", case_head_huge),
-    ("head to tail gap larger than the ring", case_head_gap),
-    ("tail ahead of head", case_tail_ahead),
-    ("magic rewritten", case_magic_rewritten),
-    ("abi version mismatch", case_version_mismatch),
-    ("size mismatch", case_size_mismatch),
-    ("header not published yet", case_not_published),
-    ("zero word and wrong roles", case_zero_word_and_roles),
-    ("absent segment", case_absent_segment),
-    ("live owner is not replaced", case_live_owner_is_not_replaced),
-    ("dead owner is reclaimed", case_dead_owner_is_reclaimed),
-    ("unsized object", case_unsized_object),
-]
+def address_bytes(address: int, count: int) -> bytes:
+    return (shm.ctypes.c_ubyte * count).from_address(address)[:]
 
 
-def run(library: ctypes.CDLL) -> list[tuple[str, bool, str]]:
-    results: list[tuple[str, bool, str]] = []
-    for name, function in CASES:
+def case_role_refusals(library: shm.Shm):
+    token = fresh_token(library, 105)
+    creator = library.create(token, 4, 4)
+    peer = library.open(token)
+    if creator == 0 or peer == 0:
+        return False, "could not create and open"
+    try:
+        checks = (
+            ("creator consumes obs", library.consume_ready(creator, shm.RING_OBS), shm.WRONG_ROLE),
+            ("creator produces act", library.produce_reserve(creator, shm.RING_ACT), shm.WRONG_ROLE),
+            ("peer produces obs", library.produce_reserve(peer, shm.RING_OBS), shm.WRONG_ROLE),
+            ("peer consumes act", library.consume_ready(peer, shm.RING_ACT), shm.WRONG_ROLE),
+            ("peer heartbeats", library.heartbeat(peer, 1), shm.WRONG_ROLE),
+            ("peer opens control", library.control_begin(peer), shm.WRONG_ROLE),
+            ("peer control_put", library.control_put(peer, "default_count", 1), shm.BAD_ARGUMENT),
+        )
+        problems = [
+            f"{what} -> {shm.code_name(code)} not {shm.code_name(expected)}"
+            for what, code, expected in checks
+            if code != expected
+        ]
+    finally:
+        library.destroy(peer)
+        library.destroy(creator)
+        library.unlink(token)
+    return not problems, "; ".join(problems) if problems else "every wrong-role call refused"
+
+
+def case_word_range(library: shm.Shm):
+    token = fresh_token(library, 106)
+    creator = library.create(token, 4, 4)
+    peer = library.open(token)
+    if creator == 0 or peer == 0:
+        return False, "could not create and open"
+    problems = []
+    try:
+        if library.produce_reserve(creator, shm.RING_OBS) != shm.OK:
+            problems.append("reserve failed")
+        if library.produce_put(creator, shm.RING_OBS, shm.OBS_WORDS, 1) != shm.BAD_ARGUMENT:
+            problems.append("word one past the frame was accepted")
+        if library.produce_put(creator, shm.RING_OBS, shm.OBS_FIELDS["seq"], 9) != shm.OK:
+            problems.append("in-range word refused")
+        if library.produce_commit(creator, shm.RING_OBS) != shm.OK:
+            problems.append("commit failed")
+        if library.consume_get(peer, shm.RING_OBS, shm.OBS_WORDS + 3) != 0:
+            problems.append("out-of-range read returned data")
+        if library.consume_get(peer, shm.RING_OBS, shm.OBS_FIELDS["seq"]) != 9:
+            problems.append("in-range read returned the wrong word")
+        if library.consume_release(peer, shm.RING_OBS) != shm.OK:
+            problems.append("release failed")
+    finally:
+        library.destroy(peer)
+        library.destroy(creator)
+        library.unlink(token)
+    return not problems, "; ".join(problems) if problems else "word bounds enforced on both sides"
+
+
+def case_max_geometry_open(library: shm.Shm):
+    """The largest legal geometry must stay openable, and anything larger refused.
+
+    macOS reports a POSIX shm object rounded up to whole pages, so the object a
+    peer sees for the largest legal geometry is the geometry cap rounded to one
+    page. open() accepts an object up to that rounded cap and then validates the
+    geometry the header claims; an object past the cap is BAD_SIZE, and create()
+    treats it as busy rather than reclaiming it.
+    """
+    page = os.sysconf("SC_PAGESIZE")
+    token = fresh_token(library, 112)
+    creator = library.create(token, shm.SHM_MAX_SLOTS, shm.SHM_MAX_SLOTS)
+    create_code = library.last_error()
+    if creator == 0:
+        return False, f"create(max slots) -> {shm.code_name(create_code)}"
+    peer = library.open(token)
+    open_code = library.last_error()
+    geometry_ok = (
+        peer != 0
+        and library.capacity(peer, shm.RING_OBS) == shm.SHM_MAX_SLOTS
+        and library.capacity(peer, shm.RING_ACT) == shm.SHM_MAX_SLOTS
+    )
+    library.destroy(peer)
+    library.destroy(creator)
+    oversized = fresh_token(library, 113)
+    library.raw_create(oversized, shm.SHM_MAX_SEGMENT_BYTES + 2 * page)
+    refused = library.open(oversized)
+    refused_code = library.last_error()
+    claimed = library.create(oversized, 4, 4)
+    claim_code = library.last_error()
+    library.raw_unlink(oversized)
+    passed = (
+        geometry_ok
+        and refused == 0
+        and refused_code == shm.BAD_SIZE
+        and claimed == 0
+        and claim_code == shm.BUSY
+    )
+    return passed, (
+        f"max open -> {shm.code_name(open_code)}, oversized open -> {shm.code_name(refused_code)},"
+        f" create -> {shm.code_name(claim_code)}"
+    )
+
+
+def case_corrupt_counters(library: shm.Shm):
+    token = fresh_token(library, 107)
+    creator = library.create(token, 4, 4)
+    peer = library.open(token)
+    if creator == 0 or peer == 0:
+        return False, "could not create and open"
+    base = library.base_address(creator)
+    head = base + library.channel_offset("obs_head")
+    tail = base + library.channel_offset("obs_tail")
+    saved = library.read_u64(tail)
+    problems = []
+    try:
+        library.write_u64(tail, library.read_u64(head) + 5)
+        if library.consume_ready(peer, shm.RING_OBS) != shm.CORRUPT:
+            problems.append("tail past head was not refused")
+        if library.produce_reserve(creator, shm.RING_OBS) != shm.CORRUPT:
+            problems.append("producer did not refuse a tail past head")
+    finally:
+        library.write_u64(tail, saved)
+        library.destroy(peer)
+        library.destroy(creator)
+        library.unlink(token)
+    return not problems, "; ".join(problems) if problems else "counters out of order refused"
+
+
+def case_control_block(library: shm.Shm):
+    token = fresh_token(library, 108)
+    creator = library.create(token, 4, 4)
+    peer = library.open(token)
+    if creator == 0 or peer == 0:
+        return False, "could not create and open"
+    problems = []
+    try:
+        if library.heartbeat(creator, 77) != shm.OK:
+            problems.append("heartbeat failed")
+        if library.control_get(creator, "heartbeat") != 77:
+            problems.append("creator did not read its own heartbeat")
+        if library.control_get(peer, "heartbeat") != 77:
+            problems.append("peer could not read the heartbeat")
+        if library.control_begin(creator) != shm.OK:
+            problems.append("control_begin failed")
+        if library.heartbeat(creator, 78) != shm.BAD_ARGUMENT:
+            problems.append("heartbeat inside an open control block was accepted")
+        if library.control_put(creator, "default_count", 3) != shm.OK:
+            problems.append("control_put failed")
+        if library.control_put(creator, "seq", 1) != shm.BAD_ARGUMENT:
+            problems.append("the seq word was writable through control_put")
+        if library.control_commit(creator) != shm.OK:
+            problems.append("control_commit failed")
+        code, words = library.control_snapshot(peer)
+        if code != shm.OK:
+            problems.append(f"snapshot -> {shm.code_name(code)}")
+        elif words[shm.CONTROL_FIELDS["heartbeat"]] != 77 or words[shm.CONTROL_FIELDS["default_count"]] != 3:
+            problems.append(f"snapshot contents {words}")
+        elif words[shm.CONTROL_FIELDS["seq"]] % 2 != 0:
+            problems.append("snapshot taken while the seqlock was odd")
+    finally:
+        library.destroy(peer)
+        library.destroy(creator)
+        library.unlink(token)
+    return not problems, "; ".join(problems) if problems else "seqlock and field rules held"
+
+
+def case_destroy_twice(library: shm.Shm):
+    token = fresh_token(library, 109)
+    creator = library.create(token, 4, 4)
+    if creator == 0:
+        return False, "create failed"
+    first = library.destroy(creator)
+    second = library.destroy(creator)
+    handle_after = library.status(creator)
+    library.unlink(token)
+    passed = first == shm.OK and second == shm.BAD_HANDLE and handle_after == shm.BAD_HANDLE
+    return passed, f"first {shm.code_name(first)}, second {shm.code_name(second)}"
+
+
+def case_dead_owner_reclaim(library: shm.Shm):
+    token = fresh_token(library, 110)
+    try:
+        owner_pid = die_leaving_segment(library, token)
+    except RuntimeError as problem:
+        return False, str(problem)
+    viewer = library.open(token)
+    if viewer == 0:
+        library.unlink(token)
+        return False, f"could not open the abandoned segment: {shm.code_name(library.last_error())}"
+    problems = []
+    base = library.base_address(viewer)
+    owner = base + library.channel_offset("owner_pid")
+    recorded = library.read_u32(owner)
+    try:
+        if recorded != owner_pid:
+            problems.append(f"owner_pid {recorded} is not the child pid {owner_pid}")
+        # A negative pid must never reach kill(); the segment stays owned.
+        library.write_u32(owner, 0xFFFFFFFF)
+        forged = library.create(token, 4, 4)
+        forged_code = library.last_error()
+        if forged != 0:
+            library.destroy(forged)
+            problems.append("create accepted a segment whose owner_pid was 0xFFFFFFFF")
+        elif forged_code != shm.BUSY:
+            problems.append(f"forged owner_pid -> {shm.code_name(forged_code)} not BUSY")
+        library.write_u32(owner, 0)
+        zeroed = library.create(token, 4, 4)
+        if zeroed != 0:
+            library.destroy(zeroed)
+            problems.append("create accepted a segment whose owner_pid was 0")
+        # With the dead owner back in place, create must reclaim the segment.
+        library.write_u32(owner, recorded)
+        reclaimed = library.create(token, 4, 4)
+        reclaim_code = library.last_error()
+        if reclaimed == 0:
+            problems.append(f"dead owner not reclaimed: {shm.code_name(reclaim_code)}")
+        else:
+            library.destroy(reclaimed)
+    finally:
+        library.destroy(viewer)
+        library.unlink(token)
+    return not problems, "; ".join(problems) if problems else "dead owner reclaimed, forged pids refused"
+
+
+def case_orphan_unlink(library: shm.Shm):
+    token = fresh_token(library, 111)
+    try:
+        die_leaving_segment(library, token)
+    except RuntimeError as problem:
+        return False, str(problem)
+    unlinked = library.unlink(token)
+    opened = library.open(token)
+    open_code = library.last_error()
+    passed = unlinked == shm.OK and opened == 0 and open_code == shm.NO_SEGMENT
+    return passed, f"unlink {shm.code_name(unlinked)}, open -> {shm.code_name(open_code)}"
+
+
+def case_concurrent_create(library: shm.Shm):
+    """N processes race to create over one dead segment: exactly one may win."""
+    token = fresh_token(library, 112)
+    double_wins = []
+    rounds = RACE_ROUNDS
+    for round_index in range(rounds):
         try:
-            passed, detail = function(library)
-        except Exception as error:  # noqa: BLE001 - a crash is a failure, not an abort
-            passed, detail = False, f"{type(error).__name__}: {error}"
-        results.append((name, passed, detail))
+            die_leaving_segment(library, token)
+        except RuntimeError as problem:
+            return False, str(problem)
+        start = time.time() + 0.35
+        racers = [
+            subprocess.Popen(
+                [sys.executable, "-c", RACER, str(token), repr(start)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=_env(),
+            )
+            for _ in range(RACERS)
+        ]
+        winners = 0
+        codes = []
+        for racer in racers:
+            out, err = racer.communicate(timeout=60)
+            if racer.returncode != 0 or not out.startswith("racer"):
+                return False, f"racer failed: {out!r} {err!r}"
+            fields = out.split()
+            handle = int(fields[1])
+            code = int(fields[2])
+            codes.append(shm.code_name(code))
+            if handle != 0:
+                winners += 1
+        library.unlink(token)
+        if winners != 1:
+            double_wins.append(f"round {round_index}: {winners} winners ({','.join(codes)})")
+    if double_wins:
+        return False, "; ".join(double_wins[:3])
+    return True, f"{rounds} rounds of {RACERS} racers, one winner each"
+
+
+CASES = (
+    ("absent_segment", case_absent_segment),
+    ("zero_sized_object", case_zero_sized_object),
+    ("undersized_object", case_undersized_object),
+    ("header_tamper", case_header_tamper),
+    ("role_refusals", case_role_refusals),
+    ("word_range", case_word_range),
+    ("max_geometry_open", case_max_geometry_open),
+    ("corrupt_counters", case_corrupt_counters),
+    ("control_block", case_control_block),
+    ("destroy_twice", case_destroy_twice),
+    ("dead_owner_reclaim", case_dead_owner_reclaim),
+    ("orphan_unlink", case_orphan_unlink),
+    ("concurrent_create", case_concurrent_create),
+)
+
+
+def run(library: shm.Shm) -> list:
+    results = []
+    for name, case in CASES:
+        try:
+            passed, detail = case(library)
+        except shm.ShmError as problem:
+            passed, detail = False, f"{problem.what} -> {shm.code_name(problem.code)}"
+        results.append((name, bool(passed), detail))
     return results
 
 
 def main() -> int:
     library = shm.load_library()
     results = run(library)
-    failures = 0
+    failed = 0
     for name, passed, detail in results:
-        mark = "ok" if passed else "FAIL"
-        print(f"negative: {mark} {name}: {detail}")
+        print(f"negative: {'ok' if passed else 'FAIL'} {name}: {detail}")
         if not passed:
-            failures += 1
-    if failures:
-        print(f"negative: {failures} of {len(results)} case(s) failed")
-        return 1
-    print(f"negative: {len(results)} header-tampering case(s) refused as expected")
-    return 0
+            failed += 1
+    print(f"negative: {len(results) - failed}/{len(results)} cases passed")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

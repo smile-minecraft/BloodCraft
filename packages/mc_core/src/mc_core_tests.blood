@@ -1,75 +1,111 @@
 namespace mc_core
 
-test "ffi-thin reports its ABI version" {
-    provide { HostAbi } {
-        assert abi() == 1u32
-    }
-}
-
-test "frames pack and unpack without loss" {
-    let frame = mc_proto.hello(0x0000FFFFFFFFFFFFu64)
-    let word = pack_frame(frame)
+test "a hello frame packs and unpacks through the generated ids" {
+    let word = pack_frame(mc_proto.hello(41u64))
     assert frame_kind(word) == mc_proto.FRAME_HELLO_ID
-    assert frame_payload(word) == 0x0000FFFFFFFFFFFFu64
+    assert frame_kind(word) == hello_kind()
+    assert frame_payload(word) == 41u64
+    assert word == hello_word(41u64)
 }
 
-test "a frame travels both ways through a real shared memory channel" {
-    provide { Shm } {
-        let before = live_channels()
-        let token = process_token(4242u32)
-        let creator = create_channel(token, 8u64, 8u64)
-        assert creator != 0u64
-        assert channel_capacity(creator, RING_OBS) == 8u64
-        assert channel_capacity(creator, RING_ACT) == 8u64
-        assert live_channels() == before + 1u64
+test "every frame kind the table describes survives a round trip" {
+    assert frame_kind(obs_word(7u64)) == observation_kind()
+    assert frame_kind(echo_word(7u64)) == action_kind()
+    assert frame_kind(word_of(mc_proto.FRAME_GOODBYE_ID, 1u64)) == goodbye_kind()
+    assert frame_payload(obs_word(7u64)) == 7u64
+    assert frame_payload(echo_word(7u64)) == 7u64 ^ ECHO_XOR
+    assert frame_count() >= 4u32
+}
 
+test "the frame word tables match the header layout" {
+    assert OBS_WORD_SEQ == 0u32
+    assert OBS_WORD_GOAL_EMBEDDING == 18u32
+    assert OBS_WORD_ENTITIES == 34u32
+    assert OBS_WORD_CLUSTERS == 98u32
+    assert OBS_WORD_RESERVED == 146u32
+    assert OBS_WORDS == 152u32
+    assert ACT_WORD_SEQ == 0u32
+    assert ACT_WORD_BUTTONS == 6u32
+    assert ACT_WORD_ACTION_CODE == 7u32
+    assert ACT_WORD_RESERVED == 14u32
+    assert ACT_WORDS == 16u32
+}
+
+test "the safe default action is do nothing, flagged" {
+    assert SAFE_DEFAULT_ACTION_CODE == ACTION_NONE
+    assert SAFE_DEFAULT_ACTION_CODE == 0u64
+    assert SAFE_DEFAULT_FLAGS == ACTION_FLAG_SAFE_DEFAULT
+    assert SAFE_DEFAULT_FLAGS == 1u64
+    assert ACTION_LOOK == 7u64
+    assert BUTTON_ATTACK == 8u64
+}
+
+test "one observation frame and one answer cross the rings" {
+    provide { Shm } {
+        let token = process_token(4241u32)
+        let creator = create_channel(token, 4u64, 4u64)
+        assert creator != 0u64
+        assert channel_capacity(creator, RING_OBS) == 4u64
+        assert channel_capacity(creator, RING_ACT) == 4u64
+        assert channel_status(creator) == SHM_OK
         let peer = open_channel(token)
         assert peer != 0u64
-        assert live_channels() == before + 2u64
-
-        assert push_word(creator, RING_OBS, hello_word(41u64)) == SHM_OK
+        assert ready(peer, RING_OBS) == 0i32
+        assert frame_reserve(creator, RING_OBS) == SHM_OK
+        assert frame_put(creator, RING_OBS, OBS_WORD_SEQ, 7u64) == SHM_OK
+        assert frame_put(creator, RING_OBS, OBS_WORD_TICK_MS, 70u64) == SHM_OK
+        assert frame_put(creator, RING_OBS, OBS_WORD_GOAL_EMBEDDING, 5u64) == SHM_OK
+        assert frame_put(creator, RING_OBS, OBS_WORD_ENTITIES, 9u64) == SHM_OK
+        assert frame_commit(creator, RING_OBS) == SHM_OK
         assert ready(peer, RING_OBS) == 1i32
-        let observed = pop_word(peer, RING_OBS)
-        assert frame_kind(observed) == mc_proto.FRAME_HELLO_ID
-        assert frame_payload(observed) == 41u64
+        assert frame_get(peer, RING_OBS, OBS_WORD_SEQ) == 7u64
+        assert frame_get(peer, RING_OBS, OBS_WORD_TICK_MS) == 70u64
+        assert frame_get(peer, RING_OBS, OBS_WORD_GOAL_EMBEDDING) == 5u64
+        assert frame_get(peer, RING_OBS, OBS_WORD_ENTITIES) == 9u64
+        assert frame_get(peer, RING_OBS, OBS_WORD_POS_X) == 0u64
+        assert frame_release(peer, RING_OBS) == SHM_OK
         assert ready(peer, RING_OBS) == 0i32
-
-        assert push_word(peer, RING_ACT, echo_word(7u64)) == SHM_OK
+        assert frame_reserve(peer, RING_ACT) == SHM_OK
+        assert frame_put(peer, RING_ACT, ACT_WORD_SEQ, 7u64) == SHM_OK
+        assert frame_put(peer, RING_ACT, ACT_WORD_ACTION_CODE, ACTION_BREAK) == SHM_OK
+        assert frame_put(peer, RING_ACT, ACT_WORD_BUTTONS, BUTTON_ATTACK) == SHM_OK
+        assert frame_commit(peer, RING_ACT) == SHM_OK
         assert ready(creator, RING_ACT) == 1i32
-        assert pop_word(creator, RING_ACT) == echo_word(7u64)
-
-        assert destroy_channel(peer) == SHM_OK
-        assert destroy_channel(creator) == SHM_OK
-        assert live_channels() == before
-    }
-}
-
-test "a full ring refuses the next word and recovers when one leaves" {
-    provide { Shm } {
-        let token = process_token(4243u32)
-        let creator = create_channel(token, 1u64, 1u64)
-        let peer = open_channel(token)
-        assert creator != 0u64 && peer != 0u64
-        assert push_word(creator, RING_OBS, 1u64) == SHM_OK
-        assert push_word(creator, RING_OBS, 2u64) == SHM_FULL
-        assert pop_word(peer, RING_OBS) == 1u64
-        assert push_word(creator, RING_OBS, 3u64) == SHM_OK
-        assert pop_word(peer, RING_OBS) == 3u64
+        assert frame_get(creator, RING_ACT, ACT_WORD_SEQ) == 7u64
+        assert frame_get(creator, RING_ACT, ACT_WORD_ACTION_CODE) == ACTION_BREAK
+        assert frame_get(creator, RING_ACT, ACT_WORD_BUTTONS) == BUTTON_ATTACK
+        assert frame_release(creator, RING_ACT) == SHM_OK
+        assert ready(creator, RING_ACT) == 0i32
         assert destroy_channel(peer) == SHM_OK
         assert destroy_channel(creator) == SHM_OK
     }
 }
 
-test "an empty ring pops 0 and a 0 word is refused" {
+test "a full ring refuses, a word past the frame is refused, and close frees the handle" {
     provide { Shm } {
-        let token = process_token(4244u32)
-        let creator = create_channel(token, 4u64, 4u64)
+        let token = process_token(4242u32)
+        let creator = create_channel(token, 2u64, 2u64)
+        assert creator != 0u64
         let peer = open_channel(token)
-        assert pop_word(peer, RING_OBS) == 0u64
-        assert push_word(creator, RING_OBS, 0u64) == SHM_BAD_ARGUMENT
-        assert ready(peer, RING_OBS) == 0i32
+        assert peer != 0u64
+        assert frame_reserve(creator, RING_OBS) == SHM_OK
+        assert frame_put(creator, RING_OBS, OBS_WORD_SEQ, 1u64) == SHM_OK
+        assert frame_put(creator, RING_OBS, OBS_WORDS, 1u64) == SHM_BAD_ARGUMENT
+        assert frame_commit(creator, RING_OBS) == SHM_OK
+        assert frame_get(peer, RING_OBS, OBS_WORDS) == 0u64
+        assert frame_reserve(creator, RING_OBS) == SHM_OK
+        assert frame_put(creator, RING_OBS, OBS_WORD_SEQ, 2u64) == SHM_OK
+        assert frame_commit(creator, RING_OBS) == SHM_OK
+        assert frame_reserve(creator, RING_OBS) == SHM_FULL
+        assert wait_ready(peer, RING_OBS, 2u64) == 1i32
+        assert frame_release(peer, RING_OBS) == SHM_OK
+        assert frame_release(peer, RING_OBS) == SHM_OK
+        assert frame_release(peer, RING_OBS) == SHM_EMPTY
+        assert wait_ready(peer, RING_OBS, 2u64) == 0i32
         assert destroy_channel(peer) == SHM_OK
         assert destroy_channel(creator) == SHM_OK
+        assert channel_status(creator) == SHM_BAD_HANDLE
+        assert destroy_channel(creator) == SHM_BAD_HANDLE
     }
 }
 
@@ -77,11 +113,19 @@ test "each handle may only produce on its own ring" {
     provide { Shm } {
         let token = process_token(4245u32)
         let creator = create_channel(token, 4u64, 4u64)
+        assert creator != 0u64
         let peer = open_channel(token)
+        assert peer != 0u64
         assert ready(creator, RING_OBS) == SHM_WRONG_ROLE
-        assert push_word(creator, RING_ACT, 1u64) == SHM_WRONG_ROLE
+        assert frame_reserve(creator, RING_ACT) == SHM_WRONG_ROLE
+        assert frame_reserve(peer, RING_OBS) == SHM_WRONG_ROLE
         assert ready(peer, RING_ACT) == SHM_WRONG_ROLE
-        assert push_word(peer, RING_OBS, 1u64) == SHM_WRONG_ROLE
+        assert frame_release(creator, RING_OBS) == SHM_WRONG_ROLE
+        assert frame_release(peer, RING_ACT) == SHM_WRONG_ROLE
+        assert wait_ready(creator, RING_OBS, 1u64) == SHM_WRONG_ROLE
+        assert wait_space(peer, RING_OBS, 1u64) == SHM_WRONG_ROLE
+        assert wait_ready(peer, RING_ACT, 1u64) == SHM_WRONG_ROLE
+        assert wait_space(creator, RING_ACT, 1u64) == SHM_WRONG_ROLE
         assert destroy_channel(peer) == SHM_OK
         assert destroy_channel(creator) == SHM_OK
     }
@@ -91,9 +135,77 @@ test "waiting longer than the channel has data is bounded" {
     provide { Shm } {
         let token = process_token(4246u32)
         let creator = create_channel(token, 4u64, 4u64)
+        assert creator != 0u64
         let peer = open_channel(token)
+        assert peer != 0u64
         assert wait_ready(peer, RING_OBS, 2u64) == 0i32
         assert wait_space(creator, RING_OBS, 2u64) == 1i32
+        assert destroy_channel(peer) == SHM_OK
+        assert destroy_channel(creator) == SHM_OK
+    }
+}
+
+test "an answer that arrives in time is accepted and counted" {
+    provide { Shm } {
+        let token = process_token(4249u32)
+        let creator = create_channel(token, 2u64, 2u64)
+        assert creator != 0u64
+        let peer = open_channel(token)
+        assert peer != 0u64
+        assert frame_reserve(peer, RING_ACT) == SHM_OK
+        assert frame_put(peer, RING_ACT, ACT_WORD_SEQ, 1u64) == SHM_OK
+        assert frame_put(peer, RING_ACT, ACT_WORD_ACTION_CODE, ACTION_WALK) == SHM_OK
+        assert frame_commit(peer, RING_ACT) == SHM_OK
+        assert core_tick(creator, 1u64, 20u64) == TICK_ANSWERED
+        assert control_get(creator, CONTROL_HEARTBEAT) == 1u64
+        assert control_get(creator, CONTROL_POLICY_SEQ) == 1u64
+        assert control_get(creator, CONTROL_POLICY_COUNT) == 1u64
+        assert control_get(creator, CONTROL_DEFAULT_COUNT) == 0u64
+        assert control_get(creator, CONTROL_STALE_COUNT) == 0u64
+        assert ready(peer, RING_OBS) == 1i32
+        assert destroy_channel(peer) == SHM_OK
+        assert destroy_channel(creator) == SHM_OK
+    }
+}
+
+test "a policy timeout applies the safe default and keeps the heartbeat" {
+    provide { Shm } {
+        let token = process_token(4248u32)
+        let creator = create_channel(token, 2u64, 2u64)
+        assert creator != 0u64
+        // Nobody answers. The first two ticks publish an observation and time
+        // out; with both slots full the next two still tick and still take the
+        // safe default instead of stalling on the ring.
+        assert core_tick(creator, 1u64, 1u64) == TICK_SAFE_DEFAULT
+        assert core_tick(creator, 2u64, 1u64) == TICK_SAFE_DEFAULT
+        assert core_tick(creator, 3u64, 1u64) == TICK_OBS_FULL
+        assert core_tick(creator, 4u64, 1u64) == TICK_OBS_FULL
+        assert control_get(creator, CONTROL_HEARTBEAT) == 4u64
+        assert control_get(creator, CONTROL_HEARTBEAT_MS) > 0u64
+        assert control_get(creator, CONTROL_DEFAULT_COUNT) == 4u64
+        assert control_get(creator, CONTROL_POLICY_COUNT) == 0u64
+        assert control_get(creator, CONTROL_STALE_COUNT) == 0u64
+        assert destroy_channel(creator) == SHM_OK
+    }
+}
+
+test "a late answer is dropped as stale and the tick takes the safe default" {
+    provide { Shm } {
+        let token = process_token(4250u32)
+        let creator = create_channel(token, 2u64, 2u64)
+        assert creator != 0u64
+        let peer = open_channel(token)
+        assert peer != 0u64
+        // An answer for another sequence is already waiting: it belongs to
+        // nobody, so it must not be applied.
+        assert frame_reserve(peer, RING_ACT) == SHM_OK
+        assert frame_put(peer, RING_ACT, ACT_WORD_SEQ, 9u64) == SHM_OK
+        assert frame_commit(peer, RING_ACT) == SHM_OK
+        assert core_tick(creator, 1u64, 5u64) == TICK_SAFE_DEFAULT
+        assert control_get(creator, CONTROL_STALE_COUNT) == 1u64
+        assert control_get(creator, CONTROL_POLICY_COUNT) == 0u64
+        assert control_get(creator, CONTROL_DEFAULT_COUNT) == 1u64
+        assert control_get(creator, CONTROL_HEARTBEAT) == 1u64
         assert destroy_channel(peer) == SHM_OK
         assert destroy_channel(creator) == SHM_OK
     }
@@ -102,11 +214,14 @@ test "waiting longer than the channel has data is bounded" {
 test "an absent channel is refused with a code and destroy leaves nothing" {
     provide { Shm } {
         let token = process_token(4247u32)
+        let before = live_channels()
         assert open_channel(token) == 0u64
         assert shm_last_error() == SHM_NO_SEGMENT
         let creator = create_channel(token, 2u64, 2u64)
         assert creator != 0u64
+        assert live_channels() == before + 1u64
         assert destroy_channel(creator) == SHM_OK
+        assert live_channels() == before
         assert open_channel(token) == 0u64
         assert shm_last_error() == SHM_NO_SEGMENT
     }
@@ -114,6 +229,115 @@ test "an absent channel is refused with a code and destroy leaves nothing" {
 
 test "the self-check drives the whole ffi chain" {
     provide { Shm, HostAbi } {
+        assert abi() == 1u32
         assert self_check() == 0
+    }
+}
+
+test "an observation tick is the core clock, not the sequence" {
+    provide { Shm } {
+        let token = process_token(4251u32)
+        let creator = create_channel(token, 2u64, 2u64)
+        assert creator != 0u64
+        let peer = open_channel(token)
+        assert peer != 0u64
+        let before = monotonic_ms()
+        assert before > 0u64
+        assert frame_reserve(creator, RING_OBS) == SHM_OK
+        assert write_observation(creator, 1u64) == SHM_OK
+        assert frame_commit(creator, RING_OBS) == SHM_OK
+        let first = frame_get(peer, RING_OBS, OBS_WORD_TICK_MS)
+        assert frame_get(peer, RING_OBS, OBS_WORD_SEQ) == 1u64
+        assert frame_release(peer, RING_OBS) == SHM_OK
+        // A sequence about 11 days past any uptime: if tick_ms were the
+        // sequence, this frame's tick would run away with it.
+        let far = monotonic_ms() + 1000000000u64
+        assert frame_reserve(creator, RING_OBS) == SHM_OK
+        assert write_observation(creator, far) == SHM_OK
+        assert frame_commit(creator, RING_OBS) == SHM_OK
+        let second = frame_get(peer, RING_OBS, OBS_WORD_TICK_MS)
+        assert frame_get(peer, RING_OBS, OBS_WORD_SEQ) == far
+        assert frame_release(peer, RING_OBS) == SHM_OK
+        let after = monotonic_ms()
+        assert first >= before
+        assert first <= after
+        assert second >= first
+        assert second <= after
+        assert second < far
+        assert destroy_channel(peer) == SHM_OK
+        assert destroy_channel(creator) == SHM_OK
+    }
+}
+
+test "write_observation clears every reserved word" {
+    provide { Shm } {
+        let token = process_token(4254u32)
+        let creator = create_channel(token, 2u64, 2u64)
+        assert creator != 0u64
+        let peer = open_channel(token)
+        assert peer != 0u64
+        // Frame writes land in place, so an aborted reservation leaves garbage
+        // in the slot the next reservation hands out again.
+        assert frame_reserve(creator, RING_OBS) == SHM_OK
+        let word = 0u32
+        while word < OBS_RESERVED_WORDS {
+            assert frame_put(creator, RING_OBS, OBS_WORD_RESERVED + word, 0xBEEF0000u64 + word.to_u64()) == SHM_OK
+            word = word + 1u32
+        }
+        assert frame_abort(creator, RING_OBS) == SHM_OK
+        assert frame_reserve(creator, RING_OBS) == SHM_OK
+        assert write_observation(creator, 3u64) == SHM_OK
+        assert frame_commit(creator, RING_OBS) == SHM_OK
+        assert ready(peer, RING_OBS) == 1i32
+        let check = 0u32
+        while check < OBS_RESERVED_WORDS {
+            assert frame_get(peer, RING_OBS, OBS_WORD_RESERVED + check) == 0u64
+            check = check + 1u32
+        }
+        assert frame_release(peer, RING_OBS) == SHM_OK
+        assert destroy_channel(peer) == SHM_OK
+        assert destroy_channel(creator) == SHM_OK
+    }
+}
+
+test "core_tick spends one deadline however many stale answers arrive" {
+    provide { Shm } {
+        let token = process_token(4253u32)
+        let creator = create_channel(token, 2u64, 4u64)
+        assert creator != 0u64
+        let peer = open_channel(token)
+        assert peer != 0u64
+        // Four answers for other sequences are already waiting. The tick drops
+        // all four as stale inside one deadline, never one deadline per stale.
+        let queued = 0u32
+        while queued < 4u32 {
+            assert frame_reserve(peer, RING_ACT) == SHM_OK
+            assert frame_put(peer, RING_ACT, ACT_WORD_SEQ, 90u64 + queued.to_u64()) == SHM_OK
+            assert frame_commit(peer, RING_ACT) == SHM_OK
+            queued = queued + 1u32
+        }
+        let started = monotonic_ms()
+        assert core_tick(creator, 1u64, 40u64) == TICK_SAFE_DEFAULT
+        let stale_burst = monotonic_ms() - started
+        assert control_get(creator, CONTROL_STALE_COUNT) == 4u64
+        assert control_get(creator, CONTROL_DEFAULT_COUNT) == 1u64
+        assert control_get(creator, CONTROL_HEARTBEAT) == 1u64
+        assert control_get(creator, CONTROL_HEARTBEAT_MS) >= started
+        assert stale_burst < 120u64
+        // One stale answer and then silence: the tick waits out the rest of
+        // its one 40 ms deadline, not a fresh one.
+        assert frame_reserve(peer, RING_ACT) == SHM_OK
+        assert frame_put(peer, RING_ACT, ACT_WORD_SEQ, 99u64) == SHM_OK
+        assert frame_commit(peer, RING_ACT) == SHM_OK
+        let second_started = monotonic_ms()
+        assert core_tick(creator, 2u64, 40u64) == TICK_SAFE_DEFAULT
+        let elapsed = monotonic_ms() - second_started
+        assert control_get(creator, CONTROL_STALE_COUNT) == 5u64
+        assert control_get(creator, CONTROL_DEFAULT_COUNT) == 2u64
+        assert control_get(creator, CONTROL_HEARTBEAT) == 2u64
+        assert elapsed >= 25u64
+        assert elapsed < 120u64
+        assert destroy_channel(peer) == SHM_OK
+        assert destroy_channel(creator) == SHM_OK
     }
 }

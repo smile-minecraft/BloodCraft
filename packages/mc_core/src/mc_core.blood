@@ -1,27 +1,41 @@
 namespace mc_core
 
-/// Phase 0 has exactly one FFI boundary, and this is it: ffi-thin's shared
-/// memory channel. Every parameter and result is a fixed-width integer, so no
-/// struct layout, string or allocator crosses the boundary.
+/// The only FFI boundary of the core: ffi-thin's shared memory channel.
+/// Every parameter and result is a fixed-width integer, so no struct layout,
+/// string or allocator crosses the boundary.
 ///
-/// The channel is bidirectional (obs: creator -> peer, act: peer -> creator)
-/// and each direction is single-producer/single-consumer. A handle from create
-/// produces obs and consumes act; a handle from open does the reverse, and
-/// ffi-thin refuses the wrong role rather than letting a caller corrupt a ring.
+/// The channel carries two kinds of fixed-size frame: McObservationFrame on
+/// the obs ring (creator -> peer) and McActionFrame on the act ring (peer ->
+/// creator). Each ring is single-producer/single-consumer and lock-free; the
+/// control block in the header is a single-writer sequence lock the core
+/// writes through heartbeat()/control_*. A handle from create produces obs,
+/// consumes act and is the only writer of the control block; a handle from
+/// open does the reverse, and ffi-thin refuses the wrong role rather than
+/// letting a caller corrupt a ring.
 extern service Shm {
     fn create(token: u64, obs_slots: u64, act_slots: u64) -> u64 = "mcbot_shm_create";
     fn open(token: u64) -> u64 = "mcbot_shm_open";
     fn destroy(channel: u64) -> i32 = "mcbot_shm_destroy";
     fn unlink(token: u64) -> i32 = "mcbot_shm_unlink";
     fn last_error() -> i32 = "mcbot_shm_last_error";
-    fn push(channel: u64, ring: i32, value: u64) -> i32 = "mcbot_shm_push";
-    fn pop(channel: u64, ring: i32) -> u64 = "mcbot_shm_pop";
-    fn ready(channel: u64, ring: i32) -> i32 = "mcbot_shm_ready";
-    fn wait(channel: u64, ring: i32, what: i32, timeout_ms: u64) -> i32 = "mcbot_shm_wait";
+    fn status(channel: u64) -> i32 = "mcbot_shm_status";
     fn capacity(channel: u64, ring: i32) -> u64 = "mcbot_shm_capacity";
     fn live_channels() -> u64 = "mcbot_shm_live_channels";
-    fn status(channel: u64) -> i32 = "mcbot_shm_status";
     fn process_token(salt: u32) -> u64 = "mcbot_shm_process_token";
+    fn produce_reserve(channel: u64, ring: i32) -> i32 = "mcbot_shm_produce_reserve";
+    fn produce_put(channel: u64, ring: i32, word: u32, value: u64) -> i32 = "mcbot_shm_produce_put";
+    fn produce_commit(channel: u64, ring: i32) -> i32 = "mcbot_shm_produce_commit";
+    fn produce_abort(channel: u64, ring: i32) -> i32 = "mcbot_shm_produce_abort";
+    fn consume_ready(channel: u64, ring: i32) -> i32 = "mcbot_shm_consume_ready";
+    fn consume_get(channel: u64, ring: i32, word: u32) -> u64 = "mcbot_shm_consume_get";
+    fn consume_release(channel: u64, ring: i32) -> i32 = "mcbot_shm_consume_release";
+    fn wait(channel: u64, ring: i32, what: i32, timeout_ms: u64) -> i32 = "mcbot_shm_wait";
+    fn heartbeat(channel: u64, tick: u64) -> i32 = "mcbot_shm_heartbeat";
+    fn control_begin(channel: u64) -> i32 = "mcbot_shm_control_begin";
+    fn control_put(channel: u64, field: u32, value: u64) -> i32 = "mcbot_shm_control_put";
+    fn control_commit(channel: u64) -> i32 = "mcbot_shm_control_commit";
+    fn control_get(channel: u64, field: u32) -> u64 = "mcbot_shm_control_get";
+    fn monotonic_ms() -> u64 = "mcbot_shm_monotonic_ms";
 }
 
 /// The version facade of ffi-thin/include/mcbot.h.
@@ -32,28 +46,157 @@ extern service HostAbi {
 /// MCBOT_SHM_OK from ffi-thin/include/mcbot_shm.h.
 pub const SHM_OK: i32 = 0
 
-/// MCBOT_SHM_FULL from ffi-thin/include/mcbot_shm.h.
+/// MCBOT_SHM_FULL: the produced ring has no room for another frame.
 pub const SHM_FULL: i32 = -1
 
-/// MCBOT_SHM_BAD_ARGUMENT from ffi-thin/include/mcbot_shm.h.
+/// MCBOT_SHM_EMPTY: the consumed ring has no frame to retire.
+pub const SHM_EMPTY: i32 = -2
+
+/// MCBOT_SHM_BAD_HANDLE: the handle is closed or was never a handle.
+pub const SHM_BAD_HANDLE: i32 = -3
+
+/// MCBOT_SHM_BAD_ARGUMENT: a ring, word, field or reservation was refused.
 pub const SHM_BAD_ARGUMENT: i32 = -4
 
-/// MCBOT_SHM_NO_SEGMENT from ffi-thin/include/mcbot_shm.h.
+/// MCBOT_SHM_NO_SEGMENT: no shared-memory segment exists for the token.
 pub const SHM_NO_SEGMENT: i32 = -5
 
-/// MCBOT_SHM_WRONG_ROLE from ffi-thin/include/mcbot_shm.h.
+/// MCBOT_SHM_BAD_MAGIC: the header is not a channel of this layout family.
+pub const SHM_BAD_MAGIC: i32 = -6
+
+/// MCBOT_SHM_BAD_VERSION: the header is another ABI revision or header size.
+pub const SHM_BAD_VERSION: i32 = -7
+
+/// MCBOT_SHM_BAD_SIZE: the segment or its geometry contradicts the header.
+pub const SHM_BAD_SIZE: i32 = -8
+
+/// MCBOT_SHM_IO: an OS call failed; the segment state is unknown.
+pub const SHM_IO: i32 = -9
+
+/// MCBOT_SHM_WRONG_ROLE: this handle does not own that side of the ring.
 pub const SHM_WRONG_ROLE: i32 = -10
 
-/// MCBOT_SHM_CORRUPT from ffi-thin/include/mcbot_shm.h.
+/// MCBOT_SHM_CORRUPT: counters or a sequence lock could not be trusted.
 pub const SHM_CORRUPT: i32 = -11
+
+/// MCBOT_SHM_NOT_PUBLISHED: the header is not published yet.
+pub const SHM_NOT_PUBLISHED: i32 = -12
+
+/// MCBOT_SHM_BUSY: the token belongs to a segment whose creator may be alive.
+pub const SHM_BUSY: i32 = -13
 
 /// Ring selectors from ffi-thin/include/mcbot_shm.h.
 pub const RING_OBS: i32 = 0
 pub const RING_ACT: i32 = 1
 
-/// What mcbot_shm_wait waits for.
+/// What Shm.wait waits for.
 pub const WAIT_READY: i32 = 0
 pub const WAIT_SPACE: i32 = 1
+
+/// Word indexes of McObservationFrame, mirrored from mcbot_shm.h. Word n of a
+/// slot is the u64 at byte offset 8 * n; tests/shm-poc/test_contract.py fails
+/// if these numbers, the header macros and the Python mirror disagree.
+pub const OBS_WORD_SEQ: u32 = 0u32
+pub const OBS_WORD_TICK_MS: u32 = 1u32
+pub const OBS_WORD_POS_X: u32 = 2u32
+pub const OBS_WORD_POS_Y: u32 = 3u32
+pub const OBS_WORD_POS_Z: u32 = 4u32
+pub const OBS_WORD_YAW_MILLI: u32 = 5u32
+pub const OBS_WORD_PITCH_MILLI: u32 = 6u32
+pub const OBS_WORD_VEL_X: u32 = 7u32
+pub const OBS_WORD_VEL_Y: u32 = 8u32
+pub const OBS_WORD_VEL_Z: u32 = 9u32
+pub const OBS_WORD_HEALTH_MILLI: u32 = 10u32
+pub const OBS_WORD_HUNGER_MILLI: u32 = 11u32
+pub const OBS_WORD_OWN_FLAGS: u32 = 12u32
+pub const OBS_WORD_DIMENSION: u32 = 13u32
+pub const OBS_WORD_ENTITY_COUNT: u32 = 14u32
+pub const OBS_WORD_CLUSTER_COUNT: u32 = 15u32
+pub const OBS_WORD_GOAL_DIMS: u32 = 16u32
+pub const OBS_WORD_GOAL_HASH: u32 = 17u32
+pub const OBS_WORD_GOAL_EMBEDDING: u32 = 18u32
+pub const OBS_WORD_ENTITIES: u32 = 34u32
+pub const OBS_WORD_CLUSTERS: u32 = 98u32
+pub const OBS_WORD_RESERVED: u32 = 146u32
+
+/// Reserved words at the end of an observation frame; the core writes all of
+/// them as zero.
+pub const OBS_RESERVED_WORDS: u32 = 6u32
+
+/// Word count and Top-K sizes of McObservationFrame.
+pub const OBS_WORDS: u32 = 152u32
+pub const OBS_ENTITIES: u64 = 8u64
+pub const OBS_CLUSTERS: u64 = 8u64
+pub const OBS_EMBEDDING_DIMS: u64 = 16u64
+pub const OBS_ENTITY_WORDS: u32 = 8u32
+pub const OBS_CLUSTER_WORDS: u32 = 6u32
+
+/// Word indexes of McActionFrame, mirrored from mcbot_shm.h.
+pub const ACT_WORD_SEQ: u32 = 0u32
+pub const ACT_WORD_TICK_MS: u32 = 1u32
+pub const ACT_WORD_MOVE_FORWARD_MILLI: u32 = 2u32
+pub const ACT_WORD_MOVE_STRAFE_MILLI: u32 = 3u32
+pub const ACT_WORD_LOOK_YAW_MILLI: u32 = 4u32
+pub const ACT_WORD_LOOK_PITCH_MILLI: u32 = 5u32
+pub const ACT_WORD_BUTTONS: u32 = 6u32
+pub const ACT_WORD_ACTION_CODE: u32 = 7u32
+pub const ACT_WORD_FLAGS: u32 = 8u32
+pub const ACT_WORD_HOTBAR_SLOT: u32 = 9u32
+pub const ACT_WORD_TARGET_ENTITY: u32 = 10u32
+pub const ACT_WORD_TARGET_X: u32 = 11u32
+pub const ACT_WORD_TARGET_Y: u32 = 12u32
+pub const ACT_WORD_TARGET_Z: u32 = 13u32
+pub const ACT_WORD_RESERVED: u32 = 14u32
+
+/// Word count of McActionFrame.
+pub const ACT_WORDS: u32 = 16u32
+
+/// Action codes of McActionFrame.action_code (MCBOT_SHM_ACTION_*).
+pub const ACTION_NONE: u64 = 0u64
+pub const ACTION_WALK: u64 = 1u64
+pub const ACTION_JUMP: u64 = 2u64
+pub const ACTION_BREAK: u64 = 3u64
+pub const ACTION_PLACE: u64 = 4u64
+pub const ACTION_ATTACK: u64 = 5u64
+pub const ACTION_USE: u64 = 6u64
+pub const ACTION_LOOK: u64 = 7u64
+pub const ACTION_SWIM: u64 = 8u64
+pub const ACTION_RESPAWN: u64 = 9u64
+
+/// Action flag bits (McActionFrame.flags).
+pub const ACTION_FLAG_NONE: u64 = 0u64
+pub const ACTION_FLAG_SAFE_DEFAULT: u64 = 1u64
+
+/// Key bits of McActionFrame.buttons (MCBOT_SHM_BUTTON_*).
+pub const BUTTON_JUMP: u64 = 1u64
+pub const BUTTON_SNEAK: u64 = 2u64
+pub const BUTTON_SPRINT: u64 = 4u64
+pub const BUTTON_ATTACK: u64 = 8u64
+pub const BUTTON_USE: u64 = 16u64
+pub const BUTTON_INVENTORY: u64 = 32u64
+pub const BUTTON_DROP: u64 = 64u64
+pub const BUTTON_SWAP: u64 = 128u64
+
+/// The safe default action the core applies when the policy misses its
+/// deadline: do nothing this tick. Action NONE, flagged so the rest of the
+/// core knows no policy decided it, with no movement, no view delta, no keys
+/// held and no target. It is the only action that can never break a block,
+/// walk into lava or hit an ally, and it costs one tick, never liveness: the
+/// core keeps heartbeating through it (see core_tick).
+pub const SAFE_DEFAULT_ACTION_CODE: u64 = 0u64
+pub const SAFE_DEFAULT_FLAGS: u64 = 1u64
+
+/// Control-block field selectors (MCBOT_SHM_CONTROL_*). The block is one
+/// sequence lock: the creator writes it, every reader retries until the
+/// sequence is stable, so the fields below are always one consistent snapshot.
+pub const CONTROL_SEQ: u32 = 0u32
+pub const CONTROL_HEARTBEAT: u32 = 1u32
+pub const CONTROL_HEARTBEAT_MS: u32 = 2u32
+pub const CONTROL_POLICY_SEQ: u32 = 3u32
+pub const CONTROL_POLICY_MS: u32 = 4u32
+pub const CONTROL_POLICY_COUNT: u32 = 5u32
+pub const CONTROL_DEFAULT_COUNT: u32 = 6u32
+pub const CONTROL_STALE_COUNT: u32 = 7u32
 
 /// Slots the self-check channel uses; small on purpose.
 pub const SELF_CHECK_SLOTS: u64 = 4u64
@@ -65,9 +208,21 @@ pub const PAYLOAD_MASK: u64 = 0x0000FFFFFFFFFFFFu64
 /// just the sequence number. tests/shm-poc/shm_client.py uses the same value.
 pub const ECHO_XOR: u64 = 0x0000AAAAAAAAAAAAu64
 
+/// Ring geometry and budget of the cross-process round trip.
 pub const ROUNDTRIP_SLOTS: u64 = 1024u64
 pub const ROUNDTRIP_ROUNDS: u64 = 100000u64
 pub const ROUNDTRIP_TIMEOUT_MS: u64 = 30000u64
+
+/// Frames the round trip keeps in flight at once. The transport is stressed
+/// with a pipeline, not lockstep: while the core waits for one answer the
+/// previous frames are still being read on the other side.
+pub const ROUNDTRIP_DEPTH: u64 = 32u64
+
+/// Outcomes of core_tick().
+pub const TICK_ANSWERED: i32 = 0
+pub const TICK_SAFE_DEFAULT: i32 = 1
+pub const TICK_OBS_FULL: i32 = 2
+pub const TICK_HEARTBEAT_FAILED: i32 = -1
 
 /// The ABI version ffi-thin reports. Providing HostAbi is the caller's job:
 /// only a root (main or a test) may provide.
@@ -130,6 +285,23 @@ pub fn echo_word(seq: u64) -> u64 {
     word_of(mc_proto.FRAME_ACTION_ID, seq ^ ECHO_XOR)
 }
 
+/// The 64-bit mixing both peers use for the stress payload of a frame: word i
+/// of the frame for sequence seq is mix_word(seq, i), except word 0 which is
+/// the sequence itself. Every operation is bounded so it wraps nowhere: the
+/// low and high halves of seq are multiplied by 32-bit odd constants (each
+/// product is below 2^64), word is below 152, and the results are combined
+/// with xor and a shift. tests/shm-poc/shm_client.py computes the same value,
+/// which is what lets the peer call any word that disagrees with the sequence
+/// a torn read.
+pub fn mix_word(seq: u64, word: u32) -> u64 {
+    let low = seq & 0xFFFFFFFFu64
+    let high = (seq >> 32u64) & 0xFFFFFFFFu64
+    let a = low * 0x9E3779B9u64
+    let b = high * 0x85EBCA6Bu64
+    let c = word.to_u64() * 0x100000001u64
+    a ^ (b << 16u64) ^ c
+}
+
 /// Creates a channel. 0 means the host refused; shm_last_error() says why.
 pub fn create_channel(token: u64, obs_slots: u64, act_slots: u64) -> u64 needs { Shm } {
     Shm.create(token, obs_slots, act_slots)
@@ -170,22 +342,43 @@ pub fn channel_status(channel: u64) -> i32 needs { Shm } {
     Shm.status(channel)
 }
 
-/// One word out, never blocking: SHM_OK, SHM_FULL or an error code.
-pub fn push_word(channel: u64, ring: i32, word: u64) -> i32 needs { Shm } {
-    Shm.push(channel, ring, word)
+/// Reserves the next slot of a ring this handle produces: SHM_OK, SHM_FULL
+/// when the ring has no room, SHM_WRONG_ROLE on the other ring. The caller
+/// writes the frame with frame_put() and publishes it with frame_commit().
+pub fn frame_reserve(channel: u64, ring: i32) -> i32 needs { Shm } {
+    Shm.produce_reserve(channel, ring)
 }
 
-/// One word in, never blocking: 0 when the ring is empty.
-pub fn pop_word(channel: u64, ring: i32) -> u64 needs { Shm } {
-    Shm.pop(channel, ring)
+/// Writes one word of the reserved frame. A word is one field of the frame:
+/// word n is the u64 at byte offset 8 * n, so the layout constants above and
+/// this call are the whole frame API.
+pub fn frame_put(channel: u64, ring: i32, word: u32, value: u64) -> i32 needs { Shm } {
+    Shm.produce_put(channel, ring, word, value)
 }
 
-/// 1 when a word is waiting, 0 when not, negative on an error.
+/// Publishes the reserved frame: the release store the consumer observes.
+pub fn frame_commit(channel: u64, ring: i32) -> i32 needs { Shm } {
+    Shm.produce_commit(channel, ring)
+}
+
+/// 1 when a frame is waiting on a ring this handle consumes, 0 when not,
+/// negative on an error.
 pub fn ready(channel: u64, ring: i32) -> i32 needs { Shm } {
-    Shm.ready(channel, ring)
+    Shm.consume_ready(channel, ring)
 }
 
-/// Bounded wait for a word. 1 when it arrived, 0 when timeout_ms expired.
+/// Reads one word of the frame waiting to be consumed, 0 when none is waiting.
+pub fn frame_get(channel: u64, ring: i32, word: u32) -> u64 needs { Shm } {
+    Shm.consume_get(channel, ring, word)
+}
+
+/// Retires the frame that was just read: the release store that hands the
+/// slot back to the producer.
+pub fn frame_release(channel: u64, ring: i32) -> i32 needs { Shm } {
+    Shm.consume_release(channel, ring)
+}
+
+/// Bounded wait for a frame. 1 when one arrived, 0 when timeout_ms expired.
 pub fn wait_ready(channel: u64, ring: i32, timeout_ms: u64) -> i32 needs { Shm } {
     Shm.wait(channel, ring, WAIT_READY, timeout_ms)
 }
@@ -195,39 +388,283 @@ pub fn wait_space(channel: u64, ring: i32, timeout_ms: u64) -> i32 needs { Shm }
     Shm.wait(channel, ring, WAIT_SPACE, timeout_ms)
 }
 
-/// Drives the Blood half of the cross-process round trip: one observation in,
-/// one answer out, per round. Returns 0 when every answer carried the expected
-/// sequence number and payload, or a negative stage code:
-///   -1 the channel could not be created, or a push was refused,
+/// Core heartbeat: records this tick in the sequence-locked control block. A
+/// tick that falls back to the safe default action still heartbeats, so a
+/// policy that misses its deadline costs a tick, never the core's liveness.
+pub fn heartbeat(channel: u64, tick: u64) -> i32 needs { Shm } {
+    Shm.heartbeat(channel, tick)
+}
+
+/// The core's monotonic millisecond clock (CLOCK_MONOTONIC), the same clock
+/// ffi-thin stamps into control.heartbeat_ms. An observation's tick and every
+/// tick deadline come from it, so a tick is never a sequence number and a peer
+/// can subtract two observations' ticks for elapsed time.
+pub fn monotonic_ms() -> u64 needs { Shm } {
+    Shm.monotonic_ms()
+}
+
+/// Reads one control-block field through the sequence lock (0 when the field
+/// is unknown or no consistent read was obtained).
+pub fn control_get(channel: u64, field: u32) -> u64 needs { Shm } {
+    Shm.control_get(channel, field)
+}
+
+/// Counts a tick that used the safe default action. The control block is
+/// single-writer (the core itself), so the read-modify-write needs no lock
+/// beyond the sequence lock the write already takes.
+pub fn record_default(channel: u64) -> i32 needs { Shm } {
+    let seen = Shm.control_get(channel, CONTROL_DEFAULT_COUNT)
+    if Shm.control_begin(channel) != SHM_OK {
+        return SHM_CORRUPT
+    }
+    let written = Shm.control_put(channel, CONTROL_DEFAULT_COUNT, seen + 1u64)
+    let committed = Shm.control_commit(channel)
+    if written != SHM_OK {
+        return written
+    }
+    committed
+}
+
+/// Counts a policy action that arrived after the observation it answers had
+/// already timed out. Dropping it is the point: a late action is not applied.
+pub fn record_stale(channel: u64) -> i32 needs { Shm } {
+    let seen = Shm.control_get(channel, CONTROL_STALE_COUNT)
+    if Shm.control_begin(channel) != SHM_OK {
+        return SHM_CORRUPT
+    }
+    let written = Shm.control_put(channel, CONTROL_STALE_COUNT, seen + 1u64)
+    let committed = Shm.control_commit(channel)
+    if written != SHM_OK {
+        return written
+    }
+    committed
+}
+
+/// Counts a policy action accepted in time and remembers the sequence it
+/// answered. The control block carries no clock of its own, so the timestamp
+/// is the heartbeat the core took for this tick.
+pub fn record_policy(channel: u64, seq: u64) -> i32 needs { Shm } {
+    let seen = Shm.control_get(channel, CONTROL_POLICY_COUNT)
+    let now = Shm.control_get(channel, CONTROL_HEARTBEAT_MS)
+    if Shm.control_begin(channel) != SHM_OK {
+        return SHM_CORRUPT
+    }
+    let seq_written = Shm.control_put(channel, CONTROL_POLICY_SEQ, seq)
+    let ms_written = Shm.control_put(channel, CONTROL_POLICY_MS, now)
+    let count_written = Shm.control_put(channel, CONTROL_POLICY_COUNT, seen + 1u64)
+    let committed = Shm.control_commit(channel)
+    if seq_written != SHM_OK {
+        return seq_written
+    }
+    if ms_written != SHM_OK {
+        return ms_written
+    }
+    if count_written != SHM_OK {
+        return count_written
+    }
+    committed
+}
+
+/// Writes the frame words the channel itself owns in an observation: the
+/// sequence, the tick, the counts of the arrays the caller may fill and every
+/// reserved word. The tick is the core's monotonic clock, never the sequence:
+/// a policy that measures a latency from two observations needs a real clock.
+/// The gameplay fields (own state, entities, clusters, goal embedding) belong
+/// to the caller, which writes them with frame_put() between frame_reserve()
+/// and frame_commit().
+pub fn write_observation(channel: u64, seq: u64) -> i32 needs { Shm } {
+    let tick = Shm.monotonic_ms()
+    let code = Shm.produce_put(channel, RING_OBS, OBS_WORD_SEQ, seq)
+    if code == SHM_OK {
+        code = Shm.produce_put(channel, RING_OBS, OBS_WORD_TICK_MS, tick)
+    }
+    if code == SHM_OK {
+        code = Shm.produce_put(channel, RING_OBS, OBS_WORD_ENTITY_COUNT, 0u64)
+    }
+    if code == SHM_OK {
+        code = Shm.produce_put(channel, RING_OBS, OBS_WORD_CLUSTER_COUNT, 0u64)
+    }
+    if code == SHM_OK {
+        code = Shm.produce_put(channel, RING_OBS, OBS_WORD_GOAL_DIMS, 0u64)
+    }
+    if code == SHM_OK {
+        code = Shm.produce_put(channel, RING_OBS, OBS_WORD_GOAL_HASH, 0u64)
+    }
+    let reserved = 0u32
+    while code == SHM_OK && reserved < OBS_RESERVED_WORDS {
+        code = Shm.produce_put(channel, RING_OBS, OBS_WORD_RESERVED + reserved, 0u64)
+        reserved = reserved + 1u32
+    }
+    code
+}
+
+/// Drops a reservation without publishing it, so a failed write leaves the
+/// ring exactly as it was.
+pub fn frame_abort(channel: u64, ring: i32) -> i32 needs { Shm } {
+    Shm.produce_abort(channel, ring)
+}
+
+/// One core tick, end to end: heartbeat, publish the observation, wait up to
+/// timeout_ms for the policy's action frame, then decide.
+///
+/// The timeout is one deadline taken once from monotonic_ms(), not a budget
+/// per wait: answers for other sequences are dropped as stale, and the wait
+/// that follows gets only what is left of the deadline. A stream of stale
+/// answers therefore cannot stretch a tick past timeout_ms.
+///
+///   TICK_ANSWERED (0)     an action answering this sequence arrived in time
+///   TICK_SAFE_DEFAULT (1) the policy missed the deadline; the safe default
+///                         action was applied instead
+///   TICK_OBS_FULL (2)     the obs ring had no room, so nothing was published
+///                         and the safe default action was applied
+///   TICK_HEARTBEAT_FAILED the heartbeat could not be written
+///
+/// Whatever happens the tick ends with the heartbeat recorded and the outcome
+/// counted in the sequence-locked control block: a policy that stops
+/// answering cannot stall the core, and the peer can see from the heartbeat
+/// that the core is still alive and from default_count how often it stood in.
+pub fn core_tick(channel: u64, seq: u64, timeout_ms: u64) -> i32 needs { Shm } {
+    if Shm.heartbeat(channel, seq) != SHM_OK {
+        return TICK_HEARTBEAT_FAILED
+    }
+    let published = 0i32
+    if Shm.produce_reserve(channel, RING_OBS) == SHM_OK {
+        if write_observation(channel, seq) != SHM_OK {
+            frame_abort(channel, RING_OBS)
+        } else if Shm.produce_commit(channel, RING_OBS) == SHM_OK {
+            published = 1i32
+        }
+    }
+    let deadline = Shm.monotonic_ms() + timeout_ms
+    let answered = 0i32
+    let drops = 0u32
+    let waited = wait_within(channel, deadline)
+    while waited == 1i32 && answered == 0i32 && drops < 4u32 {
+        let answer_seq = Shm.consume_get(channel, RING_ACT, ACT_WORD_SEQ)
+        if Shm.consume_release(channel, RING_ACT) != SHM_OK {
+            waited = 0i32
+        } else if answer_seq == seq {
+            answered = 1i32
+        } else {
+            record_stale(channel)
+            drops = drops + 1u32
+            if drops < 4u32 {
+                waited = wait_within(channel, deadline)
+            }
+        }
+    }
+    if answered == 1i32 {
+        record_policy(channel, seq)
+        return TICK_ANSWERED
+    }
+    record_default(channel)
+    if published == 1i32 {
+        return TICK_SAFE_DEFAULT
+    }
+    return TICK_OBS_FULL
+}
+
+/// Waits for an answer on the act ring until one tick's deadline. Past the
+/// deadline the wait is a single non-blocking poll (timeout 0), so a waiting
+/// tick never spends more than the time its one deadline allowed.
+fn wait_within(channel: u64, deadline_ms: u64) -> i32 needs { Shm } {
+    let now = Shm.monotonic_ms()
+    let remaining = if now >= deadline_ms {
+        0u64
+    } else {
+        deadline_ms - now
+    }
+    Shm.wait(channel, RING_ACT, WAIT_READY, remaining)
+}
+
+/// Fills the observation frame of one stress round: word 0 is the sequence,
+/// every other word is mix_word(seq, word). A reader that sees a word that
+/// does not match the sequence has seen a torn frame, which is exactly what
+/// the cross-process run is looking for.
+fn fill_observation_pattern(channel: u64, seq: u64) -> i32 needs { Shm } {
+    let word = 0u32
+    let code = SHM_OK
+    while code == SHM_OK && word < OBS_WORDS {
+        let value = if word == 0u32 { seq } else { mix_word(seq, word) }
+        code = Shm.produce_put(channel, RING_OBS, word, value)
+        word = word + 1u32
+    }
+    code
+}
+
+/// Collects the answer to one stress round and checks every word of it:
+/// word 0 must be the sequence it answers, every other word mix_word(seq ^
+/// ECHO_XOR, word). Returns 0 on a match, -3 on timeout, -4 on a mismatch.
+fn await_answer(channel: u64, seq: u64, timeout_ms: u64) -> i32 needs { Shm } {
+    if Shm.wait(channel, RING_ACT, WAIT_READY, timeout_ms) != 1i32 {
+        return -3
+    }
+    let echo = seq ^ ECHO_XOR
+    let word = 0u32
+    let code = 0i32
+    while code == 0i32 && word < ACT_WORDS {
+        let expected = if word == 0u32 { seq } else { mix_word(echo, word) }
+        if Shm.consume_get(channel, RING_ACT, word) != expected {
+            code = -4
+        }
+        word = word + 1u32
+    }
+    if Shm.consume_release(channel, RING_ACT) != SHM_OK && code == 0i32 {
+        code = -4
+    }
+    code
+}
+
+/// Drives the Blood half of the cross-process round trip over frames: each
+/// round publishes one McObservationFrame and verifies the McActionFrame that
+/// answers it, word for word. Returns 0 when every answer matched, or a
+/// negative stage code:
+///   -1 the channel could not be created, or a frame could not be published,
 ///   -3 the peer never answered within timeout_ms,
 ///   -4 an answer did not match the round it belongs to,
 ///   -5 the channel could not be destroyed.
-/// Every wait is bounded, so a peer that never starts costs at most
-/// timeout_ms once and then a clear failure instead of a hang.
+/// Up to ROUNDTRIP_DEPTH frames stay in flight, so the peer is reading and
+/// writing while the core keeps publishing: the run is a pipeline, not
+/// lockstep, and every wait is bounded by timeout_ms.
 pub fn shm_roundtrip(token: u64, slots: u64, rounds: u64, timeout_ms: u64) -> i32 needs { Shm } {
     let channel = Shm.create(token, slots, slots)
     if channel == 0u64 {
         return -1
     }
-    let seq = 1u64
+    let depth = if slots < ROUNDTRIP_DEPTH { slots } else { ROUNDTRIP_DEPTH }
+    let sent = 1u64
+    let answered = 1u64
     let failure = 0i32
-    while seq <= rounds && failure == 0i32 {
-        // Lockstep: the previous observation was consumed before its answer
-        // arrived, so the ring is empty here and any refusal is a failure.
-        if push_word(channel, RING_OBS, obs_word(seq)) != SHM_OK {
+    while failure == 0i32 && sent <= rounds {
+        if Shm.produce_reserve(channel, RING_OBS) != SHM_OK {
             failure = -1
         }
         if failure == 0i32 {
-            if wait_ready(channel, RING_ACT, timeout_ms) != 1i32 {
-                failure = -3
-            } else {
-                let answer = pop_word(channel, RING_ACT)
-                if answer != echo_word(seq) {
-                    failure = -4
+            if fill_observation_pattern(channel, sent) != SHM_OK {
+                frame_abort(channel, RING_OBS)
+                failure = -1
+            }
+        }
+        if failure == 0i32 {
+            if Shm.produce_commit(channel, RING_OBS) != SHM_OK {
+                failure = -1
+            }
+        }
+        if failure == 0i32 {
+            if sent - answered >= depth {
+                failure = await_answer(channel, answered, timeout_ms)
+                if failure == 0i32 {
+                    answered = answered + 1u64
                 }
             }
         }
-        seq = seq + 1u64
+        sent = sent + 1u64
+    }
+    while failure == 0i32 && answered < sent {
+        failure = await_answer(channel, answered, timeout_ms)
+        if failure == 0i32 {
+            answered = answered + 1u64
+        }
     }
     if Shm.destroy(channel) != SHM_OK && failure == 0i32 {
         failure = -5
@@ -236,8 +673,10 @@ pub fn shm_roundtrip(token: u64, slots: u64, rounds: u64, timeout_ms: u64) -> i3
 }
 
 /// Drives the whole FFI chain once and returns 0 when ffi-thin behaved:
-/// 1 means no channel (or no peer handle on it), 2 a refused push or destroy,
-/// 3 a frame that came back as the wrong kind.
+/// 1 means no channel (or no peer handle on it), 2 a refused publish, release,
+/// heartbeat or destroy, 3 a frame word or control word that came back wrong.
+/// It covers both directions of both rings and the sequence-locked control
+/// block, read back through the peer handle as well as the creator's.
 pub fn self_check() -> i32 needs { Shm, HostAbi } {
     let token = Shm.process_token(1u32)
     let creator = Shm.create(token, SELF_CHECK_SLOTS, SELF_CHECK_SLOTS)
@@ -249,19 +688,59 @@ pub fn self_check() -> i32 needs { Shm, HostAbi } {
         Shm.destroy(creator)
         return 1
     }
-    let sent = Shm.push(creator, RING_OBS, pack_frame(mc_proto.hello(41u64)))
-    let word = Shm.pop(peer, RING_OBS)
-    let answered = Shm.push(peer, RING_ACT, pack_frame(mc_proto.goodbye(7u32)))
-    let reply = Shm.pop(creator, RING_ACT)
+    let tick_before = Shm.monotonic_ms()
+    let published = 0i32
+    if Shm.produce_reserve(creator, RING_OBS) == SHM_OK {
+        if write_observation(creator, 41u64) != SHM_OK {
+            frame_abort(creator, RING_OBS)
+        } else {
+            published = Shm.produce_commit(creator, RING_OBS)
+        }
+    }
+    let ready_obs = Shm.consume_ready(peer, RING_OBS)
+    let seen_seq = Shm.consume_get(peer, RING_OBS, OBS_WORD_SEQ)
+    let seen_tick = Shm.consume_get(peer, RING_OBS, OBS_WORD_TICK_MS)
+    let moved_obs = Shm.consume_release(peer, RING_OBS)
+    let tick_after = Shm.monotonic_ms()
+    let answered = 0i32
+    if Shm.produce_reserve(peer, RING_ACT) == SHM_OK {
+        if Shm.produce_put(peer, RING_ACT, ACT_WORD_SEQ, 41u64) != SHM_OK {
+            frame_abort(peer, RING_ACT)
+        } else if Shm.produce_put(peer, RING_ACT, ACT_WORD_ACTION_CODE, ACTION_LOOK) != SHM_OK {
+            frame_abort(peer, RING_ACT)
+        } else if Shm.produce_put(peer, RING_ACT, ACT_WORD_FLAGS, ACTION_FLAG_NONE) != SHM_OK {
+            frame_abort(peer, RING_ACT)
+        } else {
+            answered = Shm.produce_commit(peer, RING_ACT)
+        }
+    }
+    let ready_act = Shm.consume_ready(creator, RING_ACT)
+    let seen_answer = Shm.consume_get(creator, RING_ACT, ACT_WORD_SEQ)
+    let seen_code = Shm.consume_get(creator, RING_ACT, ACT_WORD_ACTION_CODE)
+    let moved_act = Shm.consume_release(creator, RING_ACT)
+    let beat = Shm.heartbeat(creator, 41u64)
+    let own_beat = Shm.control_get(creator, CONTROL_HEARTBEAT)
+    let peer_beat = Shm.control_get(peer, CONTROL_HEARTBEAT)
     let closed_peer = Shm.destroy(peer)
     let closed = Shm.destroy(creator)
-    if sent != SHM_OK || answered != SHM_OK || closed_peer != SHM_OK || closed != SHM_OK {
+    if published != SHM_OK || answered != SHM_OK || moved_obs != SHM_OK || moved_act != SHM_OK {
         return 2
     }
-    if frame_kind(word) != mc_proto.FRAME_HELLO_ID || frame_payload(word) != 41u64 {
+    if beat != SHM_OK || closed_peer != SHM_OK || closed != SHM_OK {
+        return 2
+    }
+    if ready_obs != 1i32 || ready_act != 1i32 {
         return 3
     }
-    if frame_kind(reply) != mc_proto.FRAME_GOODBYE_ID || frame_payload(reply) != 7u64 {
+    // The tick is the core's clock, not the sequence: it lies between the two
+    // reads around the publish, and the clock itself works.
+    if seen_seq != 41u64 || tick_after == 0u64 || seen_tick < tick_before || seen_tick > tick_after {
+        return 3
+    }
+    if seen_answer != 41u64 || seen_code != ACTION_LOOK {
+        return 3
+    }
+    if own_beat != 41u64 || peer_beat != 41u64 {
         return 3
     }
     0
