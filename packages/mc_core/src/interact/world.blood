@@ -1,0 +1,87 @@
+namespace interact
+
+/// Reading the world is a capability of its own. The interaction model never
+/// owns a chunk store: it asks whatever layer the caller provided for the
+/// block at a position, so tests can place single blocks on an empty grid and
+/// production can back it with the bot's chunk cache later.
+pub service World {
+    fn block_at(pos: BlockPos) -> BlockKind
+}
+
+/// One block per tool class and hardness tier the mining formula cares about,
+/// plus air. Keeping the set small keeps the properties table auditable against
+/// the vanilla block registry instead of mirroring hundreds of entries.
+@derive(Copy, Eq)
+pub enum BlockKind {
+    Air,
+    ShortGrass,
+    Glass,
+    Dirt,
+    Sand,
+    GrassBlock,
+    Stone,
+    Cobblestone,
+    Deepslate,
+    Obsidian,
+    OakLog,
+    OakPlanks,
+    Cobweb,
+    Bedrock,
+}
+
+/// The block properties the dig-time formula reads: `BlockBehaviour.Properties`
+/// hardness and destroy time, the effective-tool class, whether the block
+/// requires the correct tool for drops (`requiresCorrectToolForDrops`) and the
+/// harvest level that tool must reach (`needs_*_tool` block tags).
+@derive(Copy, Eq)
+pub struct BlockProps {
+    /// `BlockBehaviour.Properties.destroyTime`. Negative is unbreakable
+    /// (vanilla checks `f == -1.0F` in `BlockState.getDestroyProgress`).
+    pub hardness: f32
+    /// The tool class that gets its own dig speed here: the block tag
+    /// `mineable/pickaxe` (or axe, shovel, hoe, sword) the vanilla item checks.
+    pub effective: ToolKind
+    /// A second effective class some blocks have, e.g. shears on cobweb;
+    /// None when the block has only the one class or none at all.
+    pub alt_effective: Option<ToolKind>
+    /// True when the block has `requiresCorrectToolForDrops`: breaking it
+    /// without the correct tool still works but takes the 100 divisor instead
+    /// of 30 and drops nothing.
+    pub requires_tool: bool
+    /// The harvest level the tool class must reach (0 wood/gold, 1 stone,
+    /// 2 iron, 3 diamond, 4 netherite) when `requires_tool` is set.
+    pub min_tier: u8
+}
+
+pub fn BlockKind.is_air(b: BlockKind) -> bool {
+    b is .Air
+}
+
+/// Whether a ray stops at this block. Every modelled block is a full cube; air
+/// is the only see-through kind the table carries.
+pub fn BlockKind.is_solid(b: BlockKind) -> bool {
+    !b.is_air()
+}
+
+/// The vanilla properties of the modelled blocks. Values come from the 1.20.1
+/// block registry: stone 1.5 / deepslate 3.0 / obsidian 50.0 and needs diamond
+/// / dirt 0.5 / grass block 0.6 / cobweb 4.0 / bedrock -1.0, and the
+/// `mineable/*` tags give each one its effective tool class.
+pub fn block_props(b: BlockKind) -> BlockProps {
+    match b {
+        BlockKind.Air => BlockProps { hardness: 0.0f32, effective: ToolKind.Hand, alt_effective: Option.None, requires_tool: false, min_tier: 0u8 },
+        BlockKind.ShortGrass => BlockProps { hardness: 0.0f32, effective: ToolKind.Hand, alt_effective: Option.None, requires_tool: false, min_tier: 0u8 },
+        BlockKind.Glass => BlockProps { hardness: 0.3f32, effective: ToolKind.Hand, alt_effective: Option.None, requires_tool: false, min_tier: 0u8 },
+        BlockKind.Dirt => BlockProps { hardness: 0.5f32, effective: ToolKind.Shovel, alt_effective: Option.None, requires_tool: false, min_tier: 0u8 },
+        BlockKind.Sand => BlockProps { hardness: 0.5f32, effective: ToolKind.Shovel, alt_effective: Option.None, requires_tool: false, min_tier: 0u8 },
+        BlockKind.GrassBlock => BlockProps { hardness: 0.6f32, effective: ToolKind.Shovel, alt_effective: Option.None, requires_tool: false, min_tier: 0u8 },
+        BlockKind.Stone => BlockProps { hardness: 1.5f32, effective: ToolKind.Pickaxe, alt_effective: Option.None, requires_tool: true, min_tier: 0u8 },
+        BlockKind.Cobblestone => BlockProps { hardness: 2.0f32, effective: ToolKind.Pickaxe, alt_effective: Option.None, requires_tool: true, min_tier: 0u8 },
+        BlockKind.Deepslate => BlockProps { hardness: 3.0f32, effective: ToolKind.Pickaxe, alt_effective: Option.None, requires_tool: true, min_tier: 0u8 },
+        BlockKind.Obsidian => BlockProps { hardness: 50.0f32, effective: ToolKind.Pickaxe, alt_effective: Option.None, requires_tool: true, min_tier: 3u8 },
+        BlockKind.OakLog => BlockProps { hardness: 2.0f32, effective: ToolKind.Axe, alt_effective: Option.None, requires_tool: false, min_tier: 0u8 },
+        BlockKind.OakPlanks => BlockProps { hardness: 2.0f32, effective: ToolKind.Axe, alt_effective: Option.None, requires_tool: false, min_tier: 0u8 },
+        BlockKind.Cobweb => BlockProps { hardness: 4.0f32, effective: ToolKind.Sword, alt_effective: Option.Some(ToolKind.Shears), requires_tool: true, min_tier: 0u8 },
+        BlockKind.Bedrock => BlockProps { hardness: -1.0f32, effective: ToolKind.Hand, alt_effective: Option.None, requires_tool: false, min_tier: 0u8 },
+    }
+}

@@ -1,0 +1,95 @@
+namespace interact
+
+/// A point or direction in world space, in blocks.
+///
+/// World coordinates stay in f64: the vanilla client keeps eye positions, look
+/// vectors and ray endpoints in `Vec3` (double) and only narrows the cursor to
+/// float when the interaction packet is written.
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// A block coordinate. The wire keeps block positions as three i32.
+@derive(Copy, Eq)
+pub struct BlockPos {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+/// The six block faces in the order vanilla numbers `Direction`
+/// (DOWN, UP, NORTH, SOUTH, WEST, EAST). That order is also the face index the
+/// dig and place packets carry.
+@derive(Copy, Eq)
+pub enum Face {
+    Down,
+    Up,
+    North,
+    South,
+    West,
+    East,
+}
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.scale(a: Vec3, k: f64) -> Vec3 {
+    Vec3 { x: a.x * k, y: a.y * k, z: a.z * k }
+}
+
+/// The block the point falls in, vanilla `Mth.floor` per axis.
+pub fn Vec3.floor(a: Vec3) -> BlockPos {
+    BlockPos { x: a.x.floor().to_i32(), y: a.y.floor().to_i32(), z: a.z.floor().to_i32() }
+}
+
+pub fn BlockPos.new(x: i32, y: i32, z: i32) -> BlockPos {
+    BlockPos { x: x, y: y, z: z }
+}
+
+/// The neighbouring block one step along a face.
+pub fn BlockPos.offset(p: BlockPos, f: Face) -> BlockPos {
+    let s = f.step()
+    BlockPos { x: p.x + s.x, y: p.y + s.y, z: p.z + s.z }
+}
+
+/// The unit step a face points along, vanilla `Direction.getStepX/Y/Z`.
+pub fn Face.step(f: Face) -> BlockPos {
+    match f {
+        Face.Down => BlockPos { x: 0, y: -1, z: 0 },
+        Face.Up => BlockPos { x: 0, y: 1, z: 0 },
+        Face.North => BlockPos { x: 0, y: 0, z: -1 },
+        Face.South => BlockPos { x: 0, y: 0, z: 1 },
+        Face.West => BlockPos { x: -1, y: 0, z: 0 },
+        Face.East => BlockPos { x: 1, y: 0, z: 0 },
+    }
+}
+
+/// The outward normal of a face as a unit vector.
+pub fn Face.normal(f: Face) -> Vec3 {
+    let s = f.step()
+    Vec3 { x: s.x.to_f64(), y: s.y.to_f64(), z: s.z.to_f64() }
+}
+
+/// The face on the other side, vanilla `Direction.getOpposite`.
+pub fn Face.opposite(f: Face) -> Face {
+    match f {
+        Face.Down => Face.Up,
+        Face.Up => Face.Down,
+        Face.North => Face.South,
+        Face.South => Face.North,
+        Face.West => Face.East,
+        Face.East => Face.West,
+    }
+}

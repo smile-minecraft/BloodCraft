@@ -1,0 +1,551 @@
+namespace interact
+
+/// A test world: solid stone below y = 0 and one stone block standing at
+/// (2, 0, 0); air everywhere else.
+priv layer World.Floor: World {
+    fn block_at(pos: BlockPos) -> BlockKind {
+        if pos.y < 0 || (pos.x == 2 && pos.y == 0 && pos.z == 0) {
+            BlockKind.Stone
+        } else {
+            BlockKind.Air
+        }
+    }
+}
+
+/// The same floor with dirt at (2, 0, 0): what the client sees when a dig's
+/// target changed under it.
+priv layer World.FloorChanged: World {
+    fn block_at(pos: BlockPos) -> BlockKind {
+        if pos.y < 0 {
+            BlockKind.Stone
+        } else if pos.x == 2 && pos.y == 0 && pos.z == 0 {
+            BlockKind.Dirt
+        } else {
+            BlockKind.Air
+        }
+    }
+}
+
+priv fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0e-5
+}
+
+priv fn near32(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1.0e-4f32
+}
+
+priv fn no_action() -> PlayerAction {
+    PlayerAction { action: ActionKind.DropItem, pos: BlockPos.new(0, 0, 0), face: Face.Down, sequence: 9999u32 }
+}
+
+priv fn no_use() -> UseItemOn {
+    UseItemOn {
+        pos: BlockPos.new(0, 0, 0),
+        face: Face.Down,
+        cursor: Cursor { x: 0.0f32, y: 0.0f32, z: 0.0f32 },
+        inside_block: false,
+        hand: Hand.Main,
+        sequence: 9999u32,
+    }
+}
+
+priv fn no_prediction() -> Prediction {
+    Prediction { sequence: 9999u32, pos: BlockPos.new(0, 0, 0), previous: BlockKind.Air, predicted: BlockKind.Air }
+}
+
+priv fn no_rollback() -> Rollback {
+    Rollback { sequence: 9999u32, pos: BlockPos.new(0, 0, 0), block: BlockKind.Air }
+}
+
+priv fn no_hit() -> RayHit {
+    RayHit { pos: BlockPos.new(0, 0, 0), face: Face.Down, point: Vec3.new(0.0, 0.0, 0.0) }
+}
+
+priv fn ticks_for(block: BlockKind, tool: Tool, effects: Effects) -> u64 {
+    ticks_to_break(block_props(block), tool, effects) ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Dig time
+//
+// Reference: Player.getDestroySpeed (item speed, Efficiency on f > 1.0F, Haste
+// 1 + (amp + 1) * 0.2, Mining Fatigue 0.3 / 0.09 / 0.0027 / 8.1E-4, / 5 eye in
+// water without Aqua Affinity, / 5 airborne) and
+// BlockState.getDestroyProgress (speed / hardness / (hasCorrectToolForDrops ?
+// 30 : 100)), accumulated in a float every tick until it reaches 1.0F
+// (ServerPlayerGameMode / MultiPlayerGameMode). The wiki's "breaking time"
+// column is the same quotient in real arithmetic, so the tick counts below
+// agree with it except where the float accumulation needs one tick more.
+// ---------------------------------------------------------------------------
+
+test "dig times on stone and obsidian match the vanilla table" {
+    let steady = Effects.steady()
+    // stone (hardness 1.5, pickaxe, needs a tool): 0.3 s by diamond (6 ticks),
+    // 1.15 s by wood (23), 0.4 s by iron (8), 0.25 s by gold (4),
+    // 0.3 s by netherite (5), 0.55 s by stone (12), 7.5 s by hand (150 in real
+    // arithmetic; the 151st float accumulation is the first to reach 1.0F)
+    assert ticks_for(BlockKind.Stone, Tool.pickaxe(Tier.Diamond), steady) == 6u64
+    assert ticks_for(BlockKind.Stone, Tool.pickaxe(Tier.Netherite), steady) == 5u64
+    assert ticks_for(BlockKind.Stone, Tool.pickaxe(Tier.Gold), steady) == 4u64
+    assert ticks_for(BlockKind.Stone, Tool.pickaxe(Tier.Iron), steady) == 8u64
+    assert ticks_for(BlockKind.Stone, Tool.pickaxe(Tier.Stone), steady) == 12u64
+    assert ticks_for(BlockKind.Stone, Tool.pickaxe(Tier.Wood), steady) == 23u64
+    assert ticks_for(BlockKind.Stone, Tool.hand(), steady) == 151u64
+
+    // obsidian (hardness 50, needs diamond): 9.4 s by diamond (188),
+    // 41.7 s by iron (834), 125 s by wood (2500), 250 s by hand (5000 in real
+    // arithmetic, 5001 by float accumulation)
+    assert ticks_for(BlockKind.Obsidian, Tool.pickaxe(Tier.Diamond), steady) == 188u64
+    assert ticks_for(BlockKind.Obsidian, Tool.pickaxe(Tier.Iron), steady) == 834u64
+    assert ticks_for(BlockKind.Obsidian, Tool.pickaxe(Tier.Wood), steady) == 2500u64
+    assert ticks_for(BlockKind.Obsidian, Tool.hand(), steady) == 5001u64
+
+    // deepslate (hardness 3.0) 0.6 s by diamond (12 ticks),
+    // cobblestone (hardness 2.0, needs a tool only, so wood is correct)
+    // 1.2 s by wood (23 -> 30 ticks here: 2 / 2.0 / 30 = 1/30 per tick)
+    assert ticks_for(BlockKind.Deepslate, Tool.pickaxe(Tier.Diamond), steady) == 12u64
+    assert ticks_for(BlockKind.Cobblestone, Tool.pickaxe(Tier.Wood), steady) == 30u64
+}
+
+test "dig times on soft blocks take the 30 divisor when no tool is required" {
+    let steady = Effects.steady()
+    // dirt (hardness 0.5): 0.75 s by hand (15), 0.4 s by wood shovel (8),
+    // 0.1 s by diamond shovel (2); it has no requiresCorrectToolForDrops, so
+    // even the hand divides by 30
+    assert ticks_for(BlockKind.Dirt, Tool.hand(), steady) == 15u64
+    assert ticks_for(BlockKind.Dirt, Tool.shovel(Tier.Wood), steady) == 8u64
+    assert ticks_for(BlockKind.Dirt, Tool.shovel(Tier.Diamond), steady) == 2u64
+    // grass block (hardness 0.6): 0.15 s by diamond shovel (3 ticks)
+    assert ticks_for(BlockKind.GrassBlock, Tool.shovel(Tier.Diamond), steady) == 3u64
+    // oak log (hardness 2.0, axe, no tool required, so the hand also divides
+    // by 30): 0.5 s by iron axe (10), 3 s by hand (60 in real arithmetic, 61
+    // by float accumulation); planks share the log's hardness and class
+    assert ticks_for(BlockKind.OakLog, Tool.axe(Tier.Iron), steady) == 10u64
+    assert ticks_for(BlockKind.OakLog, Tool.hand(), steady) == 61u64
+    assert ticks_for(BlockKind.OakPlanks, Tool.hand(), steady) == 61u64
+    // glass (hardness 0.3, no tool class): 0.45 s by hand (9 ticks)
+    assert ticks_for(BlockKind.Glass, Tool.hand(), steady) == 9u64
+    // cobweb (hardness 4.0, requires tool, sword or shears are its classes):
+    // 0.4 s by iron sword (8), 0.4 s by shears (8); any other item digs at bare
+    // hand speed of 1.0, so an iron pickaxe is as slow as the hand: 20 s (400
+    // in real arithmetic, 401 by float accumulation)
+    assert ticks_for(BlockKind.Cobweb, Tool.sword(Tier.Iron), steady) == 8u64
+    assert ticks_for(BlockKind.Cobweb, Tool.shears(), steady) == 8u64
+    assert ticks_for(BlockKind.Cobweb, Tool.pickaxe(Tier.Iron), steady) == 401u64
+    assert ticks_for(BlockKind.Cobweb, Tool.hand(), steady) == 401u64
+}
+
+test "the correct tool decides the 30 or 100 divisor" {
+    assert has_correct_tool(block_props(BlockKind.Stone), Tool.pickaxe(Tier.Wood))
+    assert !has_correct_tool(block_props(BlockKind.Stone), Tool.hand())
+    assert !has_correct_tool(block_props(BlockKind.Stone), Tool.axe(Tier.Diamond))
+    assert has_correct_tool(block_props(BlockKind.Obsidian), Tool.pickaxe(Tier.Diamond))
+    assert !has_correct_tool(block_props(BlockKind.Obsidian), Tool.pickaxe(Tier.Iron))
+    assert !has_correct_tool(block_props(BlockKind.Obsidian), Tool.pickaxe(Tier.Wood))
+    assert has_correct_tool(block_props(BlockKind.Dirt), Tool.hand())
+    assert has_correct_tool(block_props(BlockKind.Cobweb), Tool.sword(Tier.Wood))
+    assert has_correct_tool(block_props(BlockKind.Cobweb), Tool.shears())
+    assert !has_correct_tool(block_props(BlockKind.Cobweb), Tool.hand())
+    // the same pickaxe digs stone at 8 / 1.5 / 30 per tick when it is the
+    // correct tool and at 6 / 50 / 100 when the block needs a better tier
+    assert near32(break_progress(block_props(BlockKind.Stone), Tool.pickaxe(Tier.Diamond), Effects.steady()), 0.17777778f32)
+    assert near32(break_progress(block_props(BlockKind.Obsidian), Tool.pickaxe(Tier.Iron), Effects.steady()), 0.0012f32)
+}
+
+test "haste, efficiency, mining fatigue and the two penalties scale dig time" {
+    let steady = Effects.steady()
+    let diamond = Tool.pickaxe(Tier.Diamond)
+    // Haste I (amp 0) is x1.2, Haste II (amp 1) x1.4: stone drops to 0.25 s
+    // (5 ticks) with either, because 9.6 and 11.2 both need five ticks
+    assert ticks_for(BlockKind.Stone, diamond, Effects.with_haste(steady, 0)) == 5u64
+    assert ticks_for(BlockKind.Stone, diamond, Effects.with_haste(steady, 1)) == 5u64
+    // Efficiency V adds 5 * 5 + 1 = 26 to the 8 the diamond pickaxe has:
+    // 34 / 1.5 / 30 = 0.756 per tick, so 0.1 s (2 ticks)
+    let efficient = Tool.with_efficiency(diamond, 5u8)
+    assert ticks_for(BlockKind.Stone, efficient, steady) == 2u64
+    // with Haste II on top of Efficiency V one tick already passes 1.0F
+    assert ticks_for(BlockKind.Stone, efficient, Effects.with_haste(steady, 1)) == 1u64
+    // Efficiency does nothing for a bare hand: the bonus only applies when the
+    // item already digs faster than 1.0
+    assert ticks_for(BlockKind.Stone, Tool.with_efficiency(Tool.hand(), 5u8), steady) == 151u64
+    // Mining Fatigue I x0.3 (19 ticks), II x0.09 (63), III x0.0027 (2084),
+    // IV and above x0.00081 (6945)
+    assert ticks_for(BlockKind.Stone, diamond, Effects.with_fatigue(steady, 0)) == 19u64
+    assert ticks_for(BlockKind.Stone, diamond, Effects.with_fatigue(steady, 1)) == 63u64
+    assert ticks_for(BlockKind.Stone, diamond, Effects.with_fatigue(steady, 2)) == 2084u64
+    assert ticks_for(BlockKind.Stone, diamond, Effects.with_fatigue(steady, 3)) == 6945u64
+    // eye in water without Aqua Affinity divides by 5 (29 ticks here: 1.6 /
+    // 1.5 / 30 = 0.0356), Aqua Affinity cancels it (back to 6 ticks)
+    assert ticks_for(BlockKind.Stone, diamond, Effects.in_water(steady, false)) == 29u64
+    assert ticks_for(BlockKind.Stone, diamond, Effects.in_water(steady, true)) == 6u64
+    // airborne divides by 5 as well (29 ticks), and both penalties stack (/25,
+    // 141 ticks)
+    assert ticks_for(BlockKind.Stone, diamond, Effects.airborne(steady)) == 29u64
+    assert ticks_for(BlockKind.Stone, diamond, Effects.airborne(Effects.in_water(steady, false))) == 141u64
+    // stacked on obsidian: Efficiency V and Haste II give 34 * 1.4 = 47.6,
+    // underwater / 5 -> 9.52 per tick, 0.00635 progress, 158 ticks
+    let wet = Effects.in_water(Effects.with_haste(steady, 1), false)
+    assert ticks_for(BlockKind.Obsidian, efficient, wet) == 158u64
+    // an extreme stack (obsidian, wood pickaxe, Mining Fatigue III, underwater
+    // and airborne: 6.48e-8 progress per tick) takes the closed-form path
+    // above one million ticks: ceil(1 / 4.32e-8) = 23148147
+    let extreme = Effects.airborne(Effects.in_water(Effects.with_fatigue(steady, 2), false))
+    assert ticks_for(BlockKind.Obsidian, Tool.pickaxe(Tier.Wood), extreme) == 23148147u64
+}
+
+test "bedrock never breaks and a zero-hardness block takes one tick" {
+    assert ticks_to_break(block_props(BlockKind.Bedrock), Tool.pickaxe(Tier.Diamond), Effects.steady()) is .None
+    assert break_progress(block_props(BlockKind.Bedrock), Tool.pickaxe(Tier.Diamond), Effects.steady()) == 0.0f32
+    // short grass has hardness 0.0: vanilla divides by zero and gets infinity,
+    // so the first tick breaks it
+    assert ticks_for(BlockKind.ShortGrass, Tool.hand(), Effects.steady()) == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Ray tracing
+// ---------------------------------------------------------------------------
+
+test "a ray straight down hits the top face of the floor" {
+    provide { World.Floor } {
+        let eye = Vec3.new(0.5, EYE_HEIGHT, 0.5)
+        let hit = raycast_reach(eye, Vec3.new(0.0, -1.0, 0.0), REACH_SURVIVAL)
+        assert hit is .Some(_)
+        let h = hit ?? no_hit()
+        assert h.pos == BlockPos.new(0, -1, 0)
+        assert h.face == Face.Up
+        assert near(h.point.y, 0.0)
+        assert near(h.point.x, 0.5) && near(h.point.z, 0.5)
+        // cursor_x / cursor_y / cursor_z are the hit point minus the block
+        // position: the middle of the top face
+        let c = h.cursor()
+        assert near32(c.x, 0.5f32) && near32(c.y, 1.0f32) && near32(c.z, 0.5f32)
+    }
+}
+
+test "a horizontal ray hits the face it walks into" {
+    provide { World.Floor } {
+        // eye at y = 0.5 looking +x from x = 1.5: the stone standing at
+        // (2, 0, 0) is entered through its west face
+        let hit = raycast_reach(Vec3.new(1.5, 0.5, 0.5), Vec3.new(1.0, 0.0, 0.0), REACH_SURVIVAL)
+        assert hit is .Some(_)
+        let h = hit ?? no_hit()
+        assert h.pos == BlockPos.new(2, 0, 0)
+        assert h.face == Face.West
+        assert near(h.point.x, 2.0)
+        let c = h.cursor()
+        assert near32(c.x, 0.0f32) && near32(c.y, 0.5f32) && near32(c.z, 0.5f32)
+    }
+
+    provide { World.Floor } {
+        // looking -z at the stone at (2, 0, 0) enters it through the south face
+        let hit = raycast_reach(Vec3.new(2.5, 0.5, 1.5), Vec3.new(0.0, 0.0, -1.0), REACH_SURVIVAL)
+        assert hit is .Some(_)
+        let h = hit ?? no_hit()
+        assert h.pos == BlockPos.new(2, 0, 0)
+        assert h.face == Face.South
+    }
+}
+
+test "rays that start inside a block or miss every block hit nothing" {
+    provide { World.Floor } {
+        // looking up: nothing but air above the floor
+        assert raycast_reach(Vec3.new(0.5, EYE_HEIGHT, 0.5), Vec3.new(0.0, 1.0, 0.0), REACH_SURVIVAL) is .None
+        // the stone at (2, 0, 0) is out of a 0.2 block reach
+        assert raycast_reach(Vec3.new(1.5, 0.5, 0.5), Vec3.new(1.0, 0.0, 0.0), 0.2) is .None
+        // an eye inside the stone walks out without hitting the block it is in
+        // (vanilla AABB.clip finds no plane crossing in the segment), and the
+        // dry air after it stops the ray
+        assert raycast_reach(Vec3.new(2.5, 0.5, 0.5), Vec3.new(1.0, 0.0, 0.0), REACH_SURVIVAL) is .None
+        // a ray that walks from one floor block into the next one inside the
+        // floor level hits the neighbour's east face
+        let hit = raycast_reach(Vec3.new(1.5, -0.5, 0.5), Vec3.new(-1.0, 0.0, 0.0), REACH_SURVIVAL)
+        assert hit is .Some(_)
+        let h = hit ?? no_hit()
+        assert h.pos == BlockPos.new(0, -1, 0)
+        assert h.face == Face.East
+        assert near(h.point.x, 1.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dig state machine and sequence tracking
+// ---------------------------------------------------------------------------
+
+test "a stone dig with a diamond pickaxe starts at sequence 0 and stops at sequence 1 on tick six" {
+    let i = Interactions.new()
+    provide { World.Floor } {
+        let started = i.begin_destroy(0u32, BlockPos.new(2, 0, 0), Face.West)
+        assert started is .Some(_)
+        let s = started ?? no_action()
+        assert s.action == ActionKind.StartDestroy
+        assert s.pos == BlockPos.new(2, 0, 0)
+        assert s.face == Face.West
+        assert s.sequence == 0u32
+        // the block has not changed locally yet, so nothing is predicted
+        assert i.pending_count() == 0u64
+        assert i.destroying() is .Some(_)
+        // a second dig cannot start while this one runs
+        assert i.begin_destroy(0u32, BlockPos.new(2, 0, 0), Face.West) is .None
+
+        let tick = 1u32
+        let step = 0u32
+        while step < 5u32 {
+            assert i.continue_destroy(tick, Tool.pickaxe(Tier.Diamond), Effects.steady()) is .None
+            tick = tick + 1u32
+            step = step + 1u32
+        }
+        assert i.destroying() is .Some(_)
+        assert i.destroy_progress() > 0.8f32 && i.destroy_progress() < 1.0f32
+        assert i.peek_sequence() == 1u32
+
+        let stopped = i.continue_destroy(6u32, Tool.pickaxe(Tier.Diamond), Effects.steady())
+        assert stopped is .Some(_)
+        let stop = stopped ?? no_action()
+        assert stop.action == ActionKind.StopDestroy
+        assert stop.pos == BlockPos.new(2, 0, 0)
+        assert stop.face == Face.West
+        assert stop.sequence == 1u32
+        assert i.destroying() is .None
+        // five ticks of destroy delay after the break
+        assert i.cooldown_until() == 11u32
+        assert i.peek_sequence() == 2u32
+
+        // the break predicted air at the block's position
+        assert i.pending_count() == 1u64
+        let predicted = i.pending_for(1u32)
+        assert predicted is .Some(_)
+        let p = predicted ?? no_prediction()
+        assert p.pos == BlockPos.new(2, 0, 0)
+        assert p.previous == BlockKind.Stone
+        assert p.predicted == BlockKind.Air
+    }
+}
+
+test "the destroy delay blocks a new dig for five ticks" {
+    let i = Interactions.new()
+    provide { World.Floor } {
+        let _ = i.begin_destroy(0u32, BlockPos.new(2, 0, 0), Face.West)
+        let _ = i.continue_destroy(1u32, Tool.pickaxe(Tier.Diamond), Effects.steady())
+        let _ = i.continue_destroy(2u32, Tool.pickaxe(Tier.Diamond), Effects.steady())
+        let _ = i.continue_destroy(3u32, Tool.pickaxe(Tier.Diamond), Effects.steady())
+        let _ = i.continue_destroy(4u32, Tool.pickaxe(Tier.Diamond), Effects.steady())
+        let _ = i.continue_destroy(5u32, Tool.pickaxe(Tier.Diamond), Effects.steady())
+        let stopped = i.continue_destroy(6u32, Tool.pickaxe(Tier.Diamond), Effects.steady())
+        assert stopped is .Some(_)
+        // the break landed on tick 6, so the next dig may start on tick 11
+        assert i.begin_destroy(10u32, BlockPos.new(2, 0, 0), Face.West) is .None
+        let next = i.begin_destroy(11u32, BlockPos.new(2, 0, 0), Face.West)
+        assert next is .Some(_)
+        let s = next ?? no_action()
+        assert s.sequence == 2u32
+    }
+}
+
+test "digging an empty block starts nothing" {
+    let i = Interactions.new()
+    provide { World.Floor } {
+        assert i.begin_destroy(0u32, BlockPos.new(0, 5, 0), Face.Up) is .None
+        assert i.peek_sequence() == 0u32
+        assert i.destroying() is .None
+    }
+}
+
+test "releasing the button aborts a dig with the next sequence" {
+    let i = Interactions.new()
+    provide { World.Floor } {
+        let _ = i.begin_destroy(0u32, BlockPos.new(2, 0, 0), Face.West)
+        let aborted = i.abort_destroy()
+        assert aborted is .Some(_)
+        let a = aborted ?? no_action()
+        assert a.action == ActionKind.AbortDestroy
+        assert a.pos == BlockPos.new(2, 0, 0)
+        assert a.sequence == 1u32
+        assert i.destroying() is .None
+        assert i.pending_count() == 0u64
+        // nothing left to abort
+        assert i.abort_destroy() is .None
+        // continuing a dig that ended emits nothing
+        assert i.continue_destroy(1u32, Tool.pickaxe(Tier.Diamond), Effects.steady()) is .None
+    }
+}
+
+test "a dig whose target changed under it aborts instead of breaking" {
+    let i = Interactions.new()
+    provide { World.Floor } {
+        let _ = i.begin_destroy(0u32, BlockPos.new(2, 0, 0), Face.West)
+        assert i.continue_destroy(1u32, Tool.pickaxe(Tier.Diamond), Effects.steady()) is .None
+    }
+    provide { World.FloorChanged } {
+        let emitted = i.continue_destroy(2u32, Tool.pickaxe(Tier.Diamond), Effects.steady())
+        assert emitted is .Some(_)
+        let a = emitted ?? no_action()
+        assert a.action == ActionKind.AbortDestroy
+        assert a.sequence == 1u32
+        assert i.destroying() is .None
+        // an abort breaks nothing, so it predicts nothing
+        assert i.pending_count() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Placement and sequence acknowledgment
+// ---------------------------------------------------------------------------
+
+test "placing dirt on the floor emits USE_ITEM_ON and predicts the block" {
+    let i = Interactions.new()
+    provide { World.Floor } {
+        let cursor = Cursor { x: 0.5f32, y: 1.0f32, z: 0.5f32 }
+        let placed = i.place(BlockPos.new(0, -1, 0), Face.Up, cursor, false, Hand.Main, BlockKind.Dirt)
+        assert placed is .Some(_)
+        let p = placed ?? no_use()
+        assert p.pos == BlockPos.new(0, -1, 0)
+        assert p.face == Face.Up
+        assert p.cursor.x == 0.5f32 && p.cursor.y == 1.0f32 && p.cursor.z == 0.5f32
+        assert !p.inside_block
+        assert p.hand == Hand.Main
+        assert p.sequence == 0u32
+        assert i.peek_sequence() == 1u32
+
+        // the predicted block sits on the clicked face: (0, 0, 0)
+        assert i.pending_count() == 1u64
+        let predicted = i.pending_at(BlockPos.new(0, 0, 0))
+        assert predicted is .Some(_)
+        let q = predicted ?? no_prediction()
+        assert q.sequence == 0u32
+        assert q.previous == BlockKind.Air
+        assert q.predicted == BlockKind.Dirt
+
+        // a placement against the stone block in the off hand takes the next
+        // sequence: the spot above it is air
+        let second = i.place(BlockPos.new(2, 0, 0), Face.Up, cursor, false, Hand.Off, BlockKind.OakPlanks)
+        assert second is .Some(_)
+        let s = second ?? no_use()
+        assert s.hand == Hand.Off
+        assert s.sequence == 1u32
+        assert i.pending_count() == 2u64
+
+        // a placement that would land inside the stone floor is not sent and
+        // takes no sequence
+        assert i.place(BlockPos.new(0, -1, 0), Face.Down, cursor, false, Hand.Main, BlockKind.Dirt) is .None
+        assert i.peek_sequence() == 2u32
+        assert i.pending_count() == 2u64
+    }
+}
+
+test "acknowledgements move the sequence watermark forward only" {
+    let i = Interactions.new()
+    assert i.last_acked() == -1i32
+    assert i.acknowledge(0u32)
+    assert i.last_acked() == 0i32
+    assert i.acknowledge(3u32)
+    assert i.last_acked() == 3i32
+    // a duplicate and an older acknowledgement are ignored
+    assert !i.acknowledge(3u32)
+    assert !i.acknowledge(2u32)
+    assert i.last_acked() == 3i32
+    // the server acknowledges the highest sequence it processed, so the
+    // watermark may jump over sequences that were never sent
+    assert i.acknowledge(9u32)
+    assert i.last_acked() == 9i32
+}
+
+test "an acknowledged placement stays predicted until the server shows the block" {
+    let i = Interactions.new()
+    provide { World.Floor } {
+        let cursor = Cursor { x: 0.5f32, y: 1.0f32, z: 0.5f32 }
+        let _ = i.place(BlockPos.new(0, -1, 0), Face.Up, cursor, false, Hand.Main, BlockKind.Dirt)
+        assert i.acknowledge(0u32)
+        // the server acks a use before it decides, so the prediction waits for
+        // the block update
+        assert i.pending_count() == 1u64
+        // the server's own block for the spot agrees: the prediction is
+        // confirmed and nothing has to be rolled back
+        let rollbacks = i.server_update(BlockPos.new(0, 0, 0), BlockKind.Dirt)
+        assert rollbacks.len() == 0u64
+        assert i.pending_count() == 0u64
+    }
+}
+
+test "a server block update that contradicts the placement rolls it back" {
+    let i = Interactions.new()
+    provide { World.Floor } {
+        let cursor = Cursor { x: 0.5f32, y: 1.0f32, z: 0.5f32 }
+        let _ = i.place(BlockPos.new(0, -1, 0), Face.Up, cursor, false, Hand.Main, BlockKind.Dirt)
+        let _ = i.acknowledge(0u32)
+        // the server refused the placement and re-sent the air that is there
+        // (server block updates are broadcast for the changed position, and a
+        // refused interaction is corrected with the same packet)
+        let rollbacks = i.server_update(BlockPos.new(0, 0, 0), BlockKind.Air)
+        assert rollbacks.len() == 1u64
+        let r = rollbacks.get_cloned(0u64) ?? no_rollback()
+        assert r.sequence == 0u32
+        assert r.pos == BlockPos.new(0, 0, 0)
+        assert r.block == BlockKind.Air
+        assert i.pending_count() == 0u64
+    }
+}
+
+test "a server update at another position leaves a pending prediction alone" {
+    let i = Interactions.new()
+    provide { World.Floor } {
+        let cursor = Cursor { x: 0.5f32, y: 1.0f32, z: 0.5f32 }
+        let _ = i.place(BlockPos.new(0, -1, 0), Face.Up, cursor, false, Hand.Main, BlockKind.Dirt)
+        let rollbacks = i.server_update(BlockPos.new(5, 5, 5), BlockKind.Stone)
+        assert rollbacks.len() == 0u64
+        assert i.pending_count() == 1u64
+    }
+}
+
+test "a refused dig is rolled back to the block the server kept" {
+    let i = Interactions.new()
+    provide { World.Floor } {
+        let _ = i.begin_destroy(0u32, BlockPos.new(2, 0, 0), Face.West)
+        let tick = 1u32
+        let step = 0u32
+        while step < 6u32 {
+            let _ = i.continue_destroy(tick, Tool.pickaxe(Tier.Diamond), Effects.steady())
+            tick = tick + 1u32
+            step = step + 1u32
+        }
+        assert i.acknowledge(1u32)
+        assert i.pending_count() == 1u64
+        // the server did not remove the block and re-sent the stone
+        let rollbacks = i.server_update(BlockPos.new(2, 0, 0), BlockKind.Stone)
+        assert rollbacks.len() == 1u64
+        let r = rollbacks.get_cloned(0u64) ?? no_rollback()
+        assert r.sequence == 1u32
+        assert r.block == BlockKind.Stone
+        assert i.pending_count() == 0u64
+    }
+}
+
+test "an explicit refusal rolls one pending prediction back to its previous block" {
+    let i = Interactions.new()
+    provide { World.Floor } {
+        let cursor = Cursor { x: 0.5f32, y: 1.0f32, z: 0.5f32 }
+        let _ = i.place(BlockPos.new(0, -1, 0), Face.Up, cursor, false, Hand.Main, BlockKind.Dirt)
+        let rolled = i.reject(0u32)
+        assert rolled is .Some(_)
+        let r = rolled ?? no_rollback()
+        assert r.sequence == 0u32
+        assert r.pos == BlockPos.new(0, 0, 0)
+        assert r.block == BlockKind.Air
+        assert i.pending_count() == 0u64
+        // a sequence with no pending prediction has nothing to roll back
+        assert i.reject(0u32) is .None
+    }
+}
+
+test "action kinds carry the vanilla packet ordinals" {
+    assert ActionKind.StartDestroy.id() == 0u8
+    assert ActionKind.AbortDestroy.id() == 1u8
+    assert ActionKind.StopDestroy.id() == 2u8
+    assert ActionKind.DropAllItems.id() == 3u8
+    assert ActionKind.DropItem.id() == 4u8
+    assert ActionKind.ReleaseUseItem.id() == 5u8
+    assert ActionKind.SwapWithOffhand.id() == 6u8
+    assert Hand.Main.id() == 0u8
+    assert Hand.Off.id() == 1u8
+    assert DESTROY_DELAY_TICKS == 5u32
+    assert FIRST_SEQUENCE == 0u32
+}

@@ -1,0 +1,281 @@
+namespace interact
+
+/// The tool classes that change the dig speed of some blocks: the
+/// `DiggerItem` tiers (pickaxe, axe, shovel, hoe) plus the two special cases
+/// `SwordItem` and `ShearsItem` handle in `getDestroySpeed`.
+@derive(Copy, Eq)
+pub enum ToolKind {
+    Hand,
+    Pickaxe,
+    Axe,
+    Shovel,
+    Hoe,
+    Sword,
+    Shears,
+}
+
+/// Tool materials in vanilla `Tiers` order.
+@derive(Copy, Eq)
+pub enum Tier {
+    Wood,
+    Gold,
+    Stone,
+    Iron,
+    Diamond,
+    Netherite,
+}
+
+/// `Tier.getSpeed`: wood 2, stone 4, iron 6, diamond 8, netherite 9, gold 12.
+pub fn Tier.speed(t: Tier) -> f32 {
+    match t {
+        Tier.Wood => 2.0f32,
+        Tier.Gold => 12.0f32,
+        Tier.Stone => 4.0f32,
+        Tier.Iron => 6.0f32,
+        Tier.Diamond => 8.0f32,
+        Tier.Netherite => 9.0f32,
+    }
+}
+
+/// `Tier.getLevel`: wood and gold 0, stone 1, iron 2, diamond 3,
+/// netherite 4. The harvest level is what `needs_*_tool` tags compare against.
+pub fn Tier.level(t: Tier) -> u8 {
+    match t {
+        Tier.Wood => 0u8,
+        Tier.Gold => 0u8,
+        Tier.Stone => 1u8,
+        Tier.Iron => 2u8,
+        Tier.Diamond => 3u8,
+        Tier.Netherite => 4u8,
+    }
+}
+
+/// The held main-hand item as far as `Player.getDestroySpeed` and
+/// `hasCorrectToolForDrops` read it.
+@derive(Copy)
+pub struct Tool {
+    pub kind: ToolKind
+    pub tier: Tier
+    /// Efficiency enchantment level on the item, 0 for none.
+    pub efficiency: u8
+}
+
+/// Empty hand: `Item.getDestroySpeed` is 1.0 for everything.
+pub fn Tool.hand() -> Tool {
+    Tool { kind: ToolKind.Hand, tier: Tier.Wood, efficiency: 0u8 }
+}
+
+pub fn Tool.pickaxe(t: Tier) -> Tool {
+    Tool { kind: ToolKind.Pickaxe, tier: t, efficiency: 0u8 }
+}
+
+pub fn Tool.axe(t: Tier) -> Tool {
+    Tool { kind: ToolKind.Axe, tier: t, efficiency: 0u8 }
+}
+
+pub fn Tool.shovel(t: Tier) -> Tool {
+    Tool { kind: ToolKind.Shovel, tier: t, efficiency: 0u8 }
+}
+
+pub fn Tool.hoe(t: Tier) -> Tool {
+    Tool { kind: ToolKind.Hoe, tier: t, efficiency: 0u8 }
+}
+
+pub fn Tool.sword(t: Tier) -> Tool {
+    Tool { kind: ToolKind.Sword, tier: t, efficiency: 0u8 }
+}
+
+/// Shears have no tier of their own in vanilla (`ShearsItem` extends
+/// `Item`); the harvest level 0 is enough for the blocks they are correct
+/// for. Wool is cut at 5 instead of 15 and is not in the block table.
+pub fn Tool.shears() -> Tool {
+    Tool { kind: ToolKind.Shears, tier: Tier.Wood, efficiency: 0u8 }
+}
+
+/// The same tool with an Efficiency enchantment of the given level.
+pub fn Tool.with_efficiency(t: Tool, level: u8) -> Tool {
+    Tool { kind: t.kind, tier: t.tier, efficiency: level }
+}
+
+/// The dig speed this item contributes against its effective blocks.
+///
+/// `DiggerItem.getDestroySpeed` returns the tier speed for blocks in its tag
+/// and 1.0 for everything else; a sword returns 15 against cobweb and 1.5
+/// against `sword_efficient` blocks, shears return 15 against cobweb and
+/// leaves (5 against wool, not modelled). Only the 15 cases matter here because
+/// the block table gives a sword and shears exactly the blocks they are fast on.
+pub fn Tool.speed(t: Tool) -> f32 {
+    match t.kind {
+        ToolKind.Hand => 1.0f32,
+        ToolKind.Sword => 15.0f32,
+        ToolKind.Shears => 15.0f32,
+        ToolKind.Pickaxe => t.tier.speed(),
+        ToolKind.Axe => t.tier.speed(),
+        ToolKind.Shovel => t.tier.speed(),
+        ToolKind.Hoe => t.tier.speed(),
+    }
+}
+
+/// The harvest level of the held item.
+pub fn Tool.level(t: Tool) -> u8 {
+    t.tier.level()
+}
+
+/// Whether this tool class is one the block is mined with fast: the block's
+/// own class, or the second class some blocks have (shears on cobweb).
+fn uses_effective_speed(block: BlockProps, tool: Tool) -> bool {
+    if tool.kind == block.effective {
+        return true
+    }
+    match block.alt_effective {
+        Option.Some(kind) => tool.kind == kind,
+        Option.None => false,
+    }
+}
+
+/// `Player.hasCorrectToolForDrops`: true for every block that does not
+/// require a tool, otherwise true only when the tool is of a class the block
+/// is mined with and its harvest level reaches the block's.
+pub fn has_correct_tool(block: BlockProps, tool: Tool) -> bool {
+    if !block.requires_tool {
+        return true
+    }
+    uses_effective_speed(block, tool) && tool.level() >= block.min_tier
+}
+
+/// The player state `Player.getDestroySpeed` folds in after the item speed.
+/// Amplifiers follow the effect instance: 0 is level I, -1 means the effect is
+/// absent (vanilla `hasEffect` / `MobEffectUtil.hasDigSpeed` false).
+@derive(Copy, Eq)
+pub struct Effects {
+    pub haste: i32
+    pub fatigue: i32
+    /// Eye in water: `isEyeInFluid(FluidTags.WATER)`.
+    pub eye_in_water: bool
+    /// Aqua Affinity on any armour piece, which removes the underwater penalty.
+    pub aqua_affinity: bool
+    /// `onGround`: standing on a block, so no airborne penalty.
+    pub on_ground: bool
+}
+
+/// No effects, standing on the ground: the plain case the vanilla wiki tables
+/// are written for.
+pub fn Effects.steady() -> Effects {
+    Effects { haste: -1, fatigue: -1, eye_in_water: false, aqua_affinity: false, on_ground: true }
+}
+
+/// The same state with Haste at this amplifier (0 is Haste I).
+pub fn Effects.with_haste(e: Effects, amplifier: i32) -> Effects {
+    Effects { haste: amplifier, fatigue: e.fatigue, eye_in_water: e.eye_in_water, aqua_affinity: e.aqua_affinity, on_ground: e.on_ground }
+}
+
+/// The same state with Mining Fatigue at this amplifier (0 is level I).
+pub fn Effects.with_fatigue(e: Effects, amplifier: i32) -> Effects {
+    Effects { haste: e.haste, fatigue: amplifier, eye_in_water: e.eye_in_water, aqua_affinity: e.aqua_affinity, on_ground: e.on_ground }
+}
+
+/// The same state with the eyes in water, with or without Aqua Affinity.
+pub fn Effects.in_water(e: Effects, aqua_affinity: bool) -> Effects {
+    Effects { haste: e.haste, fatigue: e.fatigue, eye_in_water: true, aqua_affinity: aqua_affinity, on_ground: e.on_ground }
+}
+
+/// The same state off the ground, which brings the airborne penalty.
+pub fn Effects.airborne(e: Effects) -> Effects {
+    Effects { haste: e.haste, fatigue: e.fatigue, eye_in_water: e.eye_in_water, aqua_affinity: e.aqua_affinity, on_ground: false }
+}
+
+/// `Player.getDestroySpeed`, in the vanilla order and f32 arithmetic.
+pub fn destroy_speed(block: BlockProps, tool: Tool, effects: Effects) -> f32 {
+    let base = if uses_effective_speed(block, tool) { tool.speed() } else { 1.0f32 }
+    let f = base
+    // EnchantmentHelper.getBlockEfficiency: the Efficiency bonus applies only
+    // when the item already beats bare-hand speed (f > 1.0F).
+    let speed = if f > 1.0f32 && tool.efficiency > 0u8 {
+        let e = tool.efficiency.to_f32()
+        f + (e * e + 1.0f32)
+    } else {
+        f
+    }
+    // Haste: MobEffectUtil.hasDigSpeed, amplification = amplifier + 1.
+    let hasted = if effects.haste >= 0 {
+        speed * (1.0f32 + (effects.haste + 1).to_f32() * 0.2f32)
+    } else {
+        speed
+    }
+    // Mining Fatigue switch in Player.getDestroySpeed.
+    let fatigued = if effects.fatigue >= 0 {
+        let factor: f32 = match effects.fatigue {
+            0 => 0.3f32,
+            1 => 0.09f32,
+            2 => 0.0027f32,
+            _ => 0.00081f32,
+        }
+        hasted * factor
+    } else {
+        hasted
+    }
+    let wet = if effects.eye_in_water && !effects.aqua_affinity {
+        fatigued / 5.0f32
+    } else {
+        fatigued
+    }
+    if effects.on_ground {
+        wet
+    } else {
+        wet / 5.0f32
+    }
+}
+
+/// `BlockState.getDestroyProgress` as the player reads it, per tick:
+/// `destroySpeed / hardness / (hasCorrectToolForDrops ? 30 : 100)`.
+///
+/// Unbreakable blocks (hardness < 0) return 0, matching the vanilla early
+/// return. A hardness of 0 divides by zero in vanilla and yields +Infinity, so
+/// the first tick already finishes; 1.0 is reported instead of an infinity a
+/// caller would have to special-case.
+pub fn break_progress(block: BlockProps, tool: Tool, effects: Effects) -> f32 {
+    if block.hardness < 0.0f32 {
+        return 0.0f32
+    }
+    if block.hardness == 0.0f32 {
+        return 1.0f32
+    }
+    let divisor = if has_correct_tool(block, tool) { 30.0f32 } else { 100.0f32 }
+    destroy_speed(block, tool, effects) / block.hardness / divisor
+}
+
+/// Above this many ticks the per-tick f32 accumulation is replaced with
+/// `ceil(1 / per)` in f64, so an extreme combination cannot stall a caller.
+pub const SIMULATION_LIMIT: u64 = 1_000_000u64
+
+/// The number of ticks the vanilla client holds the button to break the block.
+///
+/// The server adds `getDestroyProgress` to a float field every tick and breaks
+/// the block on the tick the field first reaches 1.0F, so the count is the
+/// smallest n with a float32 accumulation of n increments >= 1.0F. The loop
+/// below replays that accumulation instead of computing 1 / per, which keeps
+/// boundary cases exact. Unbreakable blocks have no count (None); a hardness 0
+/// block takes the one tick its instant break happens on.
+pub fn ticks_to_break(block: BlockProps, tool: Tool, effects: Effects) -> Option<u64> {
+    if block.hardness < 0.0f32 {
+        return Option.None
+    }
+    let per = break_progress(block, tool, effects)
+    if per >= 1.0f32 {
+        return Option.Some(1u64)
+    }
+    if per <= 0.0f32 {
+        return Option.None
+    }
+    let estimate = 1.0f64 / per.to_f64()
+    if estimate > SIMULATION_LIMIT.to_f64() {
+        return Option.Some(estimate.ceil().to_u64())
+    }
+    let progress = 0.0f32
+    let ticks = 0u64
+    while progress < 1.0f32 {
+        progress = progress + per
+        ticks = ticks + 1u64
+    }
+    Option.Some(ticks)
+}

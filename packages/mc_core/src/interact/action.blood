@@ -1,0 +1,391 @@
+namespace interact
+
+/// `ServerboundPlayerActionPacket.Action`, in vanilla ordinal order: the packet
+/// writes the ordinal, so this order is the wire order.
+@derive(Copy, Eq)
+pub enum ActionKind {
+    StartDestroy,
+    AbortDestroy,
+    StopDestroy,
+    DropAllItems,
+    DropItem,
+    ReleaseUseItem,
+    SwapWithOffhand,
+}
+
+/// The protocol ordinal of an action kind.
+pub fn ActionKind.id(k: ActionKind) -> u8 {
+    match k {
+        ActionKind.StartDestroy => 0u8,
+        ActionKind.AbortDestroy => 1u8,
+        ActionKind.StopDestroy => 2u8,
+        ActionKind.DropAllItems => 3u8,
+        ActionKind.DropItem => 4u8,
+        ActionKind.ReleaseUseItem => 5u8,
+        ActionKind.SwapWithOffhand => 6u8,
+    }
+}
+
+/// `InteractionHand`, in vanilla ordinal order: the packet writes the ordinal.
+@derive(Copy, Eq)
+pub enum Hand {
+    Main,
+    Off,
+}
+
+/// The protocol ordinal of a hand.
+pub fn Hand.id(h: Hand) -> u8 {
+    match h {
+        Hand.Main => 0u8,
+        Hand.Off => 1u8,
+    }
+}
+
+/// One `ServerboundPlayerActionPacket` as the state machine emits it: the action,
+/// the block it targets, the face it was aimed at and the sequence of the
+/// prediction it carries. Writing the packet is not this module's job.
+@derive(Copy, Eq)
+pub struct PlayerAction {
+    pub action: ActionKind
+    pub pos: BlockPos
+    pub face: Face
+    pub sequence: u32
+}
+
+/// One `ServerboundUseItemOnPacket`: the clicked block, the face, the cursor
+/// inside it, whether the click landed inside the block, the hand holding the
+/// item, and the sequence.
+@derive(Copy)
+pub struct UseItemOn {
+    pub pos: BlockPos
+    pub face: Face
+    pub cursor: Cursor
+    pub inside_block: bool
+    pub hand: Hand
+    pub sequence: u32
+}
+
+/// A locally predicted block change. It is kept until the server shows whether
+/// it accepted the change, one record per `BlockStatePredictionHandler` entry.
+@derive(Copy, Eq)
+pub struct Prediction {
+    pub sequence: u32
+    pub pos: BlockPos
+    /// The block the world showed before the prediction: the server-known
+    /// state vanilla's `retainKnownServerState` saves for the rollback.
+    pub previous: BlockKind
+    /// The block the client shows locally while the prediction is pending.
+    pub predicted: BlockKind
+}
+
+/// The correction a rolled-back prediction owes the local world.
+@derive(Copy, Eq)
+pub struct Rollback {
+    pub sequence: u32
+    pub pos: BlockPos
+    pub block: BlockKind
+}
+
+/// The dig session the client keeps between button presses: which block is
+/// being broken, the sequence of its START_DESTROY, the face that was aimed at
+/// and the float progress vanilla accumulates every tick.
+@derive(Copy)
+pub struct Destroying {
+    pub pos: BlockPos
+    pub face: Face
+    pub block: BlockKind
+    pub sequence: u32
+    pub progress: f32
+    pub ticks: u32
+}
+
+/// Ticks the client waits after a break before the next dig starts, vanilla
+/// `MultiPlayerGameMode.destroyDelay`.
+pub const DESTROY_DELAY_TICKS: u32 = 5
+
+/// The first `ServerboundPlayerActionPacket` / `ServerboundUseItemOnPacket`
+/// sequence: the client counts from 0 and the server echoes the counter back in
+/// `ClientboundBlockChangedAckPacket`.
+pub const FIRST_SEQUENCE: u32 = 0
+
+/// The client-side interaction state machine: the dig session vanilla keeps in
+/// `MultiPlayerGameMode` and the block-change predictions it keeps in
+/// `BlockStatePredictionHandler`, with every emitted action carrying the
+/// sequence the server will acknowledge.
+pub struct Interactions {
+    next_sequence: u32
+    last_acked: i32
+    pending: Vec<Prediction>
+    destroying: Option<Destroying>
+    cooldown_until: u32
+}
+
+pub fn Interactions.new() -> Interactions {
+    Interactions {
+        next_sequence: FIRST_SEQUENCE,
+        last_acked: -1,
+        pending: Vec.new(),
+        destroying: Option.None,
+        cooldown_until: 0u32,
+    }
+}
+
+/// The sequence the next emitted action will carry.
+pub fn Interactions.peek_sequence(i: Interactions) -> u32 {
+    i.next_sequence
+}
+
+/// The highest acknowledged sequence so far, -1 before the first ack.
+pub fn Interactions.last_acked(i: Interactions) -> i32 {
+    i.last_acked
+}
+
+/// Predictions still waiting for the server to show its state.
+pub fn Interactions.pending_count(i: Interactions) -> u64 {
+    i.pending.len()
+}
+
+/// The pending prediction for a position, if any.
+pub fn Interactions.pending_at(i: Interactions, pos: BlockPos) -> Option<Prediction> {
+    let found: Option<Prediction> = Option.None
+    let count = i.pending.len()
+    let index = 0u64
+    while index < count && found is .None {
+        let slot = i.pending.get_cloned(index)
+        if slot is .Some(p) {
+            if p.pos == pos {
+                found = Option.Some(p)
+            }
+        }
+        index = index + 1u64
+    }
+    found
+}
+
+/// The pending prediction one sequence carried, if any.
+pub fn Interactions.pending_for(i: Interactions, sequence: u32) -> Option<Prediction> {
+    let found: Option<Prediction> = Option.None
+    let count = i.pending.len()
+    let index = 0u64
+    while index < count && found is .None {
+        let slot = i.pending.get_cloned(index)
+        if slot is .Some(p) {
+            if p.sequence == sequence {
+                found = Option.Some(p)
+            }
+        }
+        index = index + 1u64
+    }
+    found
+}
+
+/// The dig in progress, if any.
+pub fn Interactions.destroying(i: Interactions) -> Option<Destroying> {
+    i.destroying
+}
+
+/// The dig progress in [0, 1): 0 when nothing is being broken.
+pub fn Interactions.destroy_progress(i: Interactions) -> f32 {
+    let current = i.destroying
+    if current is .Some(d) { d.progress } else { 0.0f32 }
+}
+
+/// The tick the next dig may start at: the destroy delay after a break.
+pub fn Interactions.cooldown_until(i: Interactions) -> u32 {
+    i.cooldown_until
+}
+
+/// Counts the next sequence out. Every action the server acknowledges takes one
+/// number, in send order.
+fn Interactions.take_sequence(mut i: Interactions) -> u32 {
+    let sequence = i.next_sequence
+    i.next_sequence = sequence + 1u32
+    sequence
+}
+
+/// Records the local prediction an action with this sequence carries. The block
+/// currently in the world is the server-known state a rollback falls back to.
+fn Interactions.predict(mut i: Interactions, sequence: u32, pos: BlockPos, predicted: BlockKind) needs { World } {
+    let previous = World.block_at(pos)
+    i.pending.push(Prediction { sequence: sequence, pos: pos, previous: previous, predicted: predicted })
+}
+
+/// Starts breaking a block: emits START_DESTROY_BLOCK with a fresh sequence and
+/// remembers the dig session. No prediction is recorded yet, because the block
+/// only changes locally when the dig completes.
+///
+/// Returns None when a dig is already running, the destroy delay has not
+/// elapsed, or there is nothing solid at the position.
+pub fn Interactions.begin_destroy(mut i: Interactions, tick: u32, pos: BlockPos, face: Face) -> Option<PlayerAction> needs { World } {
+    if i.destroying is .Some(_) {
+        return Option.None
+    }
+    if tick < i.cooldown_until {
+        return Option.None
+    }
+    let block = World.block_at(pos)
+    if !block.is_solid() {
+        return Option.None
+    }
+    let sequence = i.take_sequence()
+    i.destroying = Option.Some(Destroying { pos: pos, face: face, block: block, sequence: sequence, progress: 0.0f32, ticks: 0u32 })
+    Option.Some(PlayerAction { action: ActionKind.StartDestroy, pos: pos, face: face, sequence: sequence })
+}
+
+/// One tick of the dig in progress. The vanilla client adds
+/// `BlockState.getDestroyProgress` to a float every tick and breaks the block
+/// on the tick it reaches 1.0F, so this accumulates in f32 and compares
+/// against 1.0F too.
+///
+/// When the block finishes, the local world is predicted to air under a fresh
+/// sequence and STOP_DESTROY_BLOCK is returned. When the block at the position
+/// is no longer the one the dig started on, the dig is dropped with
+/// ABORT_DESTROY_BLOCK instead, and the destroy delay starts.
+pub fn Interactions.continue_destroy(mut i: Interactions, tick: u32, tool: Tool, effects: Effects) -> Option<PlayerAction> needs { World } {
+    let current = i.destroying
+    let .Some(active) = current else { return Option.None }
+    let progress = active.progress + break_progress(block_props(active.block), tool, effects)
+    if progress >= 1.0f32 {
+        let sequence = i.take_sequence()
+        i.destroying = Option.None
+        i.cooldown_until = tick + DESTROY_DELAY_TICKS
+        i.predict(sequence, active.pos, BlockKind.Air)
+        return Option.Some(PlayerAction { action: ActionKind.StopDestroy, pos: active.pos, face: active.face, sequence: sequence })
+    }
+    if World.block_at(active.pos) != active.block {
+        let sequence = i.take_sequence()
+        i.destroying = Option.None
+        i.cooldown_until = tick + DESTROY_DELAY_TICKS
+        return Option.Some(PlayerAction { action: ActionKind.AbortDestroy, pos: active.pos, face: active.face, sequence: sequence })
+    }
+    i.destroying = Option.Some(Destroying {
+        pos: active.pos,
+        face: active.face,
+        block: active.block,
+        sequence: active.sequence,
+        progress: progress,
+        ticks: active.ticks + 1u32,
+    })
+    Option.None
+}
+
+/// Ends the dig before the block breaks (button released, or the aim moved off
+/// the target): ABORT_DESTROY_BLOCK under a fresh sequence. Returns None when
+/// there is no dig to end.
+pub fn Interactions.abort_destroy(mut i: Interactions) -> Option<PlayerAction> {
+    let current = i.destroying
+    let .Some(active) = current else { return Option.None }
+    let sequence = i.take_sequence()
+    i.destroying = Option.None
+    Option.Some(PlayerAction { action: ActionKind.AbortDestroy, pos: active.pos, face: active.face, sequence: sequence })
+}
+
+/// Places `block` against the face of `target`: emits USE_ITEM_ON with a fresh
+/// sequence and predicts the placed block at `target.offset(face)`. `cursor` is
+/// the hit point relative to `target`, `inside_block` is `BlockHitResult.isInside`
+/// (the click landed within the block's shape) and `hand` is the hand holding
+/// the item.
+///
+/// Returns None when the placement spot is not air, since the client sends no
+/// packet for a placement the server would certainly refuse.
+pub fn Interactions.place(
+    mut i: Interactions,
+    target: BlockPos,
+    face: Face,
+    cursor: Cursor,
+    inside_block: bool,
+    hand: Hand,
+    block: BlockKind,
+) -> Option<UseItemOn> needs { World } {
+    let placed_at = target.offset(face)
+    if World.block_at(placed_at).is_solid() {
+        return Option.None
+    }
+    let sequence = i.take_sequence()
+    i.predict(sequence, placed_at, block)
+    Option.Some(UseItemOn {
+        pos: target,
+        face: face,
+        cursor: cursor,
+        inside_block: inside_block,
+        hand: hand,
+        sequence: sequence,
+    })
+}
+
+/// `ClientboundBlockChangedAckPacket`: the server has processed every action up
+/// to this sequence, so the counter moves forward and stays there.
+///
+/// Returns whether the counter advanced. An acknowledgement that does not
+/// advance it (a duplicate or an older one) is ignored, so the counter never
+/// runs backwards.
+///
+/// An acknowledgement alone does not settle predictions: the server acks a
+/// `ServerboundUseItemOnPacket` as soon as it reads the sequence, before it
+/// knows whether the interaction is allowed, and sends the block it decided on
+/// afterwards. Predicting a rollback from the ack alone would undo changes the
+/// server is about to confirm, so a prediction is settled by the server's block
+/// update (`server_update`) or by an explicit refusal (`reject`).
+pub fn Interactions.acknowledge(mut i: Interactions, sequence: u32) -> bool {
+    if i.last_acked >= 0 && sequence.to_i32() <= i.last_acked {
+        return false
+    }
+    i.last_acked = sequence.to_i32()
+    true
+}
+
+/// A block update the server sent for a position, the server's own state for
+/// the block there. A pending prediction at that position is settled:
+///
+/// - the update agrees with the prediction, so the prediction is accepted and
+///   dropped; the local block is already the right one;
+/// - the update disagrees, so the server refused the change and the prediction
+///   is dropped and returned as a rollback carrying the block the local world
+///   must be restored to.
+///
+/// Predictions at other positions keep waiting.
+pub fn Interactions.server_update(mut i: Interactions, pos: BlockPos, block: BlockKind) -> Vec<Rollback> {
+    let rollbacks = Vec.new()
+    let kept = Vec.new()
+    let count = i.pending.len()
+    let index = 0u64
+    while index < count {
+        let slot = i.pending.get_cloned(index)
+        if slot is .Some(p) {
+            if p.pos == pos {
+                if p.predicted != block {
+                    rollbacks.push(Rollback { sequence: p.sequence, pos: pos, block: block })
+                }
+            } else {
+                kept.push(p)
+            }
+        }
+        index = index + 1u64
+    }
+    i.pending = kept
+    rollbacks
+}
+
+/// Rolls back one pending prediction outright, for a refusal the caller knows
+/// about without a contradicting block update. The local world is restored to
+/// the state its position showed before the prediction. Returns None when the
+/// sequence carried no pending prediction.
+pub fn Interactions.reject(mut i: Interactions, sequence: u32) -> Option<Rollback> {
+    let rollback: Option<Rollback> = Option.None
+    let kept = Vec.new()
+    let count = i.pending.len()
+    let index = 0u64
+    while index < count {
+        let slot = i.pending.get_cloned(index)
+        if slot is .Some(p) {
+            if p.sequence == sequence {
+                rollback = Option.Some(Rollback { sequence: p.sequence, pos: p.pos, block: p.previous })
+            } else {
+                kept.push(p)
+            }
+        }
+        index = index + 1u64
+    }
+    i.pending = kept
+    rollback
+}
