@@ -6,8 +6,8 @@ pub struct Cartography {
     pub window: Window
 }
 
-pub fn open_cartography(state_id: u32) -> Cartography {
-    Cartography { window: open(WindowKind.Cartography, state_id) }
+pub fn open_cartography(window_id: u32, state_id: u32) -> Cartography {
+    Cartography { window: open(WindowKind.Cartography, window_id, state_id) }
 }
 
 pub fn cartography_map_slot() -> CartographySlot {
@@ -112,7 +112,12 @@ fn item_minus_one(item: Item) -> Item {
     }
 }
 
-/// Applies the server snapshot to the cartography window.
-pub fn sync_cartography(mut table: Cartography, server_id: u32, slots: Vec<Item>) -> Sync {
-    apply_snapshot(mut table.window, server_id, slots)
+/// Applies the server's whole-window contents to the cartography window.
+pub fn sync_cartography(mut table: Cartography, window_id: u32, state_id: u32, slots: Vec<Item>, cursor: Item) -> Sync {
+    apply_snapshot(mut table.window, window_id, state_id, slots, cursor)
+}
+
+/// Applies one single-slot update from the server to the cartography window.
+pub fn sync_cartography_slot(mut table: Cartography, window_id: u32, state_id: u32, target: SlotTarget, item: Item) -> Sync {
+    apply_slot(mut table.window, window_id, state_id, target, item)
 }

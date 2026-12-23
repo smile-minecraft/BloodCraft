@@ -16,8 +16,8 @@ pub struct EnchantOffer {
     pub power: u32
 }
 
-pub fn open_enchanting(state_id: u32) -> Enchanting {
-    Enchanting { window: open(WindowKind.Enchanting, state_id) }
+pub fn open_enchanting(window_id: u32, state_id: u32) -> Enchanting {
+    Enchanting { window: open(WindowKind.Enchanting, window_id, state_id) }
 }
 
 pub fn enchanting_item_slot() -> EnchantSlot {
@@ -122,7 +122,12 @@ pub fn take_offer(mut enchanting: Enchanting, index: u32, player_levels: u32) ->
     Option.Some(enchanting.window.cursor)
 }
 
-/// Applies the server snapshot to the enchanting window.
-pub fn sync_enchanting(mut enchanting: Enchanting, server_id: u32, slots: Vec<Item>) -> Sync {
-    apply_snapshot(mut enchanting.window, server_id, slots)
+/// Applies the server's whole-window contents to the enchanting window.
+pub fn sync_enchanting(mut enchanting: Enchanting, window_id: u32, state_id: u32, slots: Vec<Item>, cursor: Item) -> Sync {
+    apply_snapshot(mut enchanting.window, window_id, state_id, slots, cursor)
+}
+
+/// Applies one single-slot update from the server to the enchanting window.
+pub fn sync_enchanting_slot(mut enchanting: Enchanting, window_id: u32, state_id: u32, target: SlotTarget, item: Item) -> Sync {
+    apply_slot(mut enchanting.window, window_id, state_id, target, item)
 }

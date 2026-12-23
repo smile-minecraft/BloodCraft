@@ -29,7 +29,7 @@ fn villager_snapshot(item: Item, slot: WindowSlot) -> Vec<Item> {
 
 test "a trading window holds two payment slots, the result and the player section" {
     let trades = villager_trades()
-    let villager = open_villager(6u32, move trades)
+    let villager = open_villager(1u32, 6u32, move trades)
     assert slot_count(villager.window) == 39u64
     assert player_base(WindowKind.Villager) == 3u64
     assert trade_window_slot(villager_payment_a()) == WindowSlot(0u64)
@@ -44,30 +44,31 @@ test "a trading window holds two payment slots, the result and the player sectio
 
 test "the payment fill takes the offer's price out of the player section" {
     let trades = villager_trades()
-    let villager = open_villager(0u32, move trades)
+    let villager = open_villager(1u32, 0u32, move trades)
     assert place_stack(mut villager.window, villager_player_slot(0u64), must_stack(WHEAT, 24u32))
     assert fill_payment(mut villager, 0u64)
     assert trade_item(villager, villager_payment_a()) == must_stack(WHEAT, 20u32)
     assert villager_player_item(villager, PlayerSlot(0u64)) == must_stack(WHEAT, 4u32)
-    assert villager.window.predicted_id == 2u32
+    assert villager.window.state_id == 0u32
     assert villager.window.pending == 2u64
     assert !fill_payment(mut villager, 0u64)
-    assert villager.window.predicted_id == 2u32
+    assert villager.window.pending == 2u64
 }
 
 test "a payment fill is refused when the player cannot pay" {
     let trades = villager_trades()
-    let villager = open_villager(3u32, move trades)
+    let villager = open_villager(1u32, 3u32, move trades)
     assert !fill_payment(mut villager, 0u64)
-    assert villager.window.predicted_id == 3u32
+    assert villager.window.state_id == 3u32
+    assert villager.window.pending == 0u64
     assert is_empty(trade_item(villager, villager_payment_a()))
     assert !fill_payment(mut villager, 7u64)
-    assert villager.window.predicted_id == 3u32
+    assert villager.window.state_id == 3u32
 }
 
 test "a two-stack offer fills both payment slots" {
     let trades = villager_trades()
-    let villager = open_villager(0u32, move trades)
+    let villager = open_villager(1u32, 0u32, move trades)
     assert place_stack(mut villager.window, villager_player_slot(0u64), must_stack(EMERALD, 2u32))
     assert place_stack(mut villager.window, villager_player_slot(1u64), must_stack(BOOK, 1u32))
     assert fill_payment(mut villager, 1u64)
@@ -82,14 +83,15 @@ test "a two-stack offer fills both payment slots" {
 
 test "a trade spends one use of the offer and puts the product on the cursor" {
     let trades = villager_trades()
-    let villager = open_villager(0u32, move trades)
+    let villager = open_villager(1u32, 0u32, move trades)
     assert place_stack(mut villager.window, villager_player_slot(0u64), must_stack(WHEAT, 40u32))
     assert fill_payment(mut villager, 0u64)
-    let before = villager.window.predicted_id
+    let before = villager.window.state_id
     let product = execute_trade(mut villager, 0u64) ?? empty()
     assert product == must_stack(EMERALD, 1u32)
     assert villager.window.cursor == must_stack(EMERALD, 1u32)
-    assert villager.window.predicted_id == before + 1u32
+    assert villager.window.state_id == before
+    assert villager.window.pending == 3u64
     let used = trade_at(villager, 0u64) ?? no_trade()
     assert used.uses == 1u32
     assert !out_of_stock(used)
@@ -97,19 +99,20 @@ test "a trade spends one use of the offer and puts the product on the cursor" {
 
 test "a trade is refused when the payment slots do not hold the price" {
     let trades = villager_trades()
-    let villager = open_villager(0u32, move trades)
+    let villager = open_villager(1u32, 0u32, move trades)
     assert place_stack(mut villager.window, villager_player_slot(0u64), must_stack(WHEAT, 64u32))
     assert execute_trade(mut villager, 0u64) is .None
-    assert villager.window.predicted_id == 1u32
+    assert villager.window.pending == 1u64
     assert is_empty(villager.window.cursor)
     assert place_stack(mut villager.window, WindowSlot(0u64), must_stack(WHEAT, 5u32))
     assert execute_trade(mut villager, 0u64) is .None
-    assert villager.window.predicted_id == 2u32
+    assert villager.window.pending == 2u64
+    assert villager.window.state_id == 0u32
 }
 
 test "an offer that is out of stock takes no payment and no trade" {
     let trades = villager_trades()
-    let villager = open_villager(0u32, move trades)
+    let villager = open_villager(1u32, 0u32, move trades)
     assert place_stack(mut villager.window, villager_player_slot(0u64), must_stack(EMERALD, 4u32))
     assert place_stack(mut villager.window, villager_player_slot(1u64), must_stack(BOOK, 4u32))
     assert fill_payment(mut villager, 1u64)
@@ -121,39 +124,42 @@ test "an offer that is out of stock takes no payment and no trade" {
     assert spent.uses == 2u32
     assert out_of_stock(spent)
     villager.window.cursor = empty()
-    let before = villager.window.predicted_id
+    let before = villager.window.state_id
     assert !fill_payment(mut villager, 1u64)
     assert execute_trade(mut villager, 1u64) is .None
-    assert villager.window.predicted_id == before
+    assert villager.window.state_id == before
 }
 
 test "a restock clears the used offers without moving the state id" {
     let trades = villager_trades()
-    let villager = open_villager(0u32, move trades)
+    let villager = open_villager(1u32, 0u32, move trades)
     assert place_stack(mut villager.window, villager_player_slot(0u64), must_stack(WHEAT, 20u32))
     assert fill_payment(mut villager, 0u64)
     assert execute_trade(mut villager, 0u64) is .Some(_)
-    let before = villager.window.predicted_id
+    let before = villager.window.state_id
     let refreshed = restock(mut villager)
     assert refreshed == 1u64
     let fresh = trade_at(villager, 0u64) ?? no_trade()
     assert fresh.uses == 0u32
-    assert villager.window.predicted_id == before
+    assert villager.window.state_id == before
     assert restock(mut villager) == 0u64
 }
 
 test "a mismatched trading snapshot realigns the window on the server" {
     let trades = villager_trades()
-    let villager = open_villager(12u32, move trades)
+    let villager = open_villager(1u32, 12u32, move trades)
     assert place_stack(mut villager.window, villager_player_slot(0u64), must_stack(WHEAT, 20u32))
     assert fill_payment(mut villager, 0u64)
-    assert villager.window.predicted_id == 14u32
+    assert villager.window.state_id == 12u32
+    assert villager.window.pending == 2u64
     let server = villager_snapshot(must_stack(EMERALD, 3u32), WindowSlot(2u64))
-    let report = sync_villager(mut villager, 9u32, server)
+    let report = sync_villager(mut villager, 1u32, 9u32, server, empty())
     assert report.outcome == Outcome.Resynced
+    assert report.from_id == 12u32
+    assert report.to_id == 9u32
     assert report.dropped_pending == 2u64
     assert villager.window.state_id == 9u32
-    assert villager.window.predicted_id == 9u32
+    assert villager.window.pending == 0u64
     assert villager.window.resyncs == 1u64
     assert in_sync(villager.window)
     assert is_empty(trade_item(villager, villager_payment_a()))
@@ -162,14 +168,38 @@ test "a mismatched trading snapshot realigns the window on the server" {
 }
 test "a trading snapshot matching the prediction confirms it" {
     let trades = villager_trades()
-    let villager = open_villager(4u32, move trades)
+    let villager = open_villager(1u32, 4u32, move trades)
     assert place_stack(mut villager.window, villager_player_slot(0u64), must_stack(WHEAT, 20u32))
     assert fill_payment(mut villager, 0u64)
-    assert villager.window.predicted_id == 6u32
-    let report = sync_villager(mut villager, 6u32, villager_snapshot(must_stack(WHEAT, 20u32), WindowSlot(0u64)))
+    assert villager.window.state_id == 4u32
+    assert villager.window.pending == 2u64
+    let server = villager_snapshot(must_stack(WHEAT, 20u32), WindowSlot(0u64))
+    let report = sync_villager(mut villager, 1u32, 6u32, server, empty())
     assert report.outcome == Outcome.Confirmed
+    assert report.from_id == 4u32
+    assert report.to_id == 6u32
     assert report.dropped_pending == 2u64
+    assert villager.window.state_id == 6u32
     assert villager.window.resyncs == 0u64
     assert in_sync(villager.window)
     assert trade_item(villager, villager_payment_a()) == must_stack(WHEAT, 20u32)
+    assert is_empty(villager_player_item(villager, PlayerSlot(0u64)))
+}
+
+test "a single slot update restocks one payment slot and takes the state id" {
+    let trades = villager_trades()
+    let villager = open_villager(1u32, 7u32, move trades)
+    let report = sync_villager_slot(mut villager, 1u32, 8u32, SlotTarget.Slot(WindowSlot(1u64)), must_stack(BOOK, 2u32))
+    assert report.outcome == Outcome.Resynced
+    assert report.from_id == 7u32
+    assert report.to_id == 8u32
+    assert villager.window.state_id == 8u32
+    assert trade_item(villager, villager_payment_b()) == must_stack(BOOK, 2u32)
+    assert is_empty(trade_item(villager, villager_payment_a()))
+    assert in_sync(villager.window)
+    let cursor = sync_villager_slot(mut villager, 1u32, 9u32, SlotTarget.Cursor, must_stack(DIAMOND, 1u32))
+    assert cursor.outcome == Outcome.Resynced
+    assert villager.window.cursor == must_stack(DIAMOND, 1u32)
+    assert villager.window.state_id == 9u32
+    assert trade_item(villager, villager_payment_b()) == must_stack(BOOK, 2u32)
 }

@@ -14,8 +14,8 @@ pub struct AnvilResult {
     pub cost: u32
 }
 
-pub fn open_anvil(state_id: u32) -> Anvil {
-    Anvil { window: open(WindowKind.Anvil, state_id) }
+pub fn open_anvil(window_id: u32, state_id: u32) -> Anvil {
+    Anvil { window: open(WindowKind.Anvil, window_id, state_id) }
 }
 
 pub fn anvil_left_slot() -> AnvilSlot {
@@ -113,7 +113,12 @@ pub fn take_anvil_result(mut anvil: Anvil, player_levels: u32) -> Option<AnvilRe
     Option.Some(offer)
 }
 
-/// Applies the server snapshot to the anvil window.
-pub fn sync_anvil(mut anvil: Anvil, server_id: u32, slots: Vec<Item>) -> Sync {
-    apply_snapshot(mut anvil.window, server_id, slots)
+/// Applies the server's whole-window contents to the anvil window.
+pub fn sync_anvil(mut anvil: Anvil, window_id: u32, state_id: u32, slots: Vec<Item>, cursor: Item) -> Sync {
+    apply_snapshot(mut anvil.window, window_id, state_id, slots, cursor)
+}
+
+/// Applies one single-slot update from the server to the anvil window.
+pub fn sync_anvil_slot(mut anvil: Anvil, window_id: u32, state_id: u32, target: SlotTarget, item: Item) -> Sync {
+    apply_slot(mut anvil.window, window_id, state_id, target, item)
 }

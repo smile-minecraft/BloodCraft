@@ -6,7 +6,7 @@ fn furnace_snapshot(item: Item, slot: WindowSlot) -> Vec<Item> {
 }
 
 test "a furnace window holds input, fuel, output and the player section" {
-    let furnace = open_furnace(FurnaceKind.Furnace, 2u32)
+    let furnace = open_furnace(FurnaceKind.Furnace, 1u32, 2u32)
     assert slot_count(furnace.window) == 39u64
     assert player_base(WindowKind.Furnace) == 3u64
     assert furnace_window_slot(input_slot()) == WindowSlot(0u64)
@@ -18,9 +18,9 @@ test "a furnace window holds input, fuel, output and the player section" {
 }
 
 test "each furnace kind accepts the input it can smelt" {
-    let furnace = open_furnace(FurnaceKind.Furnace, 0u32)
-    let blast = open_furnace(FurnaceKind.BlastFurnace, 0u32)
-    let smoker = open_furnace(FurnaceKind.Smoker, 0u32)
+    let furnace = open_furnace(FurnaceKind.Furnace, 1u32, 0u32)
+    let blast = open_furnace(FurnaceKind.BlastFurnace, 1u32, 0u32)
+    let smoker = open_furnace(FurnaceKind.Smoker, 1u32, 0u32)
     let ore = must_stack(IRON_ORE, 4u32)
     let beef = must_stack(RAW_BEEF, 2u32)
     assert accepts_input(furnace, ore)
@@ -33,70 +33,105 @@ test "each furnace kind accepts the input it can smelt" {
 }
 
 test "loading the input predicts the click and refuses the wrong item" {
-    let furnace = open_furnace(FurnaceKind.Furnace, 10u32)
+    let furnace = open_furnace(FurnaceKind.Furnace, 1u32, 10u32)
     assert load_input(mut furnace, must_stack(IRON_ORE, 4u32))
     assert furnace_item(furnace, input_slot()) == must_stack(IRON_ORE, 4u32)
-    assert furnace.window.predicted_id == 11u32
+    assert furnace.window.state_id == 10u32
     assert furnace.window.pending == 1u64
     assert !load_input(mut furnace, must_stack(RAW_BEEF, 1u32))
-    assert furnace.window.predicted_id == 11u32
+    assert furnace.window.state_id == 10u32
     assert !load_input(mut furnace, must_stack(STICK, 1u32))
     assert furnace_item(furnace, input_slot()) == must_stack(IRON_ORE, 4u32)
 }
 
 test "only a fuel loads into the fuel slot" {
-    let furnace = open_furnace(FurnaceKind.Furnace, 0u32)
+    let furnace = open_furnace(FurnaceKind.Furnace, 1u32, 0u32)
     assert load_fuel(mut furnace, must_stack(COAL, 8u32))
     assert furnace_item(furnace, fuel_slot()) == must_stack(COAL, 8u32)
-    assert furnace.window.predicted_id == 1u32
+    assert furnace.window.state_id == 0u32
     assert !load_fuel(mut furnace, must_stack(IRON_ORE, 1u32))
     assert !load_fuel(mut furnace, must_stack(IRON_INGOT, 1u32))
-    assert furnace.window.predicted_id == 1u32
+    assert furnace.window.state_id == 0u32
 }
 
 test "the output slot takes no placement and only leaves into the cursor" {
-    let furnace = open_furnace(FurnaceKind.Furnace, 0u32)
+    let furnace = open_furnace(FurnaceKind.Furnace, 1u32, 0u32)
     assert !place_stack(mut furnace.window, WindowSlot(2u64), must_stack(IRON_INGOT, 1u32))
     assert is_empty(furnace_item(furnace, output_slot()))
-    assert furnace.window.predicted_id == 0u32
+    assert furnace.window.state_id == 0u32
+    assert furnace.window.pending == 0u64
 }
 
-test "taking the output moves it to the cursor and predicts a step" {
-    let furnace = open_furnace(FurnaceKind.Furnace, 6u32)
+test "taking the output moves it to the cursor and leaves the state id to the server" {
+    let furnace = open_furnace(FurnaceKind.Furnace, 1u32, 6u32)
     assert load_input(mut furnace, must_stack(IRON_ORE, 1u32))
-    let report = sync_furnace(mut furnace, 7u32, furnace_snapshot(must_stack(IRON_INGOT, 1u32), WindowSlot(2u64)))
-    assert report.outcome == Outcome.Confirmed
+    let server = furnace_snapshot(must_stack(IRON_INGOT, 1u32), WindowSlot(2u64))
+    let report = sync_furnace(mut furnace, 1u32, 7u32, server, empty())
+    assert report.outcome == Outcome.Resynced
+    assert report.from_id == 6u32
+    assert report.to_id == 7u32
+    assert report.dropped_pending == 1u64
+    assert furnace.window.state_id == 7u32
+    assert furnace.window.resyncs == 1u64
+    assert in_sync(furnace.window)
     let taken = take_output(mut furnace)
     assert taken == must_stack(IRON_INGOT, 1u32)
     assert furnace.window.cursor == must_stack(IRON_INGOT, 1u32)
     assert is_empty(furnace_item(furnace, output_slot()))
-    assert furnace.window.predicted_id == 8u32
+    assert furnace.window.state_id == 7u32
+    assert furnace.window.pending == 1u64
+    let packet = click_packet(furnace.window, WindowSlot(2u64), Click.Left)
+    assert packet.state_id == 7u32
+}
+
+test "a single slot update puts the smelted output in place and takes the state id" {
+    let furnace = open_furnace(FurnaceKind.Furnace, 1u32, 4u32)
+    assert load_input(mut furnace, must_stack(IRON_ORE, 2u32))
+    let report = sync_furnace_slot(mut furnace, 1u32, 5u32, SlotTarget.Slot(WindowSlot(2u64)), must_stack(IRON_INGOT, 1u32))
+    assert report.outcome == Outcome.Resynced
+    assert report.from_id == 4u32
+    assert report.to_id == 5u32
+    assert report.dropped_pending == 1u64
+    assert furnace.window.state_id == 5u32
+    assert furnace_item(furnace, output_slot()) == must_stack(IRON_INGOT, 1u32)
+    assert furnace_item(furnace, input_slot()) == must_stack(IRON_ORE, 2u32)
+    assert in_sync(furnace.window)
+    let echoed = sync_furnace_slot(mut furnace, 1u32, 6u32, SlotTarget.Slot(WindowSlot(2u64)), must_stack(IRON_INGOT, 1u32))
+    assert echoed.outcome == Outcome.Confirmed
+    assert furnace.window.state_id == 6u32
+    let ignored = sync_furnace_slot(mut furnace, 2u32, 40u32, SlotTarget.Slot(WindowSlot(2u64)), empty())
+    assert ignored.outcome == Outcome.Ignored
+    assert furnace_item(furnace, output_slot()) == must_stack(IRON_INGOT, 1u32)
+    assert furnace.window.state_id == 6u32
 }
 
 test "the smelt preview reads the input slot without touching the state id" {
-    let furnace = open_furnace(FurnaceKind.Furnace, 3u32)
+    let furnace = open_furnace(FurnaceKind.Furnace, 1u32, 3u32)
     assert smelt_preview(furnace) is .None
     assert load_input(mut furnace, must_stack(IRON_ORE, 4u32))
     let preview = smelt_preview(furnace) ?? empty()
     assert preview == must_stack(IRON_INGOT, 1u32)
-    assert furnace.window.predicted_id == 4u32
-    let smoker = open_furnace(FurnaceKind.Smoker, 3u32)
+    assert furnace.window.state_id == 3u32
+    let smoker = open_furnace(FurnaceKind.Smoker, 1u32, 3u32)
     assert load_input(mut smoker, must_stack(RAW_BEEF, 1u32))
     let cooked = smelt_preview(smoker) ?? empty()
     assert cooked == must_stack(COOKED_BEEF, 1u32)
 }
 
 test "a mismatched furnace snapshot realigns the three slots on the server" {
-    let furnace = open_furnace(FurnaceKind.BlastFurnace, 20u32)
+    let furnace = open_furnace(FurnaceKind.BlastFurnace, 1u32, 20u32)
     assert load_input(mut furnace, must_stack(IRON_ORE, 8u32))
     assert load_fuel(mut furnace, must_stack(COAL, 8u32))
-    assert furnace.window.predicted_id == 22u32
+    assert furnace.window.state_id == 20u32
+    assert furnace.window.pending == 2u64
     let server = furnace_snapshot(must_stack(GOLD_INGOT, 2u32), WindowSlot(2u64))
-    let report = sync_furnace(mut furnace, 31u32, server)
+    let report = sync_furnace(mut furnace, 1u32, 31u32, server, empty())
     assert report.outcome == Outcome.Resynced
+    assert report.from_id == 20u32
+    assert report.to_id == 31u32
     assert report.dropped_pending == 2u64
     assert furnace.window.state_id == 31u32
-    assert furnace.window.predicted_id == 31u32
+    assert furnace.window.pending == 0u64
     assert furnace.window.resyncs == 1u64
     assert in_sync(furnace.window)
     assert is_empty(furnace_item(furnace, input_slot()))

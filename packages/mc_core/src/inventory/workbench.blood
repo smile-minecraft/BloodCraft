@@ -42,8 +42,8 @@ pub struct Workbench {
     pub window: Window
 }
 
-pub fn open_workbench(state_id: u32) -> Workbench {
-    Workbench { window: open(WindowKind.Crafting, state_id) }
+pub fn open_workbench(window_id: u32, state_id: u32) -> Workbench {
+    Workbench { window: open(WindowKind.Crafting, window_id, state_id) }
 }
 
 /// The window slot behind a crafting grid slot.
@@ -242,7 +242,12 @@ pub fn put_in_inventory(mut workbench: Workbench, slot: PlayerSlot, item: Item) 
     place_stack(mut workbench.window, index ?? WindowSlot(0u64), item)
 }
 
-/// Applies the server snapshot to the crafting window.
-pub fn sync_workbench(mut workbench: Workbench, server_id: u32, slots: Vec<Item>) -> Sync {
-    apply_snapshot(mut workbench.window, server_id, slots)
+/// Applies the server's whole-window contents to the crafting window.
+pub fn sync_workbench(mut workbench: Workbench, window_id: u32, state_id: u32, slots: Vec<Item>, cursor: Item) -> Sync {
+    apply_snapshot(mut workbench.window, window_id, state_id, slots, cursor)
+}
+
+/// Applies one single-slot update from the server to the crafting window.
+pub fn sync_workbench_slot(mut workbench: Workbench, window_id: u32, state_id: u32, target: SlotTarget, item: Item) -> Sync {
+    apply_slot(mut workbench.window, window_id, state_id, target, item)
 }

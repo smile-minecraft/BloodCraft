@@ -7,8 +7,8 @@ pub struct BrewingStand {
     pub window: Window
 }
 
-pub fn open_brewing(state_id: u32) -> BrewingStand {
-    BrewingStand { window: open(WindowKind.BrewingStand, state_id) }
+pub fn open_brewing(window_id: u32, state_id: u32) -> BrewingStand {
+    BrewingStand { window: open(WindowKind.BrewingStand, window_id, state_id) }
 }
 
 pub fn brewing_ingredient_slot() -> BrewingSlot {
@@ -137,7 +137,12 @@ pub fn brew_preview(stand: BrewingStand, slot: BrewingSlot) -> Option<Item> {
     }
 }
 
-/// Applies the server snapshot to the brewing window.
-pub fn sync_brewing(mut stand: BrewingStand, server_id: u32, slots: Vec<Item>) -> Sync {
-    apply_snapshot(mut stand.window, server_id, slots)
+/// Applies the server's whole-window contents to the brewing window.
+pub fn sync_brewing(mut stand: BrewingStand, window_id: u32, state_id: u32, slots: Vec<Item>, cursor: Item) -> Sync {
+    apply_snapshot(mut stand.window, window_id, state_id, slots, cursor)
+}
+
+/// Applies one single-slot update from the server to the brewing window.
+pub fn sync_brewing_slot(mut stand: BrewingStand, window_id: u32, state_id: u32, target: SlotTarget, item: Item) -> Sync {
+    apply_slot(mut stand.window, window_id, state_id, target, item)
 }

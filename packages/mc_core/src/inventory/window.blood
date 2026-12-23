@@ -10,15 +10,43 @@ pub enum Click {
     Number(HotbarSlot)
 }
 
-/// How a server snapshot met the local prediction.
+/// The window id the player's own inventory always carries. A container the
+/// server opens gets an id of its own from the server.
+pub const PLAYER_WINDOW_ID: u32 = 0u32
+
+/// One click as the server will read it: the window it addresses, the state id
+/// the client last received from the server, the slot and the button. The
+/// client never mints a state id of its own, so two clicks sent before the
+/// server answers carry the same id.
+@derive(Copy, Eq)
+pub struct ClickPacket {
+    pub window_id: u32
+    pub state_id: u32
+    pub slot: WindowSlot
+    pub how: Click
+}
+
+/// Which part of the window a single-slot update addresses. The raw packet
+/// names the cursor with slot -1; the enum keeps that out of the slot type.
+@derive(Copy, Eq)
+pub enum SlotTarget {
+    Slot(WindowSlot)
+    Cursor
+}
+
+/// How a server answer met the local prediction.
 @derive(Copy, Eq)
 pub enum Outcome {
-    /// The snapshot carried the state id the client predicted.
+    /// The answer repeated the view the client already showed: prediction and
+    /// server agree.
     Confirmed
-    /// The snapshot carried a different id: the client adopted it whole.
+    /// The answer differed from the local view: the server's version replaced
+    /// the prediction.
     Resynced
-    /// The snapshot could not describe this window, so nothing was adopted.
+    /// The answer could not describe this window, so nothing was adopted.
     Refused
+    /// The answer addressed another window id and was dropped untouched.
+    Ignored
 }
 
 /// The report of one reconciliation.
@@ -32,31 +60,33 @@ pub struct Sync {
 
 /// One open container window: the local prediction plus the server's state id.
 ///
-/// `state_id` is the id the client last adopted from the server; `predicted_id`
-/// is where the client believes the server is after the clicks it has sent but
-/// not yet seen confirmed (`pending`). A snapshot whose id equals the
-/// prediction confirms it; any other id means the prediction drifted and the
-/// server snapshot replaces the local view.
+/// `window_id` is the container the server opened; an update addressed to any
+/// other id is ignored. `state_id` is the id the client last received from the
+/// server, and it is the id every click carries: the client never increments
+/// it. `pending` counts the clicks sent whose answer has not arrived. The
+/// prediction may change the slots and the cursor for display, but it never
+/// changes `state_id`; only a packet from the server does.
 pub struct Window {
+    pub window_id: u32
     pub kind: WindowKind
     pub state_id: u32
-    pub predicted_id: u32
     pub slots: Vec<Item>
     pub cursor: Item
     pub pending: u64
     pub resyncs: u64
 }
 
-/// Opens a window with every slot empty and the server's opening state id.
-pub fn open(kind: WindowKind, state_id: u32) -> Window {
+/// Opens a window with every slot empty, the id the server gave the container
+/// and the state id it opened it with.
+pub fn open(kind: WindowKind, window_id: u32, state_id: u32) -> Window {
     let slots: Vec<Item> = []
     for i in 0..total_len(kind) {
         slots.push(empty())
     }
     Window {
+        window_id: window_id
         kind: kind
         state_id: state_id
-        predicted_id: state_id
         slots: slots
         cursor: empty()
         pending: 0u64
@@ -150,10 +180,22 @@ fn shift_move(mut window: Window, i: u64) -> bool {
     }
 }
 
-/// Applies one click as a local prediction. The predicted state id moves one
-/// ahead, the slots change the way the server will change them, and the click
-/// waits for confirmation. Returns false when the window's rules refuse the
-/// click; the prediction is then left untouched.
+/// The click packet for one click at this moment: the window it addresses and
+/// the state id the client last received from the server. No click can carry
+/// an id the server never sent.
+pub fn click_packet(window: Window, slot: WindowSlot, how: Click) -> ClickPacket {
+    ClickPacket {
+        window_id: window.window_id
+        state_id: window.state_id
+        slot: slot
+        how: how
+    }
+}
+
+/// Applies one click as a local prediction for display. The slots change the
+/// way the server will change them and the click is recorded as waiting for an
+/// answer; the state id stays the one the server last sent. Returns false when
+/// the window's rules refuse the click; the prediction is then left untouched.
 pub fn click(mut window: Window, slot: WindowSlot, how: Click) -> bool {
     let i = index_of(slot)
     if i >= window.slots.len() {
@@ -170,7 +212,6 @@ pub fn click(mut window: Window, slot: WindowSlot, how: Click) -> bool {
     if !placed {
         return false
     }
-    window.predicted_id += 1u32
     window.pending += 1u64
     true
 }
@@ -244,34 +285,112 @@ fn number_click(mut window: Window, i: u64, existing: Item, hotbar: HotbarSlot) 
     true
 }
 
-/// Applies one server snapshot. The snapshot is authoritative:
-///   - its state id equals the prediction: confirmed, contents adopted;
-///   - its state id is anything else: the prediction drifted, so the local
-///     view is replaced by the snapshot and the ids are realigned on it;
-///   - its length is not this window's: refused, the window keeps its state.
-/// The pending clicks are dropped in both adopted cases: the snapshot already
-/// carries their effect, or the server never applied them.
-pub fn apply_snapshot(mut window: Window, server_id: u32, slots: Vec<Item>) -> Sync {
-    let from_id = window.predicted_id
+/// Applies the server's whole-window contents. The server is authoritative:
+///   - a packet addressed to another window id is ignored, nothing adopted;
+///   - a packet whose length is not this window's is refused, nothing adopted;
+///   - otherwise every slot, the cursor and the state id become the server's
+///     and the waiting clicks are dropped. The server re-sends the whole window
+///     both to answer a click and to realign a client whose click arrived with
+///     a stale state id.
+/// The outcome says whether the server's view met the local prediction: the
+/// prediction is replaced either way, and `resyncs` counts the replacements
+/// that disagreed with it.
+pub fn apply_snapshot(mut window: Window, window_id: u32, state_id: u32, slots: Vec<Item>, cursor: Item) -> Sync {
+    if window_id != window.window_id {
+        return Sync {
+            outcome: Outcome.Ignored
+            from_id: window.state_id
+            to_id: state_id
+            dropped_pending: 0u64
+        }
+    }
+    let from_id = window.state_id
     if slots.len() != total_len(window.kind) {
         return Sync {
             outcome: Outcome.Refused
             from_id: from_id
-            to_id: server_id
+            to_id: state_id
             dropped_pending: 0u64
         }
     }
-    let confirmed = server_id == from_id
+    let same = window.cursor == cursor
+    let i = 0u64
+    while i < slots.len() {
+        if !(slots[i] == window.slots[i]) {
+            same = false
+        }
+        i += 1u64
+    }
     let dropped = window.pending
     window.slots = slots.clone()
-    window.state_id = server_id
-    window.predicted_id = server_id
+    window.cursor = cursor
+    window.state_id = state_id
     window.pending = 0u64
-    if confirmed {
-        Sync { outcome: Outcome.Confirmed, from_id: from_id, to_id: server_id, dropped_pending: dropped }
+    if same {
+        Sync { outcome: Outcome.Confirmed, from_id: from_id, to_id: state_id, dropped_pending: dropped }
     } else {
         window.resyncs += 1u64
-        Sync { outcome: Outcome.Resynced, from_id: from_id, to_id: server_id, dropped_pending: dropped }
+        Sync { outcome: Outcome.Resynced, from_id: from_id, to_id: state_id, dropped_pending: dropped }
+    }
+}
+
+/// The slot index a single-slot update addresses, or None when it addresses
+/// the cursor.
+fn target_index(target: SlotTarget) -> Option<u64> {
+    match target {
+        .Cursor => Option.None
+        .Slot(slot) => Option.Some(index_of(slot))
+    }
+}
+
+/// Whether the addressed slot or the cursor already holds this item.
+fn target_agrees(window: Window, target: SlotTarget, item: Item) -> bool {
+    match target {
+        .Cursor => window.cursor == item
+        .Slot(slot) => item_at(window, slot) == item
+    }
+}
+
+/// Applies one single-slot update from the server: the addressed slot, or the
+/// cursor, takes the item, every other slot keeps what it had, and the state
+/// id becomes the one the update carries. The waiting clicks are dropped: the
+/// server answered. A packet for another window id is ignored and a slot this
+/// window does not have is refused; neither adopts anything.
+pub fn apply_slot(mut window: Window, window_id: u32, state_id: u32, target: SlotTarget, item: Item) -> Sync {
+    if window_id != window.window_id {
+        return Sync {
+            outcome: Outcome.Ignored
+            from_id: window.state_id
+            to_id: state_id
+            dropped_pending: 0u64
+        }
+    }
+    let from_id = window.state_id
+    let index = target_index(target)
+    if index is .Some(i) {
+        if i >= window.slots.len() {
+            return Sync {
+                outcome: Outcome.Refused
+                from_id: from_id
+                to_id: state_id
+                dropped_pending: 0u64
+            }
+        }
+    }
+    let same = target_agrees(window, target, item)
+    let dropped = window.pending
+    if index is .Some(i) {
+        window.slots.set(i, item) ?? ()
+    } else {
+        window.cursor = item
+    }
+    window.state_id = state_id
+    window.pending = 0u64
+    if same {
+        Sync { outcome: Outcome.Confirmed, from_id: from_id, to_id: state_id, dropped_pending: dropped }
+    } else {
+        window.resyncs += 1u64
+        Sync { outcome: Outcome.Resynced, from_id: from_id, to_id: state_id, dropped_pending: dropped }
     }
 }
 
@@ -289,8 +408,7 @@ pub fn count_item(window: Window, from: u64, to: u64, id: u32) -> u32 {
 
 /// Removes `count` of one item id from a slot range, first slot first, and
 /// reports how much it actually took. The caller records the predicted change
-/// once for the whole operation, the way the server counts one state id step
-/// for one click.
+/// once for the whole operation, the way the server answers one click.
 pub fn consume_item(mut window: Window, from: u64, to: u64, id: u32, count: u32) -> u32 {
     let left = count
     for i in from..to {
@@ -337,20 +455,19 @@ pub fn place_stack(mut window: Window, slot: WindowSlot, item: Item) -> bool {
 }
 
 /// Records one client-initiated change that the caller applied to the slots
-/// itself: the predicted state id moves one ahead and the change waits for
-/// the server's answer, exactly as a click's prediction does. Every mutating
-/// operation this module offers calls it exactly once per change the server
-/// will see as one state id step.
+/// itself: the change waits for the server's answer, exactly as a click's
+/// prediction does. The state id stays the one the server last sent, so the
+/// next click still carries that id. Every mutating operation this module
+/// offers calls it exactly once per change the server will see as one click.
 pub fn predict_change(mut window: Window) -> bool {
-    window.predicted_id += 1u32
     window.pending += 1u64
     true
 }
 
-/// Whether the local view is the server's view again: the ids agree and no
-/// click is still waiting for an answer.
+/// Whether the local view waits for no server answer: every click has been
+/// answered and the window holds the last state id the server sent.
 pub fn in_sync(window: Window) -> bool {
-    window.state_id == window.predicted_id && window.pending == 0u64
+    window.pending == 0u64
 }
 
 /// How many slots hold something.

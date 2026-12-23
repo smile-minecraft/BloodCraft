@@ -6,7 +6,7 @@ fn brew_snapshot(item: Item, slot: WindowSlot) -> Vec<Item> {
 }
 
 test "a brewing window holds three bottles, an ingredient, fuel and the player" {
-    let stand = open_brewing(9u32)
+    let stand = open_brewing(1u32, 9u32)
     assert slot_count(stand.window) == 41u64
     assert player_base(WindowKind.BrewingStand) == 5u64
     assert is_bottle_slot(BrewingSlot(0u64))
@@ -20,20 +20,22 @@ test "a brewing window holds three bottles, an ingredient, fuel and the player" 
 }
 
 test "only bottles go into the three bottle slots" {
-    let stand = open_brewing(0u32)
+    let stand = open_brewing(1u32, 0u32)
     let awkward = must_stack(POTION_AWKWARD, 1u32)
     assert load_bottle(mut stand, BrewingSlot(0u64), awkward)
     assert brewing_item(stand, BrewingSlot(0u64)) == awkward
-    assert stand.window.predicted_id == 1u32
+    assert stand.window.state_id == 0u32
+    assert stand.window.pending == 1u64
     assert !load_bottle(mut stand, BrewingSlot(1u64), must_stack(COAL, 1u32))
     assert !load_bottle(mut stand, brewing_ingredient_slot(), awkward)
-    assert stand.window.predicted_id == 1u32
+    assert stand.window.pending == 1u64
+    assert stand.window.state_id == 0u32
     assert !load_bottle(mut stand, BrewingSlot(0u64), must_stack(POTION_HEALING, 1u32))
     assert brewing_item(stand, BrewingSlot(0u64)) == awkward
 }
 
 test "the ingredient slot and the fuel slot take only what they brew with" {
-    let stand = open_brewing(0u32)
+    let stand = open_brewing(1u32, 0u32)
     assert load_ingredient(mut stand, must_stack(SUGAR, 1u32))
     assert !load_ingredient(mut stand, must_stack(COAL, 1u32))
     assert !load_ingredient(mut stand, must_stack(POTION_AWKWARD, 1u32))
@@ -41,44 +43,74 @@ test "the ingredient slot and the fuel slot take only what they brew with" {
     assert !load_brewing_fuel(mut stand, must_stack(COAL, 4u32))
     assert brewing_item(stand, brewing_ingredient_slot()) == must_stack(SUGAR, 1u32)
     assert brewing_item(stand, brewing_fuel_slot()) == must_stack(BLAZE_POWDER, 4u32)
-    assert stand.window.predicted_id == 2u32
+    assert stand.window.pending == 2u64
+    assert stand.window.state_id == 0u32
 }
 
 test "the brew preview reads the loaded ingredient without moving the state id" {
-    let stand = open_brewing(4u32)
+    let stand = open_brewing(1u32, 4u32)
     assert brew_preview(stand, BrewingSlot(0u64)) is .None
     assert load_bottle(mut stand, BrewingSlot(0u64), must_stack(POTION_AWKWARD, 1u32))
     assert load_ingredient(mut stand, must_stack(SUGAR, 1u32))
-    let before = stand.window.predicted_id
+    let before = stand.window.state_id
     let preview = brew_preview(stand, BrewingSlot(0u64)) ?? empty()
     assert preview == must_stack(POTION_SWIFTNESS, 1u32)
     assert brew_preview(stand, BrewingSlot(1u64)) is .None
     assert brew_preview(stand, brewing_fuel_slot()) is .None
-    assert stand.window.predicted_id == before
+    assert stand.window.state_id == before
+    assert stand.window.pending == 2u64
 }
 
-test "a brewed bottle leaves into the cursor and predicts a step" {
-    let stand = open_brewing(2u32)
+test "a brewed bottle leaves into the cursor and leaves the state id to the server" {
+    let stand = open_brewing(1u32, 2u32)
     assert load_bottle(mut stand, BrewingSlot(1u64), must_stack(POTION_AWKWARD, 1u32))
-    let report = sync_brewing(mut stand, 3u32, brew_snapshot(must_stack(POTION_SWIFTNESS, 1u32), WindowSlot(1u64)))
-    assert report.outcome == Outcome.Confirmed
+    let server = brew_snapshot(must_stack(POTION_SWIFTNESS, 1u32), WindowSlot(1u64))
+    let report = sync_brewing(mut stand, 1u32, 3u32, server, empty())
+    assert report.outcome == Outcome.Resynced
+    assert report.from_id == 2u32
+    assert report.to_id == 3u32
+    assert report.dropped_pending == 1u64
+    assert stand.window.state_id == 3u32
     let taken = take_bottle(mut stand, BrewingSlot(1u64))
     assert taken == must_stack(POTION_SWIFTNESS, 1u32)
     assert stand.window.cursor == must_stack(POTION_SWIFTNESS, 1u32)
     assert is_empty(brewing_item(stand, BrewingSlot(1u64)))
-    assert stand.window.predicted_id == 4u32
+    assert stand.window.state_id == 3u32
+    assert stand.window.pending == 1u64
+    let packet = click_packet(stand.window, WindowSlot(1u64), Click.Left)
+    assert packet.window_id == 1u32
+    assert packet.state_id == 3u32
+}
+
+test "a single slot update replaces one bottle and takes the state id" {
+    let stand = open_brewing(1u32, 8u32)
+    let report = sync_brewing_slot(mut stand, 1u32, 9u32, SlotTarget.Slot(WindowSlot(1u64)), must_stack(POTION_HEALING, 1u32))
+    assert report.outcome == Outcome.Resynced
+    assert report.from_id == 8u32
+    assert report.to_id == 9u32
+    assert stand.window.state_id == 9u32
+    assert brewing_item(stand, BrewingSlot(1u64)) == must_stack(POTION_HEALING, 1u32)
+    assert is_empty(brewing_item(stand, BrewingSlot(0u64)))
+    assert in_sync(stand.window)
+    let ignored = sync_brewing_slot(mut stand, 2u32, 20u32, SlotTarget.Cursor, must_stack(COAL, 1u32))
+    assert ignored.outcome == Outcome.Ignored
+    assert is_empty(stand.window.cursor)
+    assert stand.window.state_id == 9u32
 }
 
 test "a mismatched brewing snapshot realigns the window on the server" {
-    let stand = open_brewing(11u32)
+    let stand = open_brewing(1u32, 11u32)
     assert load_bottle(mut stand, BrewingSlot(0u64), must_stack(POTION_AWKWARD, 1u32))
     assert load_brewing_fuel(mut stand, must_stack(BLAZE_POWDER, 2u32))
-    assert stand.window.predicted_id == 13u32
+    assert stand.window.state_id == 11u32
+    assert stand.window.pending == 2u64
     let server = brew_snapshot(must_stack(POTION_HEALING, 1u32), WindowSlot(0u64))
-    let report = sync_brewing(mut stand, 12u32, server)
+    let report = sync_brewing(mut stand, 1u32, 12u32, server, empty())
     assert report.outcome == Outcome.Resynced
+    assert report.from_id == 11u32
+    assert report.to_id == 12u32
     assert stand.window.state_id == 12u32
-    assert stand.window.predicted_id == 12u32
+    assert stand.window.pending == 0u64
     assert stand.window.resyncs == 1u64
     assert in_sync(stand.window)
     assert brewing_item(stand, BrewingSlot(0u64)) == must_stack(POTION_HEALING, 1u32)

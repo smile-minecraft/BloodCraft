@@ -17,8 +17,8 @@ pub struct Furnace {
     pub window: Window
 }
 
-pub fn open_furnace(kind: FurnaceKind, state_id: u32) -> Furnace {
-    Furnace { kind: kind, window: open(WindowKind.Furnace, state_id) }
+pub fn open_furnace(kind: FurnaceKind, window_id: u32, state_id: u32) -> Furnace {
+    Furnace { kind: kind, window: open(WindowKind.Furnace, window_id, state_id) }
 }
 
 pub fn input_slot() -> FurnaceSlot {
@@ -118,7 +118,12 @@ pub fn smelt_preview(furnace: Furnace) -> Option<Item> {
     }
 }
 
-/// Applies the server snapshot to the smelting window.
-pub fn sync_furnace(mut furnace: Furnace, server_id: u32, slots: Vec<Item>) -> Sync {
-    apply_snapshot(mut furnace.window, server_id, slots)
+/// Applies the server's whole-window contents to the smelting window.
+pub fn sync_furnace(mut furnace: Furnace, window_id: u32, state_id: u32, slots: Vec<Item>, cursor: Item) -> Sync {
+    apply_snapshot(mut furnace.window, window_id, state_id, slots, cursor)
+}
+
+/// Applies one single-slot update from the server to the smelting window.
+pub fn sync_furnace_slot(mut furnace: Furnace, window_id: u32, state_id: u32, target: SlotTarget, item: Item) -> Sync {
+    apply_slot(mut furnace.window, window_id, state_id, target, item)
 }

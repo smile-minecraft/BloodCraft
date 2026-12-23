@@ -30,9 +30,10 @@ pub fn kind_of(size: ChestSize) -> WindowKind {
     }
 }
 
-/// Opens a storage window with the state id the server sent on open.
-pub fn open_storage(block: StorageBlock, size: ChestSize, state_id: u32) -> Chest {
-    Chest { block: block, size: size, window: open(kind_of(size), state_id) }
+/// Opens a storage window with the window id and the state id the server sent
+/// when it opened the container.
+pub fn open_storage(block: StorageBlock, size: ChestSize, window_id: u32, state_id: u32) -> Chest {
+    Chest { block: block, size: size, window: open(kind_of(size), window_id, state_id) }
 }
 
 /// How many slots the container side of this window has.
@@ -54,8 +55,8 @@ pub fn player_stack(chest: Chest, slot: PlayerSlot) -> Item {
     player_item(chest.window, slot)
 }
 
-/// Puts a stack into a storage slot as a predicted left click: the predicted
-/// state id moves one ahead and the click waits for the server's answer.
+/// Puts a stack into a storage slot as a predicted left click: the click waits
+/// for the server's answer and the state id stays the one the server sent.
 /// Refuses an empty stack, a slot outside the container section, a different
 /// item on top of a full stack, and a slot whose window section is take-only.
 /// A partial merge leaves the remainder on the cursor, as the real click does.
@@ -97,10 +98,14 @@ pub fn swap_with_hotbar(mut chest: Chest, slot: WindowSlot, hotbar: HotbarSlot) 
     click(mut chest.window, slot, Click.Number(hotbar))
 }
 
-/// Applies the server snapshot: confirmed when its state id is the prediction,
-/// otherwise the storage window is realigned on the server's contents.
-pub fn sync(mut chest: Chest, server_id: u32, slots: Vec<Item>) -> Sync {
-    apply_snapshot(mut chest.window, server_id, slots)
+/// Applies the server's whole-window contents to the storage window.
+pub fn sync(mut chest: Chest, window_id: u32, state_id: u32, slots: Vec<Item>, cursor: Item) -> Sync {
+    apply_snapshot(mut chest.window, window_id, state_id, slots, cursor)
+}
+
+/// Applies one single-slot update from the server to the storage window.
+pub fn sync_slot(mut chest: Chest, window_id: u32, state_id: u32, target: SlotTarget, item: Item) -> Sync {
+    apply_slot(mut chest.window, window_id, state_id, target, item)
 }
 
 /// Whether the local view of the storage window is the server's view again.

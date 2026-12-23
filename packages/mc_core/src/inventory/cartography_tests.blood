@@ -6,7 +6,7 @@ fn carto_snapshot(item: Item, slot: WindowSlot) -> Vec<Item> {
 }
 
 test "a cartography window holds the map, the extra and the result" {
-    let table = open_cartography(3u32)
+    let table = open_cartography(1u32, 3u32)
     assert slot_count(table.window) == 39u64
     assert player_base(WindowKind.Cartography) == 3u64
     assert cartography_window_slot(cartography_map_slot()) == WindowSlot(0u64)
@@ -18,18 +18,19 @@ test "a cartography window holds the map, the extra and the result" {
 }
 
 test "only a map and paper or a compass go into the two inputs" {
-    let table = open_cartography(0u32)
+    let table = open_cartography(1u32, 0u32)
     assert !place_map(mut table, must_stack(STICK, 1u32))
     assert !place_extra(mut table, must_stack(DIAMOND, 1u32))
     assert place_map(mut table, must_stack(MAP, 1u32))
     assert place_extra(mut table, must_stack(PAPER, 2u32))
-    assert table.window.predicted_id == 2u32
+    assert table.window.state_id == 0u32
+    assert table.window.pending == 2u64
     let preview = cartography_preview(table) ?? empty()
     assert preview == must_stack(FILLED_MAP, 1u32)
 }
 
 test "a map with a compass fills into a locator map" {
-    let table = open_cartography(0u32)
+    let table = open_cartography(1u32, 0u32)
     assert place_map(mut table, must_stack(MAP, 1u32))
     assert place_extra(mut table, must_stack(COMPASS, 1u32))
     let preview = cartography_preview(table) ?? empty()
@@ -40,8 +41,8 @@ test "a map with a compass fills into a locator map" {
     assert cartography_combine(empty(), must_stack(PAPER, 1u32)) is .None
 }
 
-test "taking the combined map eats one of each input and predicts a step" {
-    let table = open_cartography(5u32)
+test "taking the combined map eats one of each input and waits for the server" {
+    let table = open_cartography(1u32, 5u32)
     assert place_map(mut table, must_stack(MAP, 1u32))
     assert place_extra(mut table, must_stack(PAPER, 3u32))
     let product = take_cartography_result(mut table) ?? empty()
@@ -49,12 +50,13 @@ test "taking the combined map eats one of each input and predicts a step" {
     assert table.window.cursor == must_stack(FILLED_MAP, 1u32)
     assert is_empty(cartography_item(table, cartography_map_slot()))
     assert cartography_item(table, cartography_extra_slot()) == must_stack(PAPER, 2u32)
-    assert table.window.predicted_id == 8u32
+    assert table.window.state_id == 5u32
+    assert table.window.pending == 3u64
     assert take_cartography_result(mut table) is .None
 }
 
 test "a cartography result is refused while the cursor holds a stack" {
-    let table = open_cartography(0u32)
+    let table = open_cartography(1u32, 0u32)
     assert place_map(mut table, must_stack(MAP, 1u32))
     assert place_extra(mut table, must_stack(PAPER, 1u32))
     assert take_cartography_result(mut table) is .Some(_)
@@ -64,32 +66,49 @@ test "a cartography result is refused while the cursor holds a stack" {
     table.window.cursor = must_stack(STICK, 5u32)
     assert take_cartography_result(mut table) is .None
     assert cartography_preview(table) is .Some(_)
-    assert table.window.predicted_id == 5u32
+    assert table.window.state_id == 0u32
+    assert table.window.pending == 5u64
 }
 
 test "a mismatched cartography snapshot realigns the window on the server" {
-    let table = open_cartography(20u32)
+    let table = open_cartography(1u32, 20u32)
     assert place_map(mut table, must_stack(MAP, 1u32))
     assert place_extra(mut table, must_stack(COMPASS, 1u32))
     let server = carto_snapshot(must_stack(FILLED_MAP, 1u32), WindowSlot(2u64))
-    let report = sync_cartography(mut table, 19u32, server)
+    let report = sync_cartography(mut table, 1u32, 19u32, server, empty())
     assert report.outcome == Outcome.Resynced
+    assert report.from_id == 20u32
+    assert report.to_id == 19u32
+    assert report.dropped_pending == 2u64
     assert table.window.state_id == 19u32
-    assert table.window.predicted_id == 19u32
+    assert table.window.pending == 0u64
     assert table.window.resyncs == 1u64
     assert in_sync(table.window)
     assert is_empty(cartography_item(table, cartography_map_slot()))
     assert cartography_item(table, cartography_result_slot()) == must_stack(FILLED_MAP, 1u32)
 }
 test "a cartography snapshot matching the prediction confirms it" {
-    let table = open_cartography(2u32)
+    let table = open_cartography(1u32, 2u32)
     assert place_map(mut table, must_stack(MAP, 1u32))
     assert place_extra(mut table, must_stack(PAPER, 1u32))
-    let report = sync_cartography(mut table, 4u32, carto_snapshot(must_stack(FILLED_MAP, 1u32), WindowSlot(2u64)))
+    assert table.window.state_id == 2u32
+    assert table.window.pending == 2u64
+    let base = empty_snapshot(WindowKind.Cartography)
+    let with_map = snapshot_with(move base, WindowSlot(0u64), must_stack(MAP, 1u32))
+    let full = snapshot_with(move with_map, WindowSlot(1u64), must_stack(PAPER, 1u32))
+    let report = sync_cartography(mut table, 1u32, 4u32, full, empty())
     assert report.outcome == Outcome.Confirmed
+    assert report.from_id == 2u32
+    assert report.to_id == 4u32
     assert report.dropped_pending == 2u64
+    assert table.window.state_id == 4u32
     assert table.window.resyncs == 0u64
     assert in_sync(table.window)
-    assert is_empty(cartography_item(table, cartography_map_slot()))
+    assert cartography_item(table, cartography_map_slot()) == must_stack(MAP, 1u32)
+    assert is_empty(cartography_item(table, cartography_result_slot()))
+    let slot = sync_cartography_slot(mut table, 1u32, 5u32, SlotTarget.Slot(WindowSlot(2u64)), must_stack(FILLED_MAP, 1u32))
+    assert slot.outcome == Outcome.Resynced
+    assert table.window.state_id == 5u32
     assert cartography_item(table, cartography_result_slot()) == must_stack(FILLED_MAP, 1u32)
+    assert cartography_item(table, cartography_extra_slot()) == must_stack(PAPER, 1u32)
 }

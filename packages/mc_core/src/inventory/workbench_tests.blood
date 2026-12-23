@@ -19,29 +19,30 @@ fn test_book() -> RecipeBook {
 }
 
 test "a crafting window has a result slot, a 3x3 grid and the player section" {
-    let workbench = open_workbench(4u32)
+    let workbench = open_workbench(1u32, 4u32)
     assert slot_count(workbench.window) == 46u64
     assert player_base(WindowKind.Crafting) == 10u64
     assert grid_window_slot(CraftingSlot(0u64)) == WindowSlot(1u64)
     assert grid_window_slot(CraftingSlot(8u64)) == WindowSlot(9u64)
     assert is_empty(result_item(workbench))
     assert is_empty(grid_item(workbench, CraftingSlot(4u64)))
-    assert workbench.window.predicted_id == 4u32
+    assert workbench.window.state_id == 4u32
+    assert workbench.window.pending == 0u64
 }
 
-test "placing ingredients by hand predicts one state id step per stack" {
-    let workbench = open_workbench(0u32)
+test "placing ingredients by hand records one waiting click per stack" {
+    let workbench = open_workbench(1u32, 0u32)
     assert place_in_grid(mut workbench, CraftingSlot(0u64), must_stack(OAK_PLANKS, 2u32))
     assert grid_item(workbench, CraftingSlot(0u64)) == must_stack(OAK_PLANKS, 2u32)
-    assert workbench.window.predicted_id == 1u32
+    assert workbench.window.state_id == 0u32
     assert workbench.window.pending == 1u64
     assert !place_in_grid(mut workbench, CraftingSlot(0u64), must_stack(STICK, 1u32))
-    assert workbench.window.predicted_id == 1u32
+    assert workbench.window.pending == 1u64
     assert !place_in_grid(mut workbench, CraftingSlot(1u64), empty())
 }
 
 test "the hand-placed grid matches the recipe it holds" {
-    let workbench = open_workbench(0u32)
+    let workbench = open_workbench(1u32, 0u32)
     let recipes = test_book()
     assert place_in_grid(mut workbench, CraftingSlot(4u64), must_stack(OAK_PLANKS, 1u32))
     assert grid_recipe(workbench, recipes) is .None
@@ -51,7 +52,7 @@ test "the hand-placed grid matches the recipe it holds" {
 }
 
 test "an extra ingredient on the grid breaks the match" {
-    let workbench = open_workbench(0u32)
+    let workbench = open_workbench(1u32, 0u32)
     let recipes = test_book()
     assert place_in_grid(mut workbench, CraftingSlot(0u64), must_stack(OAK_PLANKS, 2u32))
     assert place_in_grid(mut workbench, CraftingSlot(1u64), must_stack(WHEAT, 1u32))
@@ -59,39 +60,41 @@ test "an extra ingredient on the grid breaks the match" {
 }
 
 test "taking the result eats the ingredients and puts the product on the cursor" {
-    let workbench = open_workbench(0u32)
+    let workbench = open_workbench(1u32, 0u32)
     let recipes = test_book()
     assert place_in_grid(mut workbench, CraftingSlot(0u64), must_stack(OAK_PLANKS, 2u32))
-    let before = workbench.window.predicted_id
+    let before = workbench.window.state_id
     let product = take_craft_result(mut workbench, recipes) ?? empty()
     assert product == must_stack(STICK, 4u32)
     assert workbench.window.cursor == must_stack(STICK, 4u32)
     assert is_empty(grid_item(workbench, CraftingSlot(0u64)))
-    assert workbench.window.predicted_id == before + 1u32
+    assert workbench.window.state_id == before
     assert workbench.window.pending == 2u64
 }
 
 test "taking a result from an unmatched grid is refused" {
-    let workbench = open_workbench(0u32)
+    let workbench = open_workbench(1u32, 0u32)
     let recipes = test_book()
     assert place_in_grid(mut workbench, CraftingSlot(0u64), must_stack(OAK_PLANKS, 1u32))
     assert take_craft_result(mut workbench, recipes) is .None
     assert grid_item(workbench, CraftingSlot(0u64)) == must_stack(OAK_PLANKS, 1u32)
-    assert workbench.window.predicted_id == 1u32
+    assert workbench.window.state_id == 0u32
+    assert workbench.window.pending == 1u64
     assert is_empty(workbench.window.cursor)
 }
 
 test "a full cursor refuses another result" {
-    let workbench = open_workbench(0u32)
+    let workbench = open_workbench(1u32, 0u32)
     let recipes = test_book()
     assert place_in_grid(mut workbench, CraftingSlot(0u64), must_stack(OAK_PLANKS, 2u32))
     assert take_craft_result(mut workbench, recipes) is .Some(_)
     assert take_craft_result(mut workbench, recipes) is .None
-    assert workbench.window.predicted_id == 2u32
+    assert workbench.window.pending == 2u64
+    assert workbench.window.state_id == 0u32
 }
 
 test "a grid stack goes back into the cursor" {
-    let workbench = open_workbench(0u32)
+    let workbench = open_workbench(1u32, 0u32)
     assert place_in_grid(mut workbench, CraftingSlot(3u64), must_stack(WHEAT, 3u32))
     let taken = take_from_grid(mut workbench, CraftingSlot(3u64))
     assert taken == must_stack(WHEAT, 3u32)
@@ -101,7 +104,7 @@ test "a grid stack goes back into the cursor" {
 }
 
 test "the recipe book lists what the player section can supply" {
-    let workbench = open_workbench(0u32)
+    let workbench = open_workbench(1u32, 0u32)
     let recipes = test_book()
     assert craftable_ids(workbench, recipes).len() == 0u64
     assert put_in_inventory(mut workbench, PlayerSlot(0u64), must_stack(WHEAT, 3u32))
@@ -111,55 +114,81 @@ test "the recipe book lists what the player section can supply" {
     assert inventory_item(workbench, PlayerSlot(0u64)) == must_stack(WHEAT, 3u32)
 }
 
-test "a recipe book craft eats the player stacks and predicts one change" {
-    let workbench = open_workbench(0u32)
+test "a recipe book craft eats the player stacks and records one change" {
+    let workbench = open_workbench(1u32, 0u32)
     let recipes = test_book()
     assert put_in_inventory(mut workbench, PlayerSlot(0u64), must_stack(WHEAT, 2u32))
     assert put_in_inventory(mut workbench, PlayerSlot(1u64), must_stack(WHEAT, 2u32))
     assert craftable_ids(workbench, recipes).len() == 1u64
     assert put_in_inventory(mut workbench, PlayerSlot(2u64), must_stack(OAK_PLANKS, 2u32))
-    let before = workbench.window.predicted_id
+    let before = workbench.window.state_id
     workbench.window.cursor = empty()
     let product = craft_from_book(mut workbench, recipes, 2u32) ?? empty()
     assert product == must_stack(BREAD, 1u32)
     assert workbench.window.cursor == must_stack(BREAD, 1u32)
-    assert workbench.window.predicted_id == before + 1u32
+    assert workbench.window.state_id == before
+    assert workbench.window.pending == 4u64
     assert is_empty(inventory_item(workbench, PlayerSlot(0u64)))
     assert inventory_item(workbench, PlayerSlot(1u64)) == must_stack(WHEAT, 1u32)
     assert inventory_item(workbench, PlayerSlot(2u64)) == must_stack(OAK_PLANKS, 2u32)
 }
 
 test "a recipe the player section cannot supply is refused" {
-    let workbench = open_workbench(0u32)
+    let workbench = open_workbench(1u32, 0u32)
     let recipes = test_book()
-    let before = workbench.window.predicted_id
+    let before = workbench.window.state_id
     assert craft_from_book(mut workbench, recipes, 1u32) is .None
-    assert workbench.window.predicted_id == before
+    assert workbench.window.state_id == before
     assert is_empty(workbench.window.cursor)
 }
 
 test "an unknown recipe id is refused" {
-    let workbench = open_workbench(0u32)
+    let workbench = open_workbench(1u32, 0u32)
     let recipes = test_book()
     assert craft_from_book(mut workbench, recipes, 99u32) is .None
-    assert workbench.window.predicted_id == 0u32
+    assert workbench.window.state_id == 0u32
+    assert workbench.window.pending == 0u64
 }
 
 test "a crafting snapshot confirms the prediction or realigns the grid" {
-    let workbench = open_workbench(5u32)
+    let workbench = open_workbench(1u32, 5u32)
     let recipes = test_book()
     assert place_in_grid(mut workbench, CraftingSlot(0u64), must_stack(OAK_PLANKS, 2u32))
-    let confirmed = sync_workbench(mut workbench, 6u32, craft_snapshot(46u64, 1u64, must_stack(OAK_PLANKS, 2u32)))
+    let confirmed = sync_workbench(mut workbench, 1u32, 6u32, craft_snapshot(46u64, 1u64, must_stack(OAK_PLANKS, 2u32)), empty())
     assert confirmed.outcome == Outcome.Confirmed
+    assert confirmed.from_id == 5u32
+    assert confirmed.to_id == 6u32
+    assert confirmed.dropped_pending == 1u64
+    assert workbench.window.state_id == 6u32
     assert in_sync(workbench.window)
     assert grid_item(workbench, CraftingSlot(0u64)) == must_stack(OAK_PLANKS, 2u32)
     assert place_in_grid(mut workbench, CraftingSlot(1u64), must_stack(OAK_PLANKS, 2u32))
-    let realigned = sync_workbench(mut workbench, 40u32, craft_snapshot(46u64, 2u64, must_stack(WHEAT, 3u32)))
+    let realigned = sync_workbench(mut workbench, 1u32, 40u32, craft_snapshot(46u64, 2u64, must_stack(WHEAT, 3u32)), empty())
     assert realigned.outcome == Outcome.Resynced
+    assert realigned.from_id == 6u32
+    assert realigned.dropped_pending == 1u64
     assert workbench.window.state_id == 40u32
-    assert workbench.window.predicted_id == 40u32
+    assert workbench.window.pending == 0u64
     assert is_empty(grid_item(workbench, CraftingSlot(0u64)))
     assert grid_item(workbench, CraftingSlot(1u64)) == must_stack(WHEAT, 3u32)
     let matched = grid_recipe(workbench, recipes) ?? 0u32
     assert matched == 2u32
+}
+
+test "a single slot update replaces one grid slot and takes the state id" {
+    let workbench = open_workbench(1u32, 5u32)
+    assert place_in_grid(mut workbench, CraftingSlot(0u64), must_stack(OAK_PLANKS, 2u32))
+    let report = sync_workbench_slot(mut workbench, 1u32, 7u32, SlotTarget.Slot(WindowSlot(0u64)), must_stack(STICK, 4u32))
+    assert report.outcome == Outcome.Resynced
+    assert report.from_id == 5u32
+    assert report.to_id == 7u32
+    assert report.dropped_pending == 1u64
+    assert workbench.window.state_id == 7u32
+    assert result_item(workbench) == must_stack(STICK, 4u32)
+    assert grid_item(workbench, CraftingSlot(0u64)) == must_stack(OAK_PLANKS, 2u32)
+    assert in_sync(workbench.window)
+    let ignored = sync_workbench_slot(mut workbench, 2u32, 30u32, SlotTarget.Slot(WindowSlot(0u64)), empty())
+    assert ignored.outcome == Outcome.Ignored
+    assert result_item(workbench) == must_stack(STICK, 4u32)
+    assert workbench.window.state_id == 7u32
 }
