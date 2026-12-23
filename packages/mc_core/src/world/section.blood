@@ -1,0 +1,196 @@
+namespace world
+
+/// One 16x16x16 slice of a chunk: a palette plus a bit-packed u64 array,
+/// 4-bit sky light and 4-bit block light.
+pub struct Section {
+    palette: Palette,
+    words: Vec<u64>,
+    sky: Vec<u64>,
+    block: Vec<u64>,
+}
+
+/// How many u64 words `bits` per block needs for 4096 blocks: 0, 256, 512 or 2048.
+pub fn words_for(bits: u64) -> u64 {
+    if bits == 0u64 { 0u64 } else { bits * 64u64 }
+}
+
+/// A zeroed u64 buffer of `count` words.
+fn zero_words(count: u64) -> Vec<u64> {
+    let words = Vec.with_capacity<u64>(count)
+    for _ in 0..count {
+        words.push(0u64)
+    }
+    words
+}
+
+/// One packed value: word index, shift and mask, no allocation.
+@inline
+fn packed_get(words: [u64], bits: u64, idx: u64) -> u64 {
+    let per_word = 64u64 / bits
+    let word = idx / per_word
+    let shift = (idx % per_word) * bits
+    (words[word] >> shift) & ((1u64 << bits) - 1u64)
+}
+
+/// Writes one packed value in place, leaving its neighbours untouched.
+@inline
+fn packed_set(mut words: [u64], bits: u64, idx: u64, value: u64) {
+    let per_word = 64u64 / bits
+    let word = idx / per_word
+    let shift = (idx % per_word) * bits
+    let mask = (1u64 << bits) - 1u64
+    words[word] = (words[word] & ~(mask << shift)) | ((value & mask) << shift)
+}
+
+/// Every block carries `state`, both light arrays are dark.
+pub fn Section.single(state: u32) -> Section {
+    Section {
+        palette: Palette.Single { state },
+        words: Vec.new<u64>(),
+        sky: world.light_new(),
+        block: world.light_new(),
+    }
+}
+
+/// A section of air, state 0 everywhere and no light.
+pub fn Section.new() -> Section {
+    Section.single(0u32)
+}
+
+/// The block state at a section-local index: a shift, a mask and a palette
+/// lookup. Nothing is allocated.
+@inline
+pub fn Section.state_at(s: Section, i: BlockIndex) -> u32 {
+    let bits = Palette.bits(s.palette)
+    if bits == 0u8 {
+        return Palette.only(s.palette)
+    }
+    let idx: u64 = i
+    Palette.value(s.palette, packed_get(s.words.view_of(), bits.to_u64(), idx))
+}
+
+/// The block state at section-local x/y/z, each 0..15.
+@inline
+pub fn Section.get(s: Section, x: LocalCoord, y: LocalCoord, z: LocalCoord) -> u32 {
+    Section.state_at(s, world.block_index(x, y, z))
+}
+
+/// Writes one block state, promoting the palette when it runs out of room.
+pub fn Section.set_state(mut s: Section, i: BlockIndex, state: u32) {
+    if Section.state_at(s, i) == state {
+        return
+    }
+    let idx: u64 = i
+    match Palette.kind(s.palette) {
+        .Single => world.grow_from_single(mut s, idx, state),
+        .Indirect => world.grow_indirect(mut s, idx, state),
+        .Direct => packed_set(mut s.words.view_of_mut(), 32u64, idx, state.to_u64()),
+    }
+}
+
+/// Writes one block state at section-local x/y/z, each 0..15.
+pub fn Section.set(mut s: Section, x: LocalCoord, y: LocalCoord, z: LocalCoord, state: u32) {
+    Section.set_state(mut s, world.block_index(x, y, z), state)
+}
+
+/// Single -> Indirect: two entries, four bits per block, every other block
+/// keeps the state the section had.
+fn grow_from_single(mut s: Section, idx: u64, state: u32) {
+    let (grown, at) = Palette.appended(move s.palette, state)
+    s.palette = grown
+    s.words = zero_words(world.words_for(4u64))
+    packed_set(mut s.words.view_of_mut(), 4u64, idx, at)
+}
+
+/// Indirect -> Indirect (4 to 8 bits) -> Direct (32 bits), only when the
+/// palette really is out of slots.
+fn grow_indirect(mut s: Section, idx: u64, state: u32) {
+    let bits = Palette.bits(s.palette).to_u64()
+    if Palette.find(s.palette, state) is .Some(slot) {
+        packed_set(mut s.words.view_of_mut(), bits, idx, slot)
+        return
+    }
+    let next = Palette.len(s.palette)
+    if next < 16u64 {
+        let (grown, at) = Palette.appended(move s.palette, state)
+        s.palette = grown
+        packed_set(mut s.words.view_of_mut(), 4u64, idx, at)
+        return
+    }
+    if next < 256u64 {
+        if bits < 8u64 {
+            let wide = widened(s.words.view_of(), 4u64, 8u64)
+            s.words = wide
+        }
+        let (grown, at) = Palette.appended(move s.palette, state)
+        s.palette = grown
+        packed_set(mut s.words.view_of_mut(), 8u64, idx, at)
+        return
+    }
+    let direct = widened_to_direct(s.words.view_of(), bits, s.palette)
+    s.words = direct
+    s.palette = Palette.Direct
+    packed_set(mut s.words.view_of_mut(), 32u64, idx, state.to_u64())
+}
+
+/// The same 4096 indices re-encoded at a wider bit width.
+fn widened(old: [u64], from_bits: u64, to_bits: u64) -> Vec<u64> {
+    let words = zero_words(world.words_for(to_bits))
+    for idx in 0..world.SECTION_BLOCKS {
+        let value = packed_get(old, from_bits, idx)
+        packed_set(mut words.view_of_mut(), to_bits, idx, value)
+    }
+    words
+}
+
+/// The same 4096 blocks re-encoded with the state ids packed directly.
+fn widened_to_direct(old: [u64], from_bits: u64, palette: Palette) -> Vec<u64> {
+    let words = zero_words(world.words_for(32u64))
+    for idx in 0..world.SECTION_BLOCKS {
+        let state = Palette.value(palette, packed_get(old, from_bits, idx))
+        packed_set(mut words.view_of_mut(), 32u64, idx, state.to_u64())
+    }
+    words
+}
+
+/// The sky light level at a section-local index.
+@inline
+pub fn Section.sky_at(s: Section, i: BlockIndex) -> LightLevel {
+    world.light_get(s.sky.view_of(), i)
+}
+
+/// Writes one sky light level.
+pub fn Section.set_sky(mut s: Section, i: BlockIndex, level: LightLevel) {
+    world.light_set(mut s.sky.view_of_mut(), i, level)
+}
+
+/// The block light level at a section-local index.
+@inline
+pub fn Section.block_light_at(s: Section, i: BlockIndex) -> LightLevel {
+    world.light_get(s.block.view_of(), i)
+}
+
+/// Writes one block light level.
+pub fn Section.set_block_light(mut s: Section, i: BlockIndex, level: LightLevel) {
+    world.light_set(mut s.block.view_of_mut(), i, level)
+}
+
+/// Which of the three palette kinds the section is using right now.
+pub fn Section.kind(s: Section) -> PaletteKind {
+    Palette.kind(s.palette)
+}
+
+/// Bits per block the section storage uses: 0, 4, 8 or 32.
+pub fn Section.bits_per_block(s: Section) -> u8 {
+    Palette.bits(s.palette)
+}
+
+/// How many block states the section distinguishes (1, the indirect entries, or 0 for direct).
+pub fn Section.palette_len(s: Section) -> u64 {
+    Palette.len(s.palette)
+}
+
+/// How many u64 words the block storage holds.
+pub fn Section.word_count(s: Section) -> u64 {
+    s.words.len()
+}

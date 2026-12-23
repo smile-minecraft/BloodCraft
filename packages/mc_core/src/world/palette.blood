@@ -1,0 +1,99 @@
+namespace world
+
+/// How a section stores its 4096 block states.
+pub enum Palette {
+    /// Every block carries the same state; no index array is needed at all.
+    Single { state: u32 }
+    /// The packed array holds an index into `entries`, 4 or 8 bits per block.
+    Indirect { entries: Vec<u32> }
+    /// The packed array holds the state id itself, 32 bits per block.
+    Direct
+}
+
+/// A copy of a palette's kind, so a caller can branch without holding a borrow.
+@derive(Copy, Eq)
+pub enum PaletteKind { Single, Indirect, Direct }
+
+/// Bits per block the palette needs: 0 for Single, 4 or 8 for Indirect, 32 for Direct.
+pub fn Palette.bits(p: Palette) -> u8 {
+    match p {
+        .Single { .. } => 0u8,
+        .Indirect { entries } => {
+            if entries.len() <= 16u64 { 4u8 } else { 8u8 }
+        }
+        .Direct => 32u8,
+    }
+}
+
+/// The kind of a palette.
+pub fn Palette.kind(p: Palette) -> PaletteKind {
+    match p {
+        .Single { .. } => PaletteKind.Single,
+        .Indirect { .. } => PaletteKind.Indirect,
+        .Direct => PaletteKind.Direct,
+    }
+}
+
+/// The state a single-value palette holds (0 for the other two kinds).
+pub fn Palette.only(p: Palette) -> u32 {
+    match p {
+        .Single { state } => state,
+        .Indirect { .. } => 0u32,
+        .Direct => 0u32,
+    }
+}
+
+/// How many entries an indirect palette holds: 1 for Single, 0 for Direct.
+pub fn Palette.len(p: Palette) -> u64 {
+    match p {
+        .Single { .. } => 1u64,
+        .Indirect { entries } => entries.len(),
+        .Direct => 0u64,
+    }
+}
+
+/// The state id a packed index stands for.
+pub fn Palette.value(p: Palette, index: u64) -> u32 {
+    match p {
+        .Single { state } => state,
+        .Indirect { entries } => entries[index],
+        .Direct => index.to_u32(),
+    }
+}
+
+/// The slot of `state` in an indirect palette, or `.None` when it is absent.
+pub fn Palette.find(p: Palette, state: u32) -> Option<u64> {
+    match p {
+        .Indirect { entries } => {
+            for i in 0..entries.len() {
+                if entries[i] == state {
+                    return .Some(i)
+                }
+            }
+            .None
+        }
+        .Single { .. } => .None,
+        .Direct => .None,
+    }
+}
+
+/// The palette with `state` appended, plus the slot the new entry landed in.
+///
+/// The entry buffer is moved, never copied, so growing a palette by one state
+/// keeps the allocation it already had.
+pub fn Palette.appended(move p: Palette, state: u32) -> (Palette, u64) {
+    match move p {
+        .Indirect { entries } => {
+            let slot = entries.len()
+            entries.push(move state)
+            (Palette.Indirect { entries }, slot)
+        }
+        .Single { state: only } => {
+            let entries = Vec.with_capacity<u32>(2u64)
+            entries.push(move only)
+            entries.push(move state)
+            (Palette.Indirect { entries }, 1u64)
+        }
+        .Direct => (Palette.Direct, 0u64),
+    }
+}

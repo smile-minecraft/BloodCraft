@@ -1,0 +1,117 @@
+namespace world
+
+/// The obvious flat table a bit-packed section is compared against.
+fn reference_flat() -> Vec<u32> {
+    let flat = Vec.with_capacity<u32>(world.SECTION_BLOCKS)
+    for _ in 0..world.SECTION_BLOCKS {
+        flat.push(0u32)
+    }
+    flat
+}
+
+/// The same idea for the two light arrays.
+fn reference_levels() -> Vec<u8> {
+    let flat = Vec.with_capacity<u8>(world.SECTION_BLOCKS)
+    for _ in 0..world.SECTION_BLOCKS {
+        flat.push(0u8)
+    }
+    flat
+}
+
+test "random section writes match a flat reference table" {
+    let tape = std.tape.fresh(0x5EED_1234_ABCD_0001u64)
+    for _ in 0..40u64 {
+        // 1..300 distinct states walks the palette through single, 4-bit,
+        // 8-bit and direct storage.
+        let variants = tape.uint_span(1u64, 300u64)
+        let writes = tape.uint_span(1u64, 400u64)
+        let s = Section.new()
+        let flat = reference_flat()
+        for _ in 0..writes {
+            let x = tape.uint_span(0u64, 15u64)
+            let y = tape.uint_span(0u64, 15u64)
+            let z = tape.uint_span(0u64, 15u64)
+            let state = tape.uint_span(1u64, variants).to_u32()
+            let at = world.block_index(
+                world.LocalCoord(x.to_u8()),
+                world.LocalCoord(y.to_u8()),
+                world.LocalCoord(z.to_u8()),
+            )
+            let raw: u64 = at
+            flat[raw] = state
+            s.set_state(at, state)
+        }
+        for i in 0..world.SECTION_BLOCKS {
+            assert s.state_at(world.BlockIndex(i)) == flat[i]
+        }
+    }
+}
+
+test "random light writes match flat reference tables" {
+    let tape = std.tape.fresh(0x5EED_1234_ABCD_0002u64)
+    for _ in 0..20u64 {
+        let writes = tape.uint_span(1u64, 600u64)
+        let s = Section.new()
+        let sky_ref = reference_levels()
+        let block_ref = reference_levels()
+        for _ in 0..writes {
+            let at = tape.uint_span(0u64, 4095u64)
+            let sky = tape.uint_span(0u64, 15u64).to_u8()
+            let block = tape.uint_span(0u64, 15u64).to_u8()
+            sky_ref[at] = sky
+            block_ref[at] = block
+            s.set_sky(world.BlockIndex(at), world.LightLevel(sky))
+            s.set_block_light(world.BlockIndex(at), world.LightLevel(block))
+        }
+        for i in 0..world.SECTION_BLOCKS {
+            let got_sky: u8 = s.sky_at(world.BlockIndex(i))
+            let got_block: u8 = s.block_light_at(world.BlockIndex(i))
+            assert got_sky == sky_ref[i]
+            assert got_block == block_ref[i]
+        }
+    }
+}
+
+test "random column writes match a flat reference table across sections" {
+    let tape = std.tape.fresh(0x5EED_1234_ABCD_0003u64)
+    for _ in 0..4u64 {
+        let dim = match tape.pick(3u64) {
+            0u64 => Dimension.Overworld,
+            1u64 => Dimension.Nether,
+            _ => Dimension.End,
+        }
+        let cx = tape.int_span(-400i64, 400i64)
+        let cz = tape.int_span(-400i64, 400i64)
+        let c = Column.new(dim, world.chunk_coord(cx), world.chunk_coord(cz))
+        let min_y = Dimension.min_y(dim)
+        let height = Dimension.height(dim)
+        let cells = height * 256u64
+        let flat = Vec.with_capacity<u32>(cells)
+        for _ in 0..cells {
+            flat.push(0u32)
+        }
+        let writes = tape.uint_span(1u64, 800u64)
+        for _ in 0..writes {
+            let lx = tape.uint_span(0u64, 15u64)
+            let lz = tape.uint_span(0u64, 15u64)
+            let dy = tape.uint_span(0u64, height - 1u64)
+            let state = tape.uint_span(1u64, 40u64).to_u32()
+            let x = cx * 16i64 + lx.to_i64()
+            let z = cz * 16i64 + lz.to_i64()
+            let y = min_y + dy.to_i64()
+            flat[dy * 256u64 + lz * 16u64 + lx] = state
+            assert c.set_block(world.world_coord(x), world.world_coord(y), world.world_coord(z), state)
+        }
+        for dy in 0..height {
+            for lz in 0..16u64 {
+                for lx in 0..16u64 {
+                    let x = cx * 16i64 + lx.to_i64()
+                    let z = cz * 16i64 + lz.to_i64()
+                    let y = min_y + dy.to_i64()
+                    let got = c.block_at(world.world_coord(x), world.world_coord(y), world.world_coord(z)) ?? 0xFFFF_FFFFu32
+                    assert got == flat[dy * 256u64 + lz * 16u64 + lx]
+                }
+            }
+        }
+    }
+}

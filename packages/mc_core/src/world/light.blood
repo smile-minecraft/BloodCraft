@@ -1,0 +1,33 @@
+namespace world
+
+/// How many u64 words one 4-bit light array needs for 4096 blocks.
+pub const LIGHT_WORDS: u64 = 256u64
+
+/// A fresh, all-dark 4-bit light array of 256 words.
+pub fn light_new() -> Vec<u64> {
+    let words = Vec.with_capacity<u64>(world.LIGHT_WORDS)
+    for _ in 0..world.LIGHT_WORDS {
+        words.push(0u64)
+    }
+    words
+}
+
+/// The 4-bit light level of one block: two shifts and a mask, no allocation.
+@inline
+pub fn light_get(words: [u64], i: BlockIndex) -> LightLevel {
+    let idx: u64 = i
+    let word = idx >> 4u64
+    let shift = (idx & 15u64) << 2u64
+    let nibble = (words[word] >> shift) & 0xFu64
+    world.LightLevel(nibble.to_u8())
+}
+
+/// Writes one 4-bit light level in place, leaving the 15 neighbours untouched.
+@inline
+pub fn light_set(mut words: [u64], i: BlockIndex, level: LightLevel) {
+    let idx: u64 = i
+    let word = idx >> 4u64
+    let shift = (idx & 15u64) << 2u64
+    let mask = 0xFu64 << shift
+    words[word] = (words[word] & ~mask) | (level.to_u64() << shift)
+}

@@ -1,0 +1,46 @@
+namespace world
+
+/// The three vanilla dimensions, which differ only in their build height.
+@derive(Copy, Eq)
+pub enum Dimension { Overworld, Nether, End }
+
+/// Lowest block y that exists in the dimension.
+pub fn Dimension.min_y(d: Dimension) -> i64 {
+    match d {
+        .Overworld => -64i64,
+        .Nether => 0i64,
+        .End => 0i64,
+    }
+}
+
+/// Highest block y that exists in the dimension.
+pub fn Dimension.max_y(d: Dimension) -> i64 {
+    match d {
+        .Overworld => 319i64,
+        .Nether => 255i64,
+        .End => 255i64,
+    }
+}
+
+/// How many block layers the dimension has.
+pub fn Dimension.height(d: Dimension) -> u64 {
+    (Dimension.max_y(d) - Dimension.min_y(d) + 1i64).to_u64()
+}
+
+/// How many 16-high sections a column of this dimension holds.
+pub fn Dimension.sections(d: Dimension) -> u64 {
+    Dimension.height(d) / world.SECTION_EDGE
+}
+
+/// True when y is inside the dimension's build range.
+pub fn Dimension.contains_y(d: Dimension, y: i64) -> bool {
+    y >= Dimension.min_y(d) && y <= Dimension.max_y(d)
+}
+
+/// The index of the section that holds y, or `.None` outside the build range.
+pub fn Dimension.section_of(d: Dimension, y: i64) -> Option<u64> {
+    if !Dimension.contains_y(d, y) {
+        return .None
+    }
+    .Some(((y - Dimension.min_y(d)) / 16i64).to_u64())
+}

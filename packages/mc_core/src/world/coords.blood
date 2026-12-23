@@ -1,0 +1,69 @@
+namespace world
+
+/// Fixed geometry of one chunk section: 16 x 16 x 16 blocks.
+pub const SECTION_EDGE: u64 = 16u64
+
+/// How many blocks one section holds (16 * 16 * 16).
+pub const SECTION_BLOCKS: u64 = 4096u64
+
+/// A coordinate inside one 16-block span: 0..15 on x, y or z.
+///
+/// Build one with `world.local_of`, or `LocalCoord.check(n)` when the value
+/// comes from outside the engine and has to be tested instead of trapped.
+pub type LocalCoord = u8 where self < 16u8
+
+/// A 4-bit light level: 0 is dark, 15 is full daylight.
+pub type LightLevel = u8 where self < 16u8
+
+/// One of the 4096 blocks of a section, `(y << 8) | (z << 4) | x`.
+pub type BlockIndex = u64 where self < 4096u64
+
+/// A world coordinate component, inside the vanilla world border.
+pub type WorldCoord = i64 where self >= -29999984i64 && self <= 29999984i64
+
+/// A chunk column coordinate: a world coordinate divided by 16.
+pub type ChunkCoord = i64 where self >= -1875000i64 && self <= 1875000i64
+
+/// The section-local index of a block, in vanilla's YZX order.
+pub fn block_index(x: LocalCoord, y: LocalCoord, z: LocalCoord) -> BlockIndex {
+    world.BlockIndex((y.to_u64() << 8u64) | (z.to_u64() << 4u64) | x.to_u64())
+}
+
+/// The x component of a section-local index.
+pub fn block_x(i: BlockIndex) -> LocalCoord {
+    let raw: u64 = i
+    world.LocalCoord((raw & 15u64).to_u8())
+}
+
+/// The z component of a section-local index.
+pub fn block_z(i: BlockIndex) -> LocalCoord {
+    let raw: u64 = i
+    world.LocalCoord(((raw >> 4u64) & 15u64).to_u8())
+}
+
+/// The y component of a section-local index.
+pub fn block_y(i: BlockIndex) -> LocalCoord {
+    let raw: u64 = i
+    world.LocalCoord(((raw >> 8u64) & 15u64).to_u8())
+}
+
+/// Floor division by 16, so a negative coordinate lands in the cell below zero.
+pub fn chunk_of(v: i64) -> i64 {
+    if v >= 0i64 { v / 16i64 } else { (v - 15i64) / 16i64 }
+}
+
+/// `v - chunk_of(v) * 16`, always 0..15, negative coordinates included.
+pub fn local_of(v: i64) -> LocalCoord {
+    let local = v - world.chunk_of(v) * 16i64
+    world.LocalCoord(local.to_u8())
+}
+
+/// A checked world coordinate; traps when the value is outside the border.
+pub fn world_coord(v: i64) -> WorldCoord {
+    world.WorldCoord(v)
+}
+
+/// A checked chunk coordinate; traps when the value is outside the border.
+pub fn chunk_coord(v: i64) -> ChunkCoord {
+    world.ChunkCoord(v)
+}

@@ -1,0 +1,61 @@
+namespace world
+
+test "section-local indices round trip through their coordinates" {
+    for i in 0..world.SECTION_BLOCKS {
+        let idx = world.BlockIndex(i)
+        let x = world.block_x(idx)
+        let y = world.block_y(idx)
+        let z = world.block_z(idx)
+        assert world.block_index(x, y, z) == idx
+    }
+}
+
+test "a section stores a state per local coordinate" {
+    let s = Section.new()
+    let x = world.LocalCoord(3u8)
+    let y = world.LocalCoord(4u8)
+    let z = world.LocalCoord(5u8)
+    s.set(x, y, z, 99u32)
+    assert s.get(x, y, z) == 99u32
+    assert s.get(world.LocalCoord(5u8), world.LocalCoord(4u8), world.LocalCoord(3u8)) == 0u32
+    assert s.state_at(world.block_index(x, y, z)) == 99u32
+}
+
+test "sky and block light stay inside their own nibble" {
+    let s = Section.new()
+    let a = world.block_index(world.LocalCoord(0u8), world.LocalCoord(0u8), world.LocalCoord(0u8))
+    let b = world.block_index(world.LocalCoord(1u8), world.LocalCoord(0u8), world.LocalCoord(0u8))
+    let c = world.block_index(world.LocalCoord(0u8), world.LocalCoord(1u8), world.LocalCoord(0u8))
+    s.set_sky(a, world.LightLevel(15u8))
+    s.set_sky(b, world.LightLevel(3u8))
+    s.set_block_light(c, world.LightLevel(6u8))
+    let a_sky: u8 = s.sky_at(a)
+    let b_sky: u8 = s.sky_at(b)
+    let c_sky: u8 = s.sky_at(c)
+    let a_block: u8 = s.block_light_at(a)
+    let c_block: u8 = s.block_light_at(c)
+    assert a_sky == 15u8
+    assert b_sky == 3u8
+    assert c_sky == 0u8
+    assert a_block == 0u8
+    assert c_block == 6u8
+    // the two arrays are independent: the sky write left block light dark
+    let b_block: u8 = s.block_light_at(b)
+    assert b_block == 0u8
+}
+
+test "a full light sweep keeps every level in place" {
+    let s = Section.new()
+    for i in 0..world.SECTION_BLOCKS {
+        let idx = world.BlockIndex(i)
+        s.set_sky(idx, world.LightLevel((i % 16u64).to_u8()))
+        s.set_block_light(idx, world.LightLevel(((i * 7u64) % 16u64).to_u8()))
+    }
+    for i in 0..world.SECTION_BLOCKS {
+        let idx = world.BlockIndex(i)
+        let sky: u8 = s.sky_at(idx)
+        let block: u8 = s.block_light_at(idx)
+        assert sky == (i % 16u64).to_u8()
+        assert block == ((i * 7u64) % 16u64).to_u8()
+    }
+}

@@ -1,0 +1,76 @@
+namespace world
+
+/// Walks the world-coordinate query path the engine runs every tick. The
+/// budget traps on the first heap allocation or buffer copy inside the walk,
+/// so a passing run is the proof that the hot path is allocation free.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn probe_queries(c: Column, base_x: i64, base_z: i64, rounds: u64) -> u64 {
+    let acc: u64 = 0u64
+    let outside_y = c.max_y() + 1i64
+    for round in 0..rounds {
+        let y = c.min_y() + (round % 384u64).to_i64()
+        let state = c.block_at(world.world_coord(base_x), world.world_coord(y), world.world_coord(base_z)) ?? 0u32
+        let sky = c.sky_at(world.world_coord(base_x), world.world_coord(y), world.world_coord(base_z)) ?? world.LightLevel(0u8)
+        let block = c.block_light_at(world.world_coord(base_x), world.world_coord(y), world.world_coord(base_z)) ?? world.LightLevel(0u8)
+        let outside = c.block_at(world.world_coord(base_x), world.world_coord(outside_y), world.world_coord(base_z)) ?? 0u32
+        acc = std.u64.wrapping_add(acc, state.to_u64())
+        acc = std.u64.wrapping_add(acc, sky.to_u64())
+        acc = std.u64.wrapping_add(acc, block.to_u64())
+        acc = std.u64.wrapping_add(acc, outside.to_u64())
+    }
+    acc
+}
+
+/// The same walk for a section on its own: every one of the 4096 blocks and
+/// its sky light.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn probe_section(s: Section, rounds: u64) -> u64 {
+    let acc: u64 = 0u64
+    for _ in 0..rounds {
+        for i in 0..world.SECTION_BLOCKS {
+            let idx = world.BlockIndex(i)
+            let state = s.state_at(idx)
+            let sky: u8 = s.sky_at(idx)
+            acc = std.u64.wrapping_add(acc, state.to_u64())
+            acc = std.u64.wrapping_add(acc, sky.to_u64())
+        }
+    }
+    acc
+}
+
+test "world coordinate queries never touch the heap" {
+    let c = Column.new(Dimension.Overworld, world.chunk_coord(-3i64), world.chunk_coord(-3i64))
+    let base_x = -48i64
+    let base_z = -48i64
+    for i in 0..40u64 {
+        let x = base_x + (i % 16u64).to_i64()
+        let y = -64i64 + i.to_i64()
+        assert c.set_block(world.world_coord(x), world.world_coord(y), world.world_coord(base_z), (i % 7u64).to_u32())
+        assert c.set_sky(world.world_coord(x), world.world_coord(y), world.world_coord(base_z), world.LightLevel((i % 16u64).to_u8()))
+        assert c.set_block_light(world.world_coord(x), world.world_coord(y), world.world_coord(base_z), world.LightLevel(((i * 3u64) % 16u64).to_u8()))
+    }
+    let warm = probe_queries(c, base_x, base_z, 384u64)
+    assert warm > 0u64
+    let allocs = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    let hot = probe_queries(c, base_x, base_z, 384u64)
+    assert hot == warm
+    assert std.perf.heap_allocs() == allocs
+    assert std.perf.buffer_copies() == copies
+}
+
+test "section queries never touch the heap" {
+    let s = Section.new()
+    for i in 0..200u64 {
+        s.set_state(world.BlockIndex((i * 17u64) % 4096u64), (i % 60u64).to_u32())
+        s.set_sky(world.BlockIndex((i * 13u64) % 4096u64), world.LightLevel((i % 16u64).to_u8()))
+    }
+    let warm = probe_section(s, 2u64)
+    assert warm > 0u64
+    let allocs = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    let hot = probe_section(s, 2u64)
+    assert hot == warm
+    assert std.perf.heap_allocs() == allocs
+    assert std.perf.buffer_copies() == copies
+}

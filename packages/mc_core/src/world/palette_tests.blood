@@ -1,0 +1,117 @@
+namespace world
+
+/// A two-entry palette buffer, for the tests that build a palette by hand.
+fn two_entries(a: u32, b: u32) -> Vec<u32> {
+    let entries = Vec.with_capacity<u32>(2u64)
+    entries.push(move a)
+    entries.push(move b)
+    entries
+}
+
+test "a single palette answers one state for every index" {
+    let s = Section.single(0x1234u32)
+    assert s.kind() == PaletteKind.Single
+    assert s.bits_per_block() == 0u8
+    assert s.word_count() == 0u64
+    assert s.palette_len() == 1u64
+    assert s.state_at(world.BlockIndex(0u64)) == 0x1234u32
+    assert s.state_at(world.BlockIndex(4095u64)) == 0x1234u32
+}
+
+test "a second state turns a single palette into a four bit indirect one" {
+    let s = Section.single(7u32)
+    let at = world.block_index(world.LocalCoord(1u8), world.LocalCoord(2u8), world.LocalCoord(3u8))
+    s.set_state(at, 9u32)
+    assert s.kind() == PaletteKind.Indirect
+    assert s.bits_per_block() == 4u8
+    assert s.word_count() == 256u64
+    assert s.palette_len() == 2u64
+    assert s.state_at(at) == 9u32
+    assert s.state_at(world.BlockIndex(0u64)) == 7u32
+    assert s.state_at(world.BlockIndex(4095u64)) == 7u32
+}
+
+test "writing the state a single palette already holds leaves it alone" {
+    let s = Section.single(5u32)
+    s.set_state(world.BlockIndex(20u64), 5u32)
+    assert s.kind() == PaletteKind.Single
+    assert s.bits_per_block() == 0u8
+    assert s.word_count() == 0u64
+}
+
+test "an indirect palette widens to eight bits at the seventeenth entry" {
+    let s = Section.new()
+    for i in 0..15u64 {
+        s.set_state(world.BlockIndex(i), (i + 1u64).to_u32())
+    }
+    assert s.kind() == PaletteKind.Indirect
+    assert s.bits_per_block() == 4u8
+    assert s.palette_len() == 16u64
+    for i in 0..15u64 {
+        assert s.state_at(world.BlockIndex(i)) == (i + 1u64).to_u32()
+    }
+    assert s.state_at(world.BlockIndex(4095u64)) == 0u32
+
+    s.set_state(world.BlockIndex(100u64), 200u32)
+    assert s.kind() == PaletteKind.Indirect
+    assert s.bits_per_block() == 8u8
+    assert s.word_count() == 512u64
+    assert s.palette_len() == 17u64
+    for i in 0..15u64 {
+        assert s.state_at(world.BlockIndex(i)) == (i + 1u64).to_u32()
+    }
+    assert s.state_at(world.BlockIndex(100u64)) == 200u32
+    assert s.state_at(world.BlockIndex(4095u64)) == 0u32
+}
+
+test "a direct palette takes over at the 257th distinct state" {
+    let s = Section.new()
+    for i in 0..255u64 {
+        s.set_state(world.BlockIndex(i), (i + 1u64).to_u32())
+    }
+    assert s.kind() == PaletteKind.Indirect
+    assert s.bits_per_block() == 8u8
+    assert s.palette_len() == 256u64
+
+    s.set_state(world.BlockIndex(255u64), 256u32)
+    assert s.kind() == PaletteKind.Direct
+    assert s.bits_per_block() == 32u8
+    assert s.word_count() == 2048u64
+    for i in 0..256u64 {
+        assert s.state_at(world.BlockIndex(i)) == (i + 1u64).to_u32()
+    }
+    assert s.state_at(world.BlockIndex(4095u64)) == 0u32
+}
+
+test "a direct palette keeps every block after more writes" {
+    let s = Section.new()
+    for i in 0..300u64 {
+        s.set_state(world.BlockIndex(i), (i + 1u64).to_u32())
+    }
+    assert s.kind() == PaletteKind.Direct
+    s.set_state(world.BlockIndex(300u64), 0u32)
+    s.set_state(world.BlockIndex(301u64), 299u32)
+    assert s.state_at(world.BlockIndex(300u64)) == 0u32
+    assert s.state_at(world.BlockIndex(301u64)) == 299u32
+    assert s.state_at(world.BlockIndex(299u64)) == 300u32
+    assert s.state_at(world.BlockIndex(4095u64)) == 0u32
+}
+
+test "palette lookups agree with the entries they hold" {
+    let p = Palette.Indirect { entries: two_entries(3u32, 9u32) }
+    assert p.kind() == PaletteKind.Indirect
+    assert p.bits() == 4u8
+    assert p.len() == 2u64
+    assert p.value(0u64) == 3u32
+    assert p.value(1u64) == 9u32
+    assert p.find(9u32) == Option.Some(1u64)
+    assert p.find(4u32) == Option.None
+}
+
+test "appending to a palette returns the slot the state landed in" {
+    let p = Palette.Indirect { entries: two_entries(3u32, 9u32) }
+    let (grown, slot) = p.appended(12u32)
+    assert slot == 2u64
+    assert grown.len() == 3u64
+    assert grown.value(2u64) == 12u32
+}

@@ -1,0 +1,115 @@
+namespace world
+
+/// A column at chunk coordinate (cx, cz) of the given dimension.
+fn test_column(dim: Dimension, cx: i64, cz: i64) -> Column {
+    Column.new(dim, world.chunk_coord(cx), world.chunk_coord(cz))
+}
+
+/// The block state at a world coordinate, or 0xFFFFFFFF when the point is
+/// outside the column, so a missing block can never look like a real state.
+fn test_block_at(c: Column, x: i64, y: i64, z: i64) -> u32 {
+    c.block_at(world.world_coord(x), world.world_coord(y), world.world_coord(z)) ?? 0xFFFF_FFFFu32
+}
+
+/// Writes one block state at a world coordinate.
+fn test_set_block(mut c: Column, x: i64, y: i64, z: i64, state: u32) -> bool {
+    c.set_block(world.world_coord(x), world.world_coord(y), world.world_coord(z), state)
+}
+
+/// The sky light level at a world coordinate, or 0xFFFF when it is outside.
+fn test_sky_at(c: Column, x: i64, y: i64, z: i64) -> u64 {
+    let level = c.sky_at(world.world_coord(x), world.world_coord(y), world.world_coord(z))
+    match level {
+        .Some(v) => v.to_u64(),
+        .None => 0xFFFFu64,
+    }
+}
+
+test "a column places negative coordinates in the right chunk and cell" {
+    let c = test_column(Dimension.Overworld, -1i64, -1i64)
+    assert test_set_block(mut c, -1i64, -64i64, -1i64, 42u32)
+    assert test_block_at(c, -1i64, -64i64, -1i64) == 42u32
+    assert test_block_at(c, -16i64, -64i64, -16i64) == 0u32
+    assert test_block_at(c, -16i64, -63i64, -1i64) == 0u32
+    // the neighbouring columns are not this column
+    assert c.block_at(world.world_coord(0i64), world.world_coord(-64i64), world.world_coord(-1i64)).is_none()
+    assert c.block_at(world.world_coord(-1i64), world.world_coord(-64i64), world.world_coord(0i64)).is_none()
+    assert !test_set_block(mut c, 0i64, -64i64, -1i64, 43u32)
+}
+
+test "one column spans every section of the build height" {
+    let c = test_column(Dimension.Overworld, 3i64, -7i64)
+    let x = 48i64
+    let z = -112i64
+    assert test_set_block(mut c, x, -64i64, z, 11u32)
+    assert test_set_block(mut c, x, -1i64, z, 12u32)
+    assert test_set_block(mut c, x, 0i64, z, 13u32)
+    assert test_set_block(mut c, x + 15i64, 319i64, z + 15i64, 14u32)
+    assert test_block_at(c, x, -64i64, z) == 11u32
+    assert test_block_at(c, x, -1i64, z) == 12u32
+    assert test_block_at(c, x, 0i64, z) == 13u32
+    assert test_block_at(c, x + 15i64, 319i64, z + 15i64) == 14u32
+    // the sections either side of the boundary are still empty
+    assert test_block_at(c, x, -63i64, z) == 0u32
+    assert test_block_at(c, x, 1i64, z) == 0u32
+    assert test_block_at(c, x + 15i64, 318i64, z + 15i64) == 0u32
+}
+
+test "each dimension has its own build range" {
+    let over = test_column(Dimension.Overworld, 0i64, 0i64)
+    let nether = test_column(Dimension.Nether, 0i64, 0i64)
+    let end = test_column(Dimension.End, 0i64, 0i64)
+    assert over.section_count() == 24u64
+    assert nether.section_count() == 16u64
+    assert end.section_count() == 16u64
+    assert over.min_y() == -64i64 && over.max_y() == 319i64
+    assert nether.min_y() == 0i64 && nether.max_y() == 255i64
+    assert end.min_y() == 0i64 && end.max_y() == 255i64
+
+    assert !test_set_block(mut over, 0i64, -65i64, 0i64, 1u32)
+    assert !test_set_block(mut over, 0i64, 320i64, 0i64, 1u32)
+    assert test_block_at(over, 0i64, -65i64, 0i64) == 0xFFFF_FFFFu32
+    assert over.block_at(world.world_coord(0i64), world.world_coord(320i64), world.world_coord(0i64)).is_none()
+
+    assert !test_set_block(mut nether, 0i64, -1i64, 0i64, 1u32)
+    assert !test_set_block(mut nether, 0i64, 256i64, 0i64, 1u32)
+    assert test_set_block(mut nether, 0i64, 0i64, 0i64, 7u32)
+    assert test_set_block(mut nether, 0i64, 255i64, 0i64, 8u32)
+    assert test_block_at(nether, 0i64, 0i64, 0i64) == 7u32
+    assert test_block_at(nether, 0i64, 255i64, 0i64) == 8u32
+    assert test_block_at(nether, 0i64, -1i64, 0i64) == 0xFFFF_FFFFu32
+
+    assert test_set_block(mut end, 0i64, 0i64, 0i64, 9u32)
+    assert !test_set_block(mut end, 0i64, 256i64, 0i64, 9u32)
+}
+
+test "light levels round trip through world coordinates" {
+    let c = test_column(Dimension.Overworld, -2i64, 5i64)
+    assert c.set_sky(world.world_coord(-17i64), world.world_coord(-60i64), world.world_coord(80i64), world.LightLevel(12u8))
+    assert c.set_block_light(world.world_coord(-17i64), world.world_coord(-60i64), world.world_coord(80i64), world.LightLevel(9u8))
+    assert test_sky_at(c, -17i64, -60i64, 80i64) == 12u64
+    assert test_sky_at(c, -32i64, -60i64, 80i64) == 0u64
+    assert test_sky_at(c, 0i64, -60i64, 80i64) == 0xFFFFu64
+    let block = c.block_light_at(world.world_coord(-17i64), world.world_coord(-60i64), world.world_coord(80i64)) ?? world.LightLevel(0u8)
+    let level: u8 = block
+    assert level == 9u8
+}
+
+test "a column reports the palette kind of each section" {
+    let c = test_column(Dimension.Overworld, 0i64, 0i64)
+    let bottom = c.palette_kind_at(-64i64)
+    match bottom {
+        .Some(kind) => assert kind == PaletteKind.Single,
+        .None => assert false,
+    }
+    assert test_set_block(mut c, 0i64, 0i64, 0i64, 5u32)
+    let middle = c.palette_kind_at(0i64)
+    match middle {
+        .Some(kind) => assert kind == PaletteKind.Indirect,
+        .None => assert false,
+    }
+    match c.palette_kind_at(320i64) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+}

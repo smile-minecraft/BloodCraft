@@ -1,0 +1,128 @@
+namespace world
+
+/// One chunk column: a 16x16 footprint and the whole build height of its
+/// dimension, stored as 16-high sections.
+pub struct Column {
+    dim: Dimension,
+    cx: ChunkCoord,
+    cz: ChunkCoord,
+    sections: Vec<Section>,
+}
+
+/// An empty column at chunk coordinate (cx, cz) in `dim`.
+pub fn Column.new(dim: Dimension, cx: ChunkCoord, cz: ChunkCoord) -> Column {
+    let count = Dimension.sections(dim)
+    let sections = Vec.with_capacity<Section>(count)
+    for _ in 0..count {
+        sections.push(move Section.new())
+    }
+    Column { dim, cx, cz, sections }
+}
+
+/// The dimension the column belongs to.
+pub fn Column.dimension(c: Column) -> Dimension {
+    c.dim
+}
+
+/// How many sections the column holds: 24 for the Overworld, 16 elsewhere.
+pub fn Column.section_count(c: Column) -> u64 {
+    c.sections.len()
+}
+
+/// The lowest block y the column covers.
+pub fn Column.min_y(c: Column) -> i64 {
+    Dimension.min_y(c.dim)
+}
+
+/// The highest block y the column covers.
+pub fn Column.max_y(c: Column) -> i64 {
+    Dimension.max_y(c.dim)
+}
+
+/// The (section index, block index) a world coordinate lands in, or `.None`
+/// when the point is outside this column or the dimension's build range.
+@inline
+fn resolve(c: Column, x: i64, y: i64, z: i64) -> Option<(u64, BlockIndex)> {
+    let .Some(si) = Dimension.section_of(c.dim, y) else { return .None }
+    let cx: i64 = c.cx
+    let cz: i64 = c.cz
+    if world.chunk_of(x) != cx || world.chunk_of(z) != cz {
+        return .None
+    }
+    if si >= c.sections.len() {
+        return .None
+    }
+    .Some((si, world.block_index(world.local_of(x), world.local_of(y), world.local_of(z))))
+}
+
+/// The block state at a world coordinate. O(1), and nothing is allocated.
+@inline
+pub fn Column.block_at(c: Column, x: WorldCoord, y: WorldCoord, z: WorldCoord) -> Option<u32> {
+    let xv: i64 = x
+    let yv: i64 = y
+    let zv: i64 = z
+    let .Some(place) = world.resolve(c, xv, yv, zv) else { return .None }
+    .Some(Section.state_at(c.sections[place.0], place.1))
+}
+
+/// Writes one block state at a world coordinate; false when the point is
+/// outside this column or the dimension's build range.
+pub fn Column.set_block(
+    mut c: Column, x: WorldCoord, y: WorldCoord, z: WorldCoord, state: u32
+) -> bool {
+    let xv: i64 = x
+    let yv: i64 = y
+    let zv: i64 = z
+    let .Some(place) = world.resolve(c, xv, yv, zv) else { return false }
+    Section.set_state(mut c.sections[place.0], place.1, state)
+    true
+}
+
+/// The sky light level at a world coordinate. O(1), and nothing is allocated.
+@inline
+pub fn Column.sky_at(c: Column, x: WorldCoord, y: WorldCoord, z: WorldCoord) -> Option<LightLevel> {
+    let xv: i64 = x
+    let yv: i64 = y
+    let zv: i64 = z
+    let .Some(place) = world.resolve(c, xv, yv, zv) else { return .None }
+    .Some(Section.sky_at(c.sections[place.0], place.1))
+}
+
+/// Writes one sky light level at a world coordinate.
+pub fn Column.set_sky(mut c: Column, x: WorldCoord, y: WorldCoord, z: WorldCoord, level: LightLevel) -> bool {
+    let xv: i64 = x
+    let yv: i64 = y
+    let zv: i64 = z
+    let .Some(place) = world.resolve(c, xv, yv, zv) else { return false }
+    Section.set_sky(mut c.sections[place.0], place.1, level)
+    true
+}
+
+/// The block light level at a world coordinate. O(1), and nothing is allocated.
+@inline
+pub fn Column.block_light_at(c: Column, x: WorldCoord, y: WorldCoord, z: WorldCoord) -> Option<LightLevel> {
+    let xv: i64 = x
+    let yv: i64 = y
+    let zv: i64 = z
+    let .Some(place) = world.resolve(c, xv, yv, zv) else { return .None }
+    .Some(Section.block_light_at(c.sections[place.0], place.1))
+}
+
+/// Writes one block light level at a world coordinate.
+pub fn Column.set_block_light(mut c: Column, x: WorldCoord, y: WorldCoord, z: WorldCoord, level: LightLevel) -> bool {
+    let xv: i64 = x
+    let yv: i64 = y
+    let zv: i64 = z
+    let .Some(place) = world.resolve(c, xv, yv, zv) else { return false }
+    Section.set_block_light(mut c.sections[place.0], place.1, level)
+    true
+}
+
+/// Which palette kind the section holding y uses, or `.None` outside the build range.
+pub fn Column.palette_kind_at(c: Column, y: i64) -> Option<PaletteKind> {
+    let .Some(si) = Dimension.section_of(c.dim, y) else { return .None }
+    if si >= c.sections.len() {
+        return .None
+    }
+    .Some(Section.kind(c.sections[si]))
+}
