@@ -3,3 +3,273 @@ namespace mc_cli
 test "the reported version matches the package version" {
     assert VERSION == "0.1.0"
 }
+
+test "help lists every command and exits clean" {
+    let args: std.Vec<str> = ["--help"]
+    let outcome = run(args)
+    assert outcome.code == EXIT_OK
+    assert outcome.text.contains("connect")
+    assert outcome.text.contains("daemon")
+    assert outcome.text.contains("mcp")
+    assert outcome.text.contains("replay")
+    assert outcome.text.contains("diff-test")
+    assert outcome.text.contains("render-selftest")
+    assert outcome.text.contains("Exit codes:")
+}
+
+test "a bare invocation refuses instead of guessing" {
+    let args: std.Vec<str> = []
+    let outcome = run(args)
+    assert outcome.code == EXIT_USAGE
+    assert outcome.text.contains("Usage:")
+}
+
+test "an unknown command is refused with JSON when asked" {
+    let args: std.Vec<str> = ["nope", "--json"]
+    let outcome = run(args)
+    assert outcome.code == EXIT_USAGE
+    let report = std.json.decode<Refusal>(outcome.text)?
+    assert report.ok == false
+    assert report.command == "nope"
+    assert report.status == STATUS_USAGE
+    assert report.exit_code == EXIT_USAGE
+    assert report.message.contains("unknown command")
+}
+
+test "connect reports the session backend as missing" {
+    let args: std.Vec<str> = ["connect", "--host", "example.com", "--json"]
+    let outcome = run(args)
+    assert outcome.code == EXIT_NOT_IMPLEMENTED
+    let report = std.json.decode<ConnectReport>(outcome.text)?
+    assert report.ok == false
+    assert report.command == "connect"
+    assert report.status == STATUS_NOT_IMPLEMENTED
+    assert report.exit_code == EXIT_NOT_IMPLEMENTED
+    assert report.message == CONNECT_MISSING
+    assert report.host == "example.com"
+    assert report.port == 25565u16
+    assert report.user == "mcbot"
+    assert report.auth == "offline"
+    assert report.shm == false
+}
+
+test "connect echoes every flag it was handed" {
+    let args: std.Vec<str> = [
+        "connect", "--host", "mc.example.org", "--port", "1234", "--user", "bot7",
+        "--auth", "microsoft", "--shm", "--json",
+    ]
+    let outcome = run(args)
+    assert outcome.code == EXIT_NOT_IMPLEMENTED
+    let report = std.json.decode<ConnectReport>(outcome.text)?
+    assert report.host == "mc.example.org"
+    assert report.port == 1234u16
+    assert report.user == "bot7"
+    assert report.auth == "microsoft"
+    assert report.shm == true
+}
+
+test "connect refuses a missing host" {
+    let args: std.Vec<str> = ["connect", "--json"]
+    let outcome = run(args)
+    assert outcome.code == EXIT_USAGE
+    let report = std.json.decode<Refusal>(outcome.text)?
+    assert report.command == "connect"
+    assert report.status == STATUS_USAGE
+    assert report.message.len() > 0u64
+}
+
+test "connect refuses an auth mode it cannot use" {
+    let args: std.Vec<str> = ["connect", "--host", "h", "--auth", "mojang", "--json"]
+    let outcome = run(args)
+    assert outcome.code == EXIT_USAGE
+    let report = std.json.decode<Refusal>(outcome.text)?
+    assert report.message.contains("offline or microsoft")
+}
+
+test "connect refuses an empty host and a zero port" {
+    let empty_host: std.Vec<str> = ["connect", "--host", ""]
+    assert run(empty_host).code == EXIT_USAGE
+    let zero_port: std.Vec<str> = ["connect", "--host", "h", "--port", "0"]
+    assert run(zero_port).code == EXIT_USAGE
+}
+
+test "connect explains itself in text mode too" {
+    let args: std.Vec<str> = ["connect", "--host", "example.com"]
+    let outcome = run(args)
+    assert outcome.code == EXIT_NOT_IMPLEMENTED
+    assert outcome.text.contains("connect: ")
+    assert outcome.text.contains("not implemented")
+    assert outcome.text.contains("port=25565")
+}
+
+test "daemon honours --max-bots and shuts its fleet down" {
+    let args: std.Vec<str> = ["daemon", "--max-bots", "3", "--socket", "/tmp/x.sock", "--json"]
+    let outcome = run(args)
+    assert outcome.code == EXIT_NOT_IMPLEMENTED
+    let report = std.json.decode<DaemonReport>(outcome.text)?
+    assert report.ok == false
+    assert report.status == STATUS_NOT_IMPLEMENTED
+    assert report.max_bots == 3u64
+    assert report.admitted == 3u64
+    assert report.stopped == 3u64
+    assert report.socket == "/tmp/x.sock"
+    assert report.service_started == false
+    assert report.detail.contains("not implemented")
+}
+
+test "daemon defaults to one bot and the default socket" {
+    let args: std.Vec<str> = ["daemon", "--json"]
+    let outcome = run(args)
+    assert outcome.code == EXIT_NOT_IMPLEMENTED
+    let report = std.json.decode<DaemonReport>(outcome.text)?
+    assert report.max_bots == 1u64
+    assert report.admitted == 1u64
+    assert report.stopped == 1u64
+    assert report.socket == "/tmp/mcbot.sock"
+    assert report.render_plugin == ""
+}
+
+test "daemon refuses a fleet of zero bots or an empty socket" {
+    let zero: std.Vec<str> = ["daemon", "--max-bots", "0"]
+    assert run(zero).code == EXIT_USAGE
+    let empty_socket: std.Vec<str> = ["daemon", "--socket", ""]
+    assert run(empty_socket).code == EXIT_USAGE
+}
+
+test "the fleet admits no bot past --max-bots" {
+    let fleet = Fleet.of(2u64)
+    assert fleet.capacity_of() == 2u64
+    let first = fleet.admit("slot-1")
+    assert first.admitted == true
+    assert first.id == 1u64
+    let second = fleet.admit("slot-2")
+    assert second.admitted == true
+    assert second.id == 2u64
+    assert fleet.count() == 2u64
+    let third = fleet.admit("slot-3")
+    assert third.admitted == false
+    assert third.message.contains("max bots reached: 2")
+    assert fleet.count() == 2u64
+}
+
+test "the fleet refuses an unnamed bot" {
+    let fleet = Fleet.of(2u64)
+    let unnamed = fleet.admit("")
+    assert unnamed.admitted == false
+    assert fleet.count() == 0u64
+}
+
+test "shutting the fleet down releases every instance and stays closed" {
+    let fleet = Fleet.of(3u64)
+    let first = fleet.admit("slot-1")
+    assert first.admitted == true
+    let second = fleet.admit("slot-2")
+    assert second.admitted == true
+    assert fleet.shutdown() == 2u64
+    assert fleet.count() == 0u64
+    assert fleet.shutdown() == 0u64
+    let late = fleet.admit("slot-3")
+    assert late.admitted == false
+    assert late.message.contains("shut down")
+}
+
+test "a service refuses to start without a session backend" {
+    let service = Service.of(4u64, "slot-4")
+    let report = service.start()
+    assert report.started == false
+    assert report.message.contains("not implemented")
+}
+
+test "mcp reports the transport backend as missing" {
+    let args: std.Vec<str> = ["mcp", "--json"]
+    let outcome = run(args)
+    assert outcome.code == EXIT_NOT_IMPLEMENTED
+    let report = std.json.decode<McpReport>(outcome.text)?
+    assert report.ok == false
+    assert report.transport == "stdio"
+    assert report.port == 8765u16
+    assert report.message == MCP_MISSING
+}
+
+test "mcp echoes an sse transport and its port" {
+    let args: std.Vec<str> = ["mcp", "--transport", "sse", "--port", "9000", "--json"]
+    let outcome = run(args)
+    assert outcome.code == EXIT_NOT_IMPLEMENTED
+    let report = std.json.decode<McpReport>(outcome.text)?
+    assert report.transport == "sse"
+    assert report.port == 9000u16
+}
+
+test "mcp refuses a transport it does not have and a zero port" {
+    let bogus: std.Vec<str> = ["mcp", "--transport", "websocket"]
+    let refused = run(bogus)
+    assert refused.code == EXIT_USAGE
+    assert refused.text.contains("stdio or sse")
+    let zero_port: std.Vec<str> = ["mcp", "--transport", "sse", "--port", "0"]
+    assert run(zero_port).code == EXIT_USAGE
+}
+
+test "replay reports the trace backend as missing" {
+    let args: std.Vec<str> = ["replay", "--trace", "scratch/trace.jsonl", "--verify-hash", "--json"]
+    let outcome = run(args)
+    assert outcome.code == EXIT_NOT_IMPLEMENTED
+    let report = std.json.decode<ReplayReport>(outcome.text)?
+    assert report.trace == "scratch/trace.jsonl"
+    assert report.verify_hash == true
+    assert report.message == REPLAY_MISSING
+}
+
+test "replay refuses a missing or empty trace" {
+    let missing: std.Vec<str> = ["replay"]
+    assert run(missing).code == EXIT_USAGE
+    let empty: std.Vec<str> = ["replay", "--trace", ""]
+    assert run(empty).code == EXIT_USAGE
+}
+
+test "diff-test reports the server diff backend as missing" {
+    let args: std.Vec<str> = [
+        "diff-test", "--server-a", "a.example", "--server-b", "b.example",
+        "--scenario", "join", "--json",
+    ]
+    let outcome = run(args)
+    assert outcome.code == EXIT_NOT_IMPLEMENTED
+    let report = std.json.decode<DiffTestReport>(outcome.text)?
+    assert report.server_a == "a.example"
+    assert report.server_b == "b.example"
+    assert report.scenario == "join"
+    assert report.message == DIFF_TEST_MISSING
+}
+
+test "diff-test refuses a missing server or scenario" {
+    let no_scenario: std.Vec<str> = ["diff-test", "--server-a", "a", "--server-b", "b"]
+    assert run(no_scenario).code == EXIT_USAGE
+    let empty_scenario: std.Vec<str> = [
+        "diff-test", "--server-a", "a", "--server-b", "b", "--scenario", "",
+    ]
+    assert run(empty_scenario).code == EXIT_USAGE
+}
+
+test "render-selftest reports the render backend as missing" {
+    let args: std.Vec<str> = ["render-selftest", "--out", "scratch/selftest.png", "--json"]
+    let outcome = run(args)
+    assert outcome.code == EXIT_NOT_IMPLEMENTED
+    let report = std.json.decode<RenderSelftestReport>(outcome.text)?
+    assert report.out == "scratch/selftest.png"
+    assert report.message == RENDER_MISSING
+}
+
+test "render-selftest refuses a missing or empty output path" {
+    let missing: std.Vec<str> = ["render-selftest"]
+    assert run(missing).code == EXIT_USAGE
+    let empty: std.Vec<str> = ["render-selftest", "--out", ""]
+    assert run(empty).code == EXIT_USAGE
+}
+
+test "text mode prints one line per command and never claims success" {
+    let cases: std.Vec<str> = ["daemon", "mcp", "diff-test", "render-selftest"]
+    for name in cases {
+        let args: std.Vec<str> = [name.clone()]
+        let outcome = run(args)
+        assert outcome.code != EXIT_OK
+    }
+}

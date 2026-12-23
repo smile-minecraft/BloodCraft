@@ -1,0 +1,553 @@
+namespace mc_cli
+
+/// Every command shares these exit codes, so a script can tell a refused
+/// command line from a missing backend without reading the output.
+pub const EXIT_OK: u8 = 0u8
+/// The command ran and the operation failed.
+pub const EXIT_FAILED: u8 = 1u8
+/// The arguments were refused before anything ran.
+pub const EXIT_USAGE: u8 = 2u8
+/// The arguments were accepted, but the backend behind them does not exist.
+pub const EXIT_NOT_IMPLEMENTED: u8 = 3u8
+
+/// The status word every command prints next to its exit code.
+pub const STATUS_USAGE: str = "usage"
+pub const STATUS_NOT_IMPLEMENTED: str = "not_implemented"
+
+/// One command run: the code the process returns and the text it prints. A
+/// command never prints by itself, which is what lets the tests drive every
+/// command and read the answer back.
+pub struct Outcome {
+    pub code: u8,
+    pub text: str,
+}
+
+/// The JSON a command prints when it refuses the arguments it was given.
+@derive(std.Json)
+pub struct Refusal {
+    pub ok: bool,
+    pub command: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub message: str,
+}
+
+// ── shared plumbing ─────────────────────────────────────────────────────────
+
+/// True when the command line asks for the structured JSON form. A refusal can
+/// happen before parsing, so the flag is read straight off the raw arguments.
+fn wants_flag(args: std.Vec<str>, flag: str) -> bool {
+    let found = false
+    for arg in args {
+        if arg == flag {
+            found = true
+        }
+    }
+    found
+}
+
+/// Refuses a command line: exit code 2, JSON when asked for, the message
+/// alone otherwise.
+fn refuse(command: str, message: str, json: bool) -> Outcome {
+    if json {
+        let report = Refusal {
+            ok: false,
+            command: command.clone(),
+            status: STATUS_USAGE,
+            exit_code: EXIT_USAGE,
+            message: message.clone(),
+        }
+        let text = std.json.encode(report)
+        Outcome { code: EXIT_USAGE, text: "${text}\n" }
+    } else {
+        Outcome { code: EXIT_USAGE, text: "${message}\n" }
+    }
+}
+
+/// The text `mcbot --help` prints, and what a bare `mcbot` prints instead of
+/// guessing.
+pub fn usage_text() -> str {
+    "mcbot $VERSION -- Minecraft bot CLI\n\nUsage:\n  mcbot <command> [flags]\n  mcbot --version\n  mcbot --self-check\n  mcbot --shm-roundtrip <token>\n\nCommands:\n  connect         --host H [--port P] [--user U] [--auth offline|microsoft] [--shm] [--json]\n  daemon          [--socket PATH] [--max-bots N] [--render-plugin NAME] [--json]\n  mcp             [--transport stdio|sse] [--port P] [--json]\n  replay          --trace PATH [--verify-hash] [--json]\n  diff-test       --server-a HOST --server-b HOST --scenario NAME [--json]\n  render-selftest --out PATH [--json]\n\nExit codes:\n  0 ok\n  1 the operation failed\n  2 the arguments were refused\n  3 the backend is not implemented yet\n"
+}
+
+// ── connect ─────────────────────────────────────────────────────────────────
+
+/// The port a `connect` request uses when --port is left out. The user and
+/// the auth mode have the same kind of default, spelled where they are read.
+pub const DEFAULT_PORT: u16 = 25565u16
+
+/// What `connect` reports while no protocol session can be opened.
+pub const CONNECT_MISSING: str = "protocol session backend is not implemented"
+
+/// Flags of `mcbot connect`.
+@derive(cli.Command)
+pub struct ConnectArgs {
+    pub host: str,
+    pub port: std.Option<u16>,
+    pub user: std.Option<str>,
+    pub auth: std.Option<str>,
+    pub shm: bool,
+    pub json: bool,
+}
+
+/// Structured answer of `mcbot connect --json`.
+@derive(std.Json)
+pub struct ConnectReport {
+    pub ok: bool,
+    pub command: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub message: str,
+    pub host: str,
+    pub port: u16,
+    pub user: str,
+    pub auth: str,
+    pub shm: bool,
+}
+
+/// `mcbot connect --host H [--port P] [--user U] [--auth offline|microsoft] [--shm] [--json]`
+pub fn run_connect(args: std.Vec<str>) -> Outcome {
+    let json = wants_flag(args, "--json")
+    let outcome = try {
+        let parsed: ConnectArgs = cli.parse(args)?
+        connect_outcome(move parsed, json)
+    } catch {
+        cli.Usage { message } => { refuse("connect", message, json) }
+    }
+    outcome
+}
+
+fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome {
+    if parsed.host == "" {
+        return refuse("connect", "connect: --host must not be empty", json)
+    }
+    let port = parsed.port.unwrap_or(DEFAULT_PORT)
+    if port == 0u16 {
+        return refuse("connect", "connect: --port must be between 1 and 65535", json)
+    }
+    let auth = parsed.auth.unwrap_or("offline")
+    if auth != "offline" && auth != "microsoft" {
+        return refuse("connect", "connect: --auth must be offline or microsoft, got '$auth'", json)
+    }
+    let user = parsed.user.unwrap_or("mcbot")
+    if user == "" {
+        return refuse("connect", "connect: --user must not be empty", json)
+    }
+    if json {
+        let report = ConnectReport {
+            ok: false,
+            command: "connect",
+            status: STATUS_NOT_IMPLEMENTED,
+            exit_code: EXIT_NOT_IMPLEMENTED,
+            message: CONNECT_MISSING,
+            host: parsed.host,
+            port: port,
+            user: user,
+            auth: auth,
+            shm: parsed.shm,
+        }
+        let text = std.json.encode(report)
+        Outcome { code: EXIT_NOT_IMPLEMENTED, text: "${text}\n" }
+    } else {
+        Outcome {
+            code: EXIT_NOT_IMPLEMENTED,
+            text: "connect: $CONNECT_MISSING host=${parsed.host} port=$port user=$user auth=$auth shm=${parsed.shm}\n",
+        }
+    }
+}
+
+// ── daemon ──────────────────────────────────────────────────────────────────
+
+/// What `daemon` reports while the control socket and the bot service behind
+/// it are still missing.
+pub const DAEMON_MISSING: str = "control socket and bot service backends are not implemented"
+
+/// Flags of `mcbot daemon`.
+@derive(cli.Command)
+pub struct DaemonArgs {
+    pub socket: std.Option<str>,
+    pub max_bots: std.Option<u64>,
+    pub render_plugin: std.Option<str>,
+    pub json: bool,
+}
+
+/// Structured answer of `mcbot daemon --json`.
+@derive(std.Json)
+pub struct DaemonReport {
+    pub ok: bool,
+    pub command: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub message: str,
+    pub detail: str,
+    pub socket: str,
+    pub max_bots: u64,
+    pub render_plugin: str,
+    pub admitted: u64,
+    pub stopped: u64,
+    pub service_started: bool,
+}
+
+/// `mcbot daemon [--socket PATH] [--max-bots N] [--render-plugin NAME] [--json]`
+pub fn run_daemon(args: std.Vec<str>) -> Outcome {
+    let json = wants_flag(args, "--json")
+    let outcome = try {
+        let parsed: DaemonArgs = cli.parse(args)?
+        daemon_outcome(move parsed, json)
+    } catch {
+        cli.Usage { message } => { refuse("daemon", message, json) }
+    }
+    outcome
+}
+
+fn daemon_outcome(move parsed: DaemonArgs, json: bool) -> Outcome {
+    let max_bots = parsed.max_bots.unwrap_or(1u64)
+    if max_bots == 0u64 {
+        return refuse("daemon", "daemon: --max-bots must be at least 1", json)
+    }
+    let socket = parsed.socket.unwrap_or("/tmp/mcbot.sock")
+    if socket == "" {
+        return refuse("daemon", "daemon: --socket must not be empty", json)
+    }
+    let plugin = parsed.render_plugin.unwrap_or("")
+    // The instance manager is real: it holds the slots --max-bots allows and
+    // refuses the first one past the cap. What it cannot do is start a bot,
+    // because the session backend behind a service is not written yet, so the
+    // fleet is released again instead of pretending to serve.
+    let fleet = Fleet.of(max_bots)
+    let capacity = fleet.capacity_of()
+    let index = 0u64
+    while index < capacity {
+        let _ = fleet.admit("slot-${index + 1u64}")
+        index = index + 1u64
+    }
+    let admitted = fleet.count()
+    let first = Service.of(1u64, "slot-1")
+    let start = first.start()
+    let stopped = fleet.shutdown()
+    if json {
+        let report = DaemonReport {
+            ok: false,
+            command: "daemon",
+            status: STATUS_NOT_IMPLEMENTED,
+            exit_code: EXIT_NOT_IMPLEMENTED,
+            message: DAEMON_MISSING,
+            detail: start.message.clone(),
+            socket: socket,
+            max_bots: max_bots,
+            render_plugin: plugin,
+            admitted: admitted,
+            stopped: stopped,
+            service_started: start.started,
+        }
+        let text = std.json.encode(report)
+        Outcome { code: EXIT_NOT_IMPLEMENTED, text: "${text}\n" }
+    } else {
+        Outcome {
+            code: EXIT_NOT_IMPLEMENTED,
+            text: "daemon: $DAEMON_MISSING socket=$socket max-bots=$max_bots render-plugin=$plugin admitted=$admitted stopped=$stopped\n",
+        }
+    }
+}
+
+// ── mcp ─────────────────────────────────────────────────────────────────────
+
+/// What `mcp` reports while no transport exists.
+pub const MCP_MISSING: str = "MCP transport is not implemented"
+
+/// Flags of `mcbot mcp`.
+@derive(cli.Command)
+pub struct McpArgs {
+    pub transport: std.Option<str>,
+    pub port: std.Option<u16>,
+    pub json: bool,
+}
+
+/// Structured answer of `mcbot mcp --json`.
+@derive(std.Json)
+pub struct McpReport {
+    pub ok: bool,
+    pub command: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub message: str,
+    pub transport: str,
+    pub port: u16,
+}
+
+/// `mcbot mcp [--transport stdio|sse] [--port P] [--json]`
+pub fn run_mcp(args: std.Vec<str>) -> Outcome {
+    let json = wants_flag(args, "--json")
+    let outcome = try {
+        let parsed: McpArgs = cli.parse(args)?
+        mcp_outcome(move parsed, json)
+    } catch {
+        cli.Usage { message } => { refuse("mcp", message, json) }
+    }
+    outcome
+}
+
+fn mcp_outcome(move parsed: McpArgs, json: bool) -> Outcome {
+    let transport = parsed.transport.unwrap_or("stdio")
+    if transport != "stdio" && transport != "sse" {
+        return refuse("mcp", "mcp: --transport must be stdio or sse, got '$transport'", json)
+    }
+    let port = parsed.port.unwrap_or(8765u16)
+    if port == 0u16 {
+        return refuse("mcp", "mcp: --port must be between 1 and 65535", json)
+    }
+    if json {
+        let report = McpReport {
+            ok: false,
+            command: "mcp",
+            status: STATUS_NOT_IMPLEMENTED,
+            exit_code: EXIT_NOT_IMPLEMENTED,
+            message: MCP_MISSING,
+            transport: transport,
+            port: port,
+        }
+        let text = std.json.encode(report)
+        Outcome { code: EXIT_NOT_IMPLEMENTED, text: "${text}\n" }
+    } else {
+        Outcome {
+            code: EXIT_NOT_IMPLEMENTED,
+            text: "mcp: $MCP_MISSING transport=$transport port=$port\n",
+        }
+    }
+}
+
+// ── replay ──────────────────────────────────────────────────────────────────
+
+/// What `replay` reports while no trace backend exists.
+pub const REPLAY_MISSING: str = "trace replay backend is not implemented"
+
+/// Flags of `mcbot replay`.
+@derive(cli.Command)
+pub struct ReplayArgs {
+    pub trace: str,
+    pub verify_hash: bool,
+    pub json: bool,
+}
+
+/// Structured answer of `mcbot replay --json`.
+@derive(std.Json)
+pub struct ReplayReport {
+    pub ok: bool,
+    pub command: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub message: str,
+    pub trace: str,
+    pub verify_hash: bool,
+}
+
+/// `mcbot replay --trace PATH [--verify-hash] [--json]`
+pub fn run_replay(args: std.Vec<str>) -> Outcome {
+    let json = wants_flag(args, "--json")
+    let outcome = try {
+        let parsed: ReplayArgs = cli.parse(args)?
+        replay_outcome(move parsed, json)
+    } catch {
+        cli.Usage { message } => { refuse("replay", message, json) }
+    }
+    outcome
+}
+
+fn replay_outcome(move parsed: ReplayArgs, json: bool) -> Outcome {
+    if parsed.trace == "" {
+        return refuse("replay", "replay: --trace must not be empty", json)
+    }
+    if json {
+        let report = ReplayReport {
+            ok: false,
+            command: "replay",
+            status: STATUS_NOT_IMPLEMENTED,
+            exit_code: EXIT_NOT_IMPLEMENTED,
+            message: REPLAY_MISSING,
+            trace: parsed.trace,
+            verify_hash: parsed.verify_hash,
+        }
+        let text = std.json.encode(report)
+        Outcome { code: EXIT_NOT_IMPLEMENTED, text: "${text}\n" }
+    } else {
+        Outcome {
+            code: EXIT_NOT_IMPLEMENTED,
+            text: "replay: $REPLAY_MISSING trace=${parsed.trace} verify-hash=${parsed.verify_hash}\n",
+        }
+    }
+}
+
+// ── diff-test ───────────────────────────────────────────────────────────────
+
+/// What `diff-test` reports while no server-diff backend exists.
+pub const DIFF_TEST_MISSING: str = "server diff backend is not implemented"
+
+/// Flags of `mcbot diff-test`.
+@derive(cli.Command)
+pub struct DiffTestArgs {
+    pub server_a: str,
+    pub server_b: str,
+    pub scenario: str,
+    pub json: bool,
+}
+
+/// Structured answer of `mcbot diff-test --json`.
+@derive(std.Json)
+pub struct DiffTestReport {
+    pub ok: bool,
+    pub command: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub message: str,
+    pub server_a: str,
+    pub server_b: str,
+    pub scenario: str,
+}
+
+/// `mcbot diff-test --server-a HOST --server-b HOST --scenario NAME [--json]`
+pub fn run_diff_test(args: std.Vec<str>) -> Outcome {
+    let json = wants_flag(args, "--json")
+    let outcome = try {
+        let parsed: DiffTestArgs = cli.parse(args)?
+        diff_test_outcome(move parsed, json)
+    } catch {
+        cli.Usage { message } => { refuse("diff-test", message, json) }
+    }
+    outcome
+}
+
+fn diff_test_outcome(move parsed: DiffTestArgs, json: bool) -> Outcome {
+    if parsed.server_a == "" {
+        return refuse("diff-test", "diff-test: --server-a must not be empty", json)
+    }
+    if parsed.server_b == "" {
+        return refuse("diff-test", "diff-test: --server-b must not be empty", json)
+    }
+    if parsed.scenario == "" {
+        return refuse("diff-test", "diff-test: --scenario must not be empty", json)
+    }
+    if json {
+        let report = DiffTestReport {
+            ok: false,
+            command: "diff-test",
+            status: STATUS_NOT_IMPLEMENTED,
+            exit_code: EXIT_NOT_IMPLEMENTED,
+            message: DIFF_TEST_MISSING,
+            server_a: parsed.server_a,
+            server_b: parsed.server_b,
+            scenario: parsed.scenario,
+        }
+        let text = std.json.encode(report)
+        Outcome { code: EXIT_NOT_IMPLEMENTED, text: "${text}\n" }
+    } else {
+        Outcome {
+            code: EXIT_NOT_IMPLEMENTED,
+            text: "diff-test: $DIFF_TEST_MISSING server-a=${parsed.server_a} server-b=${parsed.server_b} scenario=${parsed.scenario}\n",
+        }
+    }
+}
+
+// ── render-selftest ─────────────────────────────────────────────────────────
+
+/// What `render-selftest` reports while the renderer cannot draw yet.
+pub const RENDER_MISSING: str = "render backend is not implemented"
+
+/// Flags of `mcbot render-selftest`.
+@derive(cli.Command)
+pub struct RenderSelftestArgs {
+    pub out: str,
+    pub json: bool,
+}
+
+/// Structured answer of `mcbot render-selftest --json`.
+@derive(std.Json)
+pub struct RenderSelftestReport {
+    pub ok: bool,
+    pub command: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub message: str,
+    pub out: str,
+}
+
+/// `mcbot render-selftest --out PATH [--json]`
+pub fn run_render_selftest(args: std.Vec<str>) -> Outcome {
+    let json = wants_flag(args, "--json")
+    let outcome = try {
+        let parsed: RenderSelftestArgs = cli.parse(args)?
+        render_selftest_outcome(move parsed, json)
+    } catch {
+        cli.Usage { message } => { refuse("render-selftest", message, json) }
+    }
+    outcome
+}
+
+fn render_selftest_outcome(move parsed: RenderSelftestArgs, json: bool) -> Outcome {
+    let out = parsed.out
+    if out == "" {
+        return refuse("render-selftest", "render-selftest: --out must not be empty", json)
+    }
+    if json {
+        let report = RenderSelftestReport {
+            ok: false,
+            command: "render-selftest",
+            status: STATUS_NOT_IMPLEMENTED,
+            exit_code: EXIT_NOT_IMPLEMENTED,
+            message: RENDER_MISSING,
+            out: out,
+        }
+        let text = std.json.encode(report)
+        Outcome { code: EXIT_NOT_IMPLEMENTED, text: "${text}\n" }
+    } else {
+        Outcome {
+            code: EXIT_NOT_IMPLEMENTED,
+            text: "render-selftest: $RENDER_MISSING out=$out\n",
+        }
+    }
+}
+
+// ── the command table ───────────────────────────────────────────────────────
+
+/// Routes one command line to the command that owns it. Nothing here prints or
+/// exits: the exit code and the text come back to the caller, which is what
+/// lets the tests drive every command.
+pub fn run(args: std.Vec<str>) -> Outcome {
+    let command = if args.len() > 0u64 { args[0] } else { "" }
+    if command == "--help" || command == "-h" || command == "help" {
+        return Outcome { code: EXIT_OK, text: usage_text() }
+    }
+    if command == "" {
+        return Outcome { code: EXIT_USAGE, text: usage_text() }
+    }
+    let tail: std.Vec<str> = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
+    if command == "connect" {
+        return run_connect(tail)
+    }
+    if command == "daemon" {
+        return run_daemon(tail)
+    }
+    if command == "mcp" {
+        return run_mcp(tail)
+    }
+    if command == "replay" {
+        return run_replay(tail)
+    }
+    if command == "diff-test" {
+        return run_diff_test(tail)
+    }
+    if command == "render-selftest" {
+        return run_render_selftest(tail)
+    }
+    unknown_command(command, wants_flag(args, "--json"))
+}
+
+/// An unknown command is refused like any other bad command line, and the text
+/// form lists the commands that do exist.
+fn unknown_command(command: str, json: bool) -> Outcome {
+    let message = "error: unknown command '$command'"
+    if json {
+        return refuse(command, message, json)
+    }
+    let help = usage_text()
+    Outcome { code: EXIT_USAGE, text: "${message}\n\n${help}" }
+}
