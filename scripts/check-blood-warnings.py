@@ -9,8 +9,10 @@ Two commands decide it:
 
 Advice is printed but does not fail the gate; warnings and errors do.
 --self-test builds throwaway packages in build/self-test-findings that must be
-rejected (a lint warning, a compile error) plus one that must be accepted, so
-the gate cannot silently become a no-op.
+rejected (a lint warning, a compile error) plus ones that must be accepted, and
+it proves the lint fixture passes `blood check` so the lint case is the lint
+that fails, not a compile error in disguise. Compiler diagnostics may be
+reported as objects or as plain strings; both are surfaced.
 """
 
 from __future__ import annotations
@@ -38,6 +40,21 @@ test "the sample answers" {
 """
 
 LINT_SOURCE = """namespace sample
+
+pub fn main() {
+    let _ = 0u32
+}
+
+pub fn unwired() -> u32 {
+    7u32
+}
+
+test "the unwired helper answers" {
+    assert unwired() == 7u32
+}
+"""
+
+STRING_DIAG_SOURCE = """namespace sample
 
 pub fn swallowed() -> str {
     try {
@@ -72,8 +89,14 @@ def blood_binary() -> pathlib.Path:
 
 def run_blood(cwd: pathlib.Path, *args: str) -> tuple[int, dict[str, object] | None, str]:
     command = [str(blood_binary()), *args]
+    # BLOOD_TOOLCHAIN=local: a gate must report a toolchain problem, never let
+    # the compiler go to the network and install one behind the gate's back.
+    env = dict(os.environ)
+    env["BLOOD_TOOLCHAIN"] = "local"
     try:
-        result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=600, check=False)
+        result = subprocess.run(
+            command, cwd=cwd, capture_output=True, text=True, timeout=600, check=False, env=env
+        )
     except (OSError, subprocess.SubprocessError) as error:
         raise SystemExit(f"blood-warnings: cannot run {' '.join(command)}: {error}") from error
     payload: dict[str, object] | None = None
@@ -103,6 +126,10 @@ def diagnose_check(code: int, payload: dict[str, object] | None, raw: str) -> li
                 if isinstance(span, dict):
                     where = f"{span.get('file', '?')}:{span.get('line', '?')}"
                 problems.append(f"compiler diagnostic: {item.get('message', '?')} ({where})")
+            elif isinstance(item, str) and item.strip():
+                # Rejected code reports plain strings; dropping them would hide
+                # the reason behind a bare "did not report ok".
+                problems.append(f"compiler diagnostic: {' '.join(item.split())}")
     return problems
 
 
@@ -138,11 +165,12 @@ def clean_scratch() -> None:
         shutil.rmtree(SCRATCH)
 
 
-def make_package(name: str, source: str) -> pathlib.Path:
+def make_package(name: str, source: str, entry: str | None = None) -> pathlib.Path:
     package = SCRATCH / name
     (package / "src").mkdir(parents=True, exist_ok=True)
+    entry_field = f'    entry: "{entry}"\n' if entry else ""
     package.joinpath("package.blood").write_text(
-        f'Package {{\n    name: "{name}"\n    version: "0.1.0"\n    src: "src"\n}}\n',
+        f'Package {{\n    name: "{name}"\n    version: "0.1.0"\n    src: "src"\n{entry_field}}}\n',
         encoding="utf-8",
     )
     package.joinpath("src", f"{name}.blood").write_text(source, encoding="utf-8")
@@ -164,11 +192,27 @@ def self_test() -> int:
     if problems:
         failures.append(f"a clean package was rejected by lint: {problems[0]}")
 
-    linting = make_package("sample_lint", LINT_SOURCE)
+    linting = make_package("sample_lint", LINT_SOURCE, entry="sample.main")
+    code, payload, raw = run_blood(linting, "--json", "check")
+    problems = diagnose_check(code, payload, raw)
+    if problems:
+        failures.append(f"the lint fixture is rejected by check, so it never reaches lint: {problems[0]}")
     code, payload, raw = run_blood(linting, "--json", "lint")
     problems, _ = diagnose_lint(code, payload, raw)
-    if not problems:
-        failures.append("a package with a swallowed failure passed lint")
+    warnings = payload.get("warnings") if isinstance(payload, dict) else None
+    if not isinstance(warnings, int) or warnings < 1:
+        failures.append(f"the lint fixture reported no lint warnings (warnings={warnings!r})")
+    if not any(problem.startswith("lint warning:") for problem in problems):
+        failures.append("a package with a tested but unwired export passed lint")
+
+    swallowing = make_package("sample_swallow", STRING_DIAG_SOURCE)
+    code, payload, raw = run_blood(swallowing, "--json", "check")
+    problems = diagnose_check(code, payload, raw)
+    if not any("unreachable_catch_arm" in problem for problem in problems):
+        failures.append(
+            "a rejected check whose diagnostics are strings lost its reason: "
+            + (problems[0] if problems else "no problem reported")
+        )
 
     mismatched = make_package("sample_type", ERROR_SOURCE)
     code, payload, raw = run_blood(mismatched, "--json", "check")

@@ -38,6 +38,8 @@ tests/integration/   跨套件相依方向的煙霧測試
 | `sdk/python` | ffi-thin/include/mcbot.h、mcbot_shm.h | 任何 Blood 原始碼、libmcbot |
 | `tools/codegen` | Python 標準庫 | 其他任何東西 |
 
+閘門會讀取每個 `package.blood` 的 `deps` 清單、workspace 成員清單與實際的 Blood 命名空間引用，因此 `jsonrpc` 僅 `mc_mcp` 可用。`mc_cli` 允許 `ffi-thin` 是刻意設計：`mc_cli` 自行宣告 `ffi` 區塊，接上 `mcbot_*` 加密符號。
+
 ## 核心紅線
 
 - **終端使用者零 Blood 依賴**：透過原生 CLI 執行檔、C ABI、`py3-none-<platform>` PyPI Wheel 與 Docker 映像分發，無須安裝 Blood 工具鏈。

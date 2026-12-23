@@ -38,6 +38,8 @@ Dependencies are one-way and enforced by `scripts/check-dep-matrix.py`:
 | `sdk/python` | ffi-thin/include/mcbot.h, mcbot_shm.h | any Blood source, libmcbot |
 | `tools/codegen` | Python standard library | anything else |
 
+The gate reads each `package.blood` `deps` list, the workspace member list and the Blood namespace references themselves, so `jsonrpc` is reachable from `mc_mcp` only. `mc_cli`'s `ffi-thin` entry is deliberate: `mc_cli` declares the `ffi` block that wires the `mcbot_*` crypto symbols.
+
 ## Key principles
 
 - **Zero Blood dependency for end users**: shipped as native CLI binaries, C ABI libraries, `py3-none-<platform>` Python wheels and Docker images.

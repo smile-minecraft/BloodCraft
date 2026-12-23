@@ -20,6 +20,12 @@ habit from another Blood release, the observation wins.
   `scripts/check-toolchain-lock.py` refuses a missing field, a pin that disagrees
   with `scripts/toolchain.lock`, and an installed compiler that disagrees with
   either.
+- Every probe of the installed compiler runs with `BLOOD_TOOLCHAIN=local`:
+  the Makefile exports it, and `scripts/check-toolchain-lock.py` sets it on
+  the `blood -V` call itself. Without it a mismatched pin makes the compiler
+  print `toolchain <pin> pinned by ./workspace.blood; auto-installing...` on
+  stderr and go to the network for a toolchain. The gate reads only a
+  successful (exit 0) `blood -V` whose stdout starts `blood <semver>`.
 - The compiler keeps one store per workspace root in `./.blood/`. Leave it
   there (gitignored): do not force a shared `--db` between checkouts.
 - `BLOOD_CACHE_DIR`, `BLOOD_CACHE_MAX_GB` and `TMPDIR` are exported by the
@@ -127,6 +133,13 @@ only once, and `read()` does not work on a shared-memory descriptor.
 - `blood lint --dead` flags every unused library function; Phase 0 libraries have
   no entry point that calls everything yet, so the gate runs plain `blood lint`
   and reports `advice` without failing on it.
+- `unwired_export` fires when a package with an `entry` has a `pub fn` that
+  only its tests reach ("public and tested, but no production code reaches
+  it"). A package without an `entry` reports it for nothing, so the lint
+  fixture in `scripts/check-blood-warnings.py --self-test` carries an entry.
+- `blood --json check` reports a rejected program's diagnostics as plain
+  strings, not objects; a gate that only reads `dict` diagnostics drops the
+  reason. Accept both.
 - The rule `empty_catch_swallow` fires on `catch { E { .. } => "" }`. The fix is to
   propagate (`?`) and let the root choose the exit code, which is what
   `mc_cli.main` does; the gate must never be satisfied by silencing the rule.
@@ -158,7 +171,9 @@ run and a CI run cannot diverge:
 - `codegen` / `codegen-check` - generator and freshness
 - `unittest` - `tools/codegen/tests` and `sdk/python/tests`
 - `c-warnings` - `clang -Werror` over ffi-thin (plus `--self-test`)
-- `dep-matrix` - `scripts/check-dep-matrix.py` (plus `--self-test`)
+- `dep-matrix` - `scripts/check-dep-matrix.py` (plus `--self-test`): namespace
+  references (including `jsonrpc`, which only `mc_mcp` may use), every
+  `package.blood` `deps`/libs list, and the workspace member list
 - `blood-check`, `blood-warnings` - `blood check` and the zero-warning gate
   (plus `--self-test`)
 - `blood-test` - the whole workspace's tests

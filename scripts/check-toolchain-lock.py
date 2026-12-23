@@ -16,6 +16,7 @@ import argparse
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
@@ -30,7 +31,9 @@ REQUIRED_KEYS = ("blood_version", "mcbot_abi_version", "mcbot_shm_abi_version", 
 CACHE_VARS = ("BLOOD_CACHE_DIR", "TMPDIR")
 
 PIN_PATTERN = re.compile(r'\btoolchain\s*:\s*"([^"]*)"')
-VERSION_PATTERN = re.compile(r"(\d+\.\d+\.\d+)")
+INSTALLED_PATTERN = re.compile(r"^blood\s+(\d+\.\d+\.\d+)\b", re.MULTILINE)
+PROBE_ENV = {"BLOOD_TOOLCHAIN": "local"}
+SELF_TEST_SCRATCH = ROOT / "build" / "self-test-toolchain"
 GENERATED_ABI_PATTERN = re.compile(r"pub\s+const\s+FRAME_ABI\s*:\s*u32\s*=\s*(\d+)u32")
 
 
@@ -63,7 +66,13 @@ def parse_generated_abi(text: str) -> int | None:
 
 
 def parse_installed(text: str) -> str | None:
-    match = VERSION_PATTERN.search(text)
+    """Read the version from a `blood -V` line, never from a substring of it.
+
+    Only stdout is ever passed here, and the line must start with the binary
+    naming itself and its version. A toolchain notice such as "toolchain 9.9.9
+    pinned by ./workspace.blood; auto-installing..." is not a version report.
+    """
+    match = INSTALLED_PATTERN.search(text)
     return match.group(1) if match else None
 
 
@@ -150,17 +159,41 @@ def audit(
 
 
 def installed_version(binary: pathlib.Path) -> str | None:
+    """Probe the installed compiler without letting it act on the workspace pin.
+
+    BLOOD_TOOLCHAIN=local keeps the probe offline: a mismatched pin must be
+    reported by the gate, never repaired by the compiler reaching out to the
+    network and writing to ~/.blood. A non-zero exit is not a version report,
+    and neither is anything printed on stderr, so only a successful run's
+    stdout is parsed.
+    """
+    env = dict(os.environ)
+    env.update(PROBE_ENV)
     for args in (["-V"], ["--version"]):
         try:
             result = subprocess.run(
-                [str(binary), *args], capture_output=True, text=True, timeout=60, check=False
+                [str(binary), *args],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+                env=env,
             )
         except (OSError, subprocess.SubprocessError):
             continue
-        parsed = parse_installed(result.stdout + result.stderr)
+        if result.returncode != 0:
+            continue
+        parsed = parse_installed(result.stdout)
         if parsed:
             return parsed
     return None
+
+
+def write_fake_binary(directory: pathlib.Path, name: str, body: str) -> pathlib.Path:
+    path = directory / name
+    path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
 
 
 def self_test() -> int:
@@ -213,7 +246,67 @@ def self_test() -> int:
         ("an unset cache variable is rejected", run(env={"TMPDIR": str(ROOT / ".tmp" / "tmp")})),
     ]
 
+    # The probe is tested with fake compilers: the installed version must come
+    # from a successful run's stdout, never from the pin notice a workspace
+    # mismatch prints.
+    scratch = SELF_TEST_SCRATCH
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    scratch.mkdir(parents=True, exist_ok=True)
+
+    probe_cases: list[tuple[str, str, str | None]] = [
+        (
+            "a compiler that only prints the pinned toolchain notice has no installed version",
+            "echo 'toolchain 9.9.9 pinned by ./workspace.blood; auto-installing...' >&2\nexit 1\n",
+            None,
+        ),
+        (
+            "a compiler that reports its version on stdout is read",
+            "echo 'blood 0.0.19 (#fake0000, store vintage #00000000)'\n",
+            "0.0.19",
+        ),
+        (
+            "a compiler that exits non-zero is not believed even with a version on stdout",
+            "echo 'blood 0.0.19 (#fake0000)'\nexit 3\n",
+            None,
+        ),
+        (
+            "a compiler that prints its version on stderr only is not read",
+            "echo 'blood 0.0.19 (#fake0000)' >&2\n",
+            None,
+        ),
+        (
+            "the probe forces BLOOD_TOOLCHAIN=local so a pin mismatch cannot trigger a download",
+            "if [ x${BLOOD_TOOLCHAIN}x != xlocalx ]; then echo 'blood 0.0.20'; exit 0; fi\necho 'blood 0.0.19'\n",
+            "0.0.19",
+        ),
+    ]
+
+    doctored_lock = good_lock.replace("blood_version = 0.0.19", "blood_version = 9.9.9")
+    doctored_workspace = 'Workspace {\n    members: []\n    toolchain: "9.9.9"\n}\n'
+    notice_binary = write_fake_binary(
+        scratch,
+        "fake-pin-notice.sh",
+        "echo 'toolchain 9.9.9 pinned by ./workspace.blood; auto-installing...' >&2\nexit 1\n",
+    )
+    cases.append(
+        (
+            "a pin, a lock and a compiler that only announces the pin are rejected",
+            run(
+                lock_text=doctored_lock,
+                workspace_text=doctored_workspace,
+                installed_version=installed_version(notice_binary),
+            ),
+        )
+    )
+
     failures = 0
+    for label, body, expected in probe_cases:
+        observed = installed_version(write_fake_binary(scratch, f"fake-{len(cases)}-{expected}.sh", body))
+        if observed != expected:
+            print(f"  selftest FAIL: {label} -> probed {observed!r}, expected {expected!r}")
+            failures += 1
+
     for label, problems in cases:
         expected_clean = label == "a matching pin passes"
         if expected_clean and problems:
@@ -222,10 +315,12 @@ def self_test() -> int:
         elif not expected_clean and not problems:
             print(f"  selftest FAIL: {label} was accepted")
             failures += 1
+    shutil.rmtree(scratch, ignore_errors=True)
     if failures:
         print(f"toolchain-lock: {failures} self-test case(s) failed")
         return 1
-    print(f"toolchain-lock: self-test ok ({len(cases)} cases)")
+    total = len(cases) + len(probe_cases)
+    print(f"toolchain-lock: self-test ok ({total} cases)")
     return 0
 
 
@@ -252,7 +347,8 @@ def main(argv: list[str] | None = None) -> int:
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 1
-    print("toolchain-lock: pinned toolchain 0.0.19 and ABI revisions match")
+    locked = parse_lock(LOCK_PATH.read_text(encoding="utf-8")).get("blood_version", "the pinned version")
+    print(f"toolchain-lock: pinned toolchain {locked} and ABI revisions match")
     return 0
 
 

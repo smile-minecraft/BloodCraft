@@ -12,7 +12,7 @@
 #   make blood-test      run the Blood tests of every workspace member
 #   make build           build build/bin/mcbot
 #   make smoke           run the built binary's --version and --self-check
-#   make clean           drop build outputs, scratch space and the local cache
+#   make clean           drop build outputs, scratch space, the store and native/ archives
 
 SHELL := /bin/sh
 
@@ -30,8 +30,11 @@ export TMPDIR := $(ROOT)/.tmp/tmp
 export PYTHONPATH := $(ROOT)/tools/codegen:$(ROOT)/sdk/python/src
 export PYTHONDONTWRITEBYTECODE := 1
 
-# The gate scripts read the same toolchain the recipes use.
+# The gate scripts read the same toolchain the recipes use. BLOOD_TOOLCHAIN
+# is forced to local everywhere: a mismatched pin must fail the gate, never
+# send the compiler to the network to auto-install a toolchain into ~/.blood.
 export BLOOD PYTHON CC
+export BLOOD_TOOLCHAIN := local
 
 BUILD := $(ROOT)/build
 BIN := $(BUILD)/bin
@@ -45,7 +48,7 @@ MCBOT_CFLAGS ?= -Wall -Wextra -Werror -fPIC -mmacosx-version-min=$(MACOSX_DEPLOY
 else
 MCBOT_CFLAGS ?= -Wall -Wextra -Werror -fPIC
 endif
-export MCBOT_CFLAGS MACOSX_DEPLOYMENT_TARGET
+export CFLAGS MCBOT_CFLAGS MACOSX_DEPLOYMENT_TARGET
 
 .PHONY: all verify dirs toolchain ffi-thin-lib codegen codegen-check unittest \
         c-warnings dep-matrix blood-check blood-warnings blood-test build smoke \
@@ -129,9 +132,9 @@ smoke: build
 	@$(MCBOT) --self-check
 
 # --- incrementality ---------------------------------------------------------
-incremental:
+incremental: ffi-thin-lib
 	@$(PYTHON) scripts/check-incremental.py
 
 clean:
-	@rm -rf $(BUILD) $(ROOT)/.tmp
-	@printf 'clean: removed build outputs and the local scratch/cache space\n'
+	@rm -rf $(BUILD) $(ROOT)/.tmp $(ROOT)/.blood $(ROOT)/packages/*/native
+	@printf 'clean: removed build, .tmp, .blood and packages/*/native\n'

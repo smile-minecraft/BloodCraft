@@ -20,9 +20,10 @@ Every module below may use exactly what its row allows, and nothing else:
   tools/codegen       the Python standard library only
 
 The scan looks at real reference syntax, not at directory names: Blood
-namespace references, C #includes, manifest libs/c_sources and Python import
-statements. The ffi rule also proves every symbol a Blood package binds exists
-in ffi-thin's headers, so the two sides cannot drift.
+namespace references (including `jsonrpc`, which only `mc_mcp` may use), C
+#includes, manifest `deps`/libs/c_sources, the workspace manifest's member list
+and Python import statements. The ffi rule also proves every symbol a Blood
+package binds exists in ffi-thin's headers, so the two sides cannot drift.
 
 --self-test builds a throwaway tree in build/self-test-matrix and proves that
 each forbidden direction is rejected while the allowed tree passes.
@@ -49,7 +50,9 @@ NAMESPACE_OWNER = {
     "mc_cli": "packages/mc_cli",
 }
 
-NAMESPACE_PATTERN = re.compile(r"(?<![\w.])(mc_proto|mc_core|mc_mcp|mc_render|mc_cli|verify|std)\s*\.")
+NAMESPACE_PATTERN = re.compile(
+    r"(?<![\w.])(mc_proto|mc_core|mc_mcp|mc_render|mc_cli|jsonrpc|verify|std)\s*\."
+)
 BLOOD_SERVICE_SYMBOL = re.compile(r'=\s*"(mcbot_[a-z0-9_]+)"')
 C_QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
 PY_IMPORT = re.compile(
@@ -58,6 +61,9 @@ PY_IMPORT = re.compile(
 )
 HEADER_MENTION = re.compile(r"([A-Za-z0-9_./-]+\.h)\b")
 MANIFEST_LIST = re.compile(r"(libs|lib_dirs|c_sources|include_dirs)\s*:\s*\[([^\]]*)\]")
+MANIFEST_DEPS = re.compile(r"deps\s*:\s*\[([^\]]*)\]", re.DOTALL)
+MANIFEST_DEP_NAME = re.compile(r'Dep\s*\{[^}]*name\s*:\s*"([^"]+)"[^}]*\}')
+MANIFEST_MEMBERS = re.compile(r"members\s*:\s*\[([^\]]*)\]", re.DOTALL)
 HEADER_DECLARATION = re.compile(r"\b(mcbot_[a-z0-9_]+)\s*\(")
 
 PY_MODULE_OWNER = {
@@ -86,7 +92,7 @@ def violation(module: str, message: str) -> Violation:
 
 
 def module_table() -> dict[str, dict[str, object]]:
-    common = {"namespaces": set(), "paths": set(), "python": set(), "libs": set()}
+    common = {"namespaces": set(), "paths": set(), "python": set(), "libs": set(), "deps": set()}
     return {
         "ffi-thin": {**common, "root": "ffi-thin"},
         "packages/mc_proto": {**common, "root": "packages/mc_proto", "namespaces": {"std", "verify"}},
@@ -96,20 +102,33 @@ def module_table() -> dict[str, dict[str, object]]:
             "namespaces": {"mc_proto", "std"},
             "paths": {"ffi-thin"},
             "libs": {"mcbot"},
+            "deps": {"mc_proto"},
         },
-        "packages/mc_mcp": {**common, "root": "packages/mc_mcp", "namespaces": {"mc_core", "std", "jsonrpc"}},
-        "packages/mc_render": {**common, "root": "packages/mc_render", "namespaces": {"mc_core", "std"}},
+        "packages/mc_mcp": {
+            **common,
+            "root": "packages/mc_mcp",
+            "namespaces": {"mc_core", "std", "jsonrpc"},
+            "deps": {"mc_core"},
+        },
+        "packages/mc_render": {
+            **common,
+            "root": "packages/mc_render",
+            "namespaces": {"mc_core", "std"},
+            "deps": {"mc_core"},
+        },
         "packages/mc_cli": {
             **common,
             "root": "packages/mc_cli",
             "namespaces": {"mc_core", "mc_mcp", "mc_render", "std"},
             "paths": {"ffi-thin"},
             "libs": {"mcbot"},
+            "deps": {"mc_core", "mc_mcp", "mc_render"},
         },
         "tests/integration": {
             **common,
             "root": "tests/integration",
             "namespaces": {"mc_proto", "mc_core", "mc_mcp", "mc_render", "std"},
+            "deps": {"mc_proto", "mc_core", "mc_mcp", "mc_render"},
         },
         "sdk/python": {
             **common,
@@ -163,6 +182,7 @@ def scan(root: pathlib.Path, modules: dict[str, dict[str, object]] | None = None
         allowed_libs = set(spec.get("libs") or ())
         allowed_python = set(spec.get("python") or ())
         allowed_headers = set(spec.get("allowed_headers") or ())
+        allowed_deps = set(spec.get("deps") or ())
 
         own_headers = {
             header.name for header in files_under(module_root) if header.suffix in {".h", ".hpp"}
@@ -252,6 +272,16 @@ def scan(root: pathlib.Path, modules: dict[str, dict[str, object]] | None = None
                             )
 
             if path.name == "package.blood":
+                for block in MANIFEST_DEPS.findall(text):
+                    for dep in MANIFEST_DEP_NAME.findall(block):
+                        if dep in allowed_deps:
+                            continue
+                        findings.append(
+                            violation(
+                                name,
+                                f"{rel}: declares dep {dep}, which the matrix does not allow here",
+                            )
+                        )
                 for key, block in MANIFEST_LIST.findall(text):
                     values = re.findall(r'"([^"]*)"', block)
                     for value in values:
@@ -276,7 +306,35 @@ def scan(root: pathlib.Path, modules: dict[str, dict[str, object]] | None = None
                         if "ffi-thin" in value and "ffi-thin" not in allowed_paths:
                             findings.append(violation(name, f"{rel}: {key} entry {value} reaches ffi-thin"))
 
+    findings.extend(workspace_findings(root, table))
     return sorted(findings, key=lambda item: (item.module, item.message))
+
+
+def workspace_findings(root: pathlib.Path, table: dict[str, dict[str, object]]) -> list[Violation]:
+    """Cover workspace.blood too: every member must have a row in the matrix.
+
+    A member without a row would be scanned by nothing, so the workspace
+    manifest itself is part of the gate.
+    """
+    path = root / "workspace.blood"
+    if not path.is_file():
+        return []
+    text = strip_comments(path.read_text(encoding="utf-8"), "blood")
+    known = {str(spec["root"]) for spec in table.values()}
+    findings: list[Violation] = []
+    members = [
+        member for block in MANIFEST_MEMBERS.findall(text) for member in re.findall(r'"([^"]*)"', block)
+    ]
+    for member in members:
+        if member in known:
+            continue
+        findings.append(
+            violation(
+                "workspace.blood",
+                f"lists member {member}, which no row of the dependency matrix covers",
+            )
+        )
+    return findings
 
 
 def write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
@@ -310,6 +368,14 @@ def base_tree() -> dict[str, str]:
         "packages/mc_render/src/mc_render.blood": "namespace mc_render\n\npub fn label() -> str {\n    \"hello\"\n}\n",
         "packages/mc_cli/package.blood": 'Package {\n    name: "mc_cli"\n    version: "0.1.0"\n    src: "src"\n}\n',
         "packages/mc_cli/src/mc_cli.blood": "namespace mc_cli\n\npub fn main() {\n    let text = mc_mcp.core()\n    let _rendered = mc_render.label()\n}\n",
+        "tests/integration/package.blood": (
+            'Package {\n    name: "mc_integration"\n    version: "0.1.0"\n    src: "src"\n'
+            "    deps: [\n"
+            '        Dep { name: "mc_proto" }\n'
+            '        Dep { name: "mc_core", allow_ffi: true }\n'
+            "    ]\n"
+            "}\n"
+        ),
         "tests/integration/src/mc_integration.blood": "namespace mc_integration\n\npub fn smoke() -> u32 {\n    mc_proto.abi()\n}\n",
         "sdk/python/src/mcbot_sdk/__init__.py": (
             '"""Phase 0 SDK skeleton: the ABI contract only."""\n\n'
@@ -373,6 +439,45 @@ def self_test() -> int:
         "mc_render cannot reach mc_mcp",
         {"packages/mc_render/src/leak.blood": "namespace mc_render\n\npub fn leak() -> str {\n    mc_mcp.core()\n}\n"},
         "references mc_mcp.*",
+    )
+    expect(
+        "mc_render cannot depend on mc_mcp",
+        {
+            "packages/mc_render/package.blood": (
+                'Package {\n    name: "mc_render"\n    version: "0.1.0"\n    src: "src"\n'
+                '    deps: [Dep { name: "mc_mcp" }]\n}\n'
+            )
+        },
+        "declares dep mc_mcp",
+    )
+    expect(
+        "mc_core cannot reach jsonrpc",
+        {
+            "packages/mc_core/src/leak.blood": (
+                "namespace mc_core\n\npub fn leak() -> str {\n    jsonrpc.envelope()\n}\n"
+            )
+        },
+        "references jsonrpc.*",
+    )
+    expect(
+        "tests/integration cannot depend on mc_cli",
+        {
+            "tests/integration/package.blood": (
+                'Package {\n    name: "mc_integration"\n    version: "0.1.0"\n    src: "src"\n'
+                '    deps: [Dep { name: "mc_cli" }]\n}\n'
+            )
+        },
+        "declares dep mc_cli",
+    )
+    expect(
+        "a workspace member without a matrix row is rejected",
+        {
+            "workspace.blood": (
+                'Workspace {\n    members: ["packages/mc_proto", "packages/mc_ghost"]\n'
+                '    toolchain: "0.0.19"\n}\n'
+            )
+        },
+        "no row of the dependency matrix",
     )
     expect(
         "mc_cli cannot import the SDK",
