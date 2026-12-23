@@ -1,0 +1,459 @@
+namespace particles
+
+// --- helpers ----------------------------------------------------------------
+
+fn pt_abs(v: f32) -> f32 {
+    if v < 0.0f32 {
+        0.0f32 - v
+    } else {
+        v
+    }
+}
+
+fn pt_push_simple(mut buf: ParticleBuffer, x: f32, y: f32, z: f32, kind: u16, tick: u32) -> u64 {
+    let p = Particle {
+        x: x, y: y, z: z, vx: 0.0f32, vy: 0.0f32, vz: 0.0f32,
+        kind: kind, ttl_ticks: 0u16, source: SOURCE_UNKNOWN, born_tick: 0u32,
+    }
+    push_particle(mut buf, p, tick)
+}
+
+fn pt_push_moving(mut buf: ParticleBuffer, x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, kind: u16, tick: u32) -> u64 {
+    let p = Particle {
+        x: x, y: y, z: z, vx: vx, vy: vy, vz: vz,
+        kind: kind, ttl_ticks: 0u16, source: SOURCE_UNKNOWN, born_tick: 0u32,
+    }
+    push_particle(mut buf, p, tick)
+}
+
+/// Counts clusters whose kind and label match.
+fn pt_cluster_count_of(c: Clusterer, kind: u16) -> u64 {
+    let n = 0u64
+    let total = c.cluster_count()
+    let i = 0u64
+    while i < total {
+        let cl = c.cluster_at(i) ?? ParticleCluster.empty()
+        if cl.kind == kind {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+fn pt_find_cluster(c: Clusterer, kind: u16) -> ParticleCluster {
+    let total = c.cluster_count()
+    let i = 0u64
+    while i < total {
+        let cl = c.cluster_at(i) ?? ParticleCluster.empty()
+        if cl.kind == kind {
+            return cl
+        }
+        i = i + 1u64
+    }
+    ParticleCluster.empty()
+}
+
+/// Fills the ring buffer with 4096 benchmark particles: 16 spatial patches of
+/// 256 particles, each patch one kind, jittered inside roughly three blocks.
+fn pt_fill_full_buffer(mut buf: ParticleBuffer, tick: u32) {
+    let n = 0u64
+    while n < PARTICLE_CAPACITY {
+        let patch = n / 256u64
+        let inner = n % 256u64
+        let px = (patch % 4u64).to_f32() * 12.0f32
+        let py = ((patch / 4u64) % 4u64).to_f32() * 10.0f32 + 64.0f32
+        let cx = px + 0.5f32
+        let cz = 0.5f32
+        let h = mix64(n + 0x1000u64)
+        let ox = unit_signed(h) * 1.1f32
+        let oz = unit_signed(h >> 24u64) * 1.1f32
+        let k = patch % 4u64
+        let kind = if k == 0u64 {
+            KIND_FLAME
+        } else if k == 1u64 {
+            KIND_REDSTONE
+        } else if k == 2u64 {
+            KIND_EFFECT
+        } else {
+            KIND_TRAIL
+        }
+        let p = Particle {
+            x: cx + ox,
+            y: py + (inner % 16u64).to_f32() * 0.2f32,
+            z: cz + oz,
+            vx: 0.0f32, vy: 0.02f32, vz: 0.0f32,
+            kind: kind, ttl_ticks: 60u16, source: SOURCE_UNKNOWN, born_tick: tick,
+        }
+        push_particle(mut buf, p, tick)
+        n = n + 1u64
+    }
+}
+
+// --- ring buffer ------------------------------------------------------------
+
+test "particle ring buffer keeps SoA fields and wraps at 4096" {
+    let buf = ParticleBuffer.new()
+    assert buf.len() == 0u64
+    assert ParticleBuffer.capacity() == 4096u64
+    let i = 0u64
+    while i < 4096u64 {
+        let slot = pt_push_moving(mut buf, i.to_f32(), 64.0f32, -1.0f32, 0.5f32, -0.25f32, 0.125f32, KIND_EFFECT, 5u32)
+        assert slot == i
+        i = i + 1u64
+    }
+    assert buf.len() == 4096u64
+    assert buf.pushed() == 4096u64
+    assert buf.overwritten() == 0u64
+    assert alive_count(buf, 5u32) == 4096u64
+    let p = particle_at_slot(buf, 4095u64) ?? particle_at(0.0f32, 0.0f32, 0.0f32, KIND_UNKNOWN)
+    assert p.x == 4095.0f32
+    assert p.vx == 0.5f32
+    assert p.vy == -0.25f32
+    assert p.vz == 0.125f32
+    assert p.kind == KIND_EFFECT
+    assert p.ttl_ticks == default_ttl(KIND_EFFECT)
+    assert p.born_tick == 5u32
+    assert particle_at_slot(buf, 4096u64).is_none()
+
+    // The 4097th push wraps onto slot 0 and overwrites the oldest particle.
+    let slot = pt_push_simple(mut buf, 9000.0f32, 64.0f32, 0.0f32, KIND_SMOKE, 6u32)
+    assert slot == 0u64
+    assert buf.len() == 4096u64
+    assert buf.pushed() == 4097u64
+    assert buf.overwritten() == 1u64
+    assert buf.write_cursor() == 4097u64
+    let gone = particle_at_slot(buf, 0u64) ?? particle_at(0.0f32, 0.0f32, 0.0f32, KIND_UNKNOWN)
+    assert gone.x == 9000.0f32
+    assert gone.kind == KIND_SMOKE
+    assert gone.born_tick == 6u32
+}
+
+test "particle ttl expires slots without clearing the ring" {
+    let buf = ParticleBuffer.new()
+    let p = Particle {
+        x: 1.0f32, y: 2.0f32, z: 3.0f32, vx: 0.0f32, vy: 0.0f32, vz: 0.0f32,
+        kind: KIND_CRIT, ttl_ticks: 3u16, source: SOURCE_ENTITY_EVENT, born_tick: 0u32,
+    }
+    let slot = push_particle(mut buf, p, 10u32)
+    assert slot == 0u64
+    assert particle_alive(buf, 0u64, 10u32)
+    assert particle_alive(buf, 0u64, 12u32)
+    assert !particle_alive(buf, 0u64, 13u32)
+    assert !particle_alive(buf, 0u64, 9u32)
+    assert alive_count(buf, 13u32) == 0u64
+    assert particle_at_slot(buf, 0u64).is_some()
+    buf.clear()
+    assert buf.len() == 0u64
+    assert particle_at_slot(buf, 0u64).is_none()
+    assert alive_count(buf, 10u32) == 0u64
+    // A cleared slot pushes as a fresh fill, not an overwrite.
+    pt_push_simple(mut buf, 0.0f32, 0.0f32, 0.0f32, KIND_FLAME, 1u32)
+    assert buf.len() == 1u64
+    assert buf.overwritten() == 0u64
+    assert buf.pushed() == 1u64
+}
+
+test "particle kind and label tables are wired" {
+    assert kind_name(KIND_FLAME) == "flame"
+    assert kind_name(KIND_WATER_SPLASH) == "water_splash"
+    assert kind_name(KIND_BLOCK_DEBRIS) == "block_debris"
+    assert kind_name(999u16) == "unknown"
+    assert label_name(label_of_kind(KIND_CRIT)) == "crit_burst"
+    assert label_name(label_of_kind(KIND_EFFECT)) == "potion_cloud"
+    assert label_name(label_of_kind(KIND_WATER_SPLASH)) == "fishing_splash"
+    assert label_name(label_of_kind(KIND_TRAIL)) == "trail"
+    assert label_of_kind(KIND_CAMPFIRE_SMOKE) == LABEL_CAMPFIRE_SMOKE
+    assert label_of_kind(KIND_SOUL_SMOKE) == LABEL_SOUL_FIRE
+    assert label_of_kind(KIND_PORTAL) == LABEL_PORTAL_SWIRL
+    assert label_of_kind(KIND_REDSTONE) == LABEL_REDSTONE_DUST
+    assert label_of_kind(KIND_DRIPPING_WATER) == LABEL_WATER_DRIP
+    assert label_of_kind(KIND_DRIPPING_LAVA) == LABEL_LAVA_DRIP
+    assert label_of_kind(KIND_BLOCK_DEBRIS) == LABEL_DEBRIS_BURST
+    assert label_of_kind(KIND_UNKNOWN) == LABEL_UNKNOWN
+    assert label_weight(LABEL_CRIT_BURST) > label_weight(LABEL_SMOKE)
+}
+
+// --- clustering -------------------------------------------------------------
+
+test "cluster merges same-kind adjacent cells and splits kinds and gaps" {
+    let buf = ParticleBuffer.new()
+    pt_push_moving(mut buf, 1.5f32, 0.5f32, 0.5f32, 0.1f32, 0.0f32, 0.0f32, KIND_FLAME, 1u32)
+    pt_push_moving(mut buf, 2.5f32, 0.5f32, 0.5f32, 0.3f32, 0.2f32, 0.0f32, KIND_FLAME, 1u32)
+    pt_push_simple(mut buf, 2.5f32, 0.5f32, 0.5f32, KIND_SMOKE, 1u32)
+    pt_push_simple(mut buf, 20.5f32, 0.5f32, 0.5f32, KIND_FLAME, 1u32)
+
+    let c = Clusterer.new()
+    let n = cluster_tick(mut c, buf, 1u32)
+    assert n == 3u64
+    assert c.cluster_count() == 3u64
+    assert pt_cluster_count_of(c, KIND_FLAME) == 2u64
+    assert pt_cluster_count_of(c, KIND_SMOKE) == 1u64
+
+    let merged = pt_find_cluster(c, KIND_FLAME)
+    // pt_find_cluster returns the first flame cluster; the merged pair can be
+    // either slot, so locate the count-2 one explicitly.
+    let pair = ParticleCluster.empty()
+    let single = ParticleCluster.empty()
+    let found_pair = false
+    let found_single = false
+    let i = 0u64
+    while i < 3u64 {
+        let cl = c.cluster_at(i) ?? ParticleCluster.empty()
+        if cl.kind == KIND_FLAME && cl.count == 2u32 {
+            pair = cl
+            found_pair = true
+        }
+        if cl.kind == KIND_FLAME && cl.count == 1u32 {
+            single = cl
+            found_single = true
+        }
+        i = i + 1u64
+    }
+    assert found_pair
+    assert found_single
+    assert merged.count > 0u32
+    assert pt_abs(pair.centroid_x - 2.0f32) < 0.0001f32
+    assert pt_abs(pair.centroid_y - 0.5f32) < 0.0001f32
+    assert pt_abs(pair.centroid_z - 0.5f32) < 0.0001f32
+    assert pt_abs(pair.avg_vx - 0.2f32) < 0.0001f32
+    assert pt_abs(pair.avg_vy - 0.1f32) < 0.0001f32
+    assert pt_abs(pair.avg_vz - 0.0f32) < 0.0001f32
+    assert pt_abs(pair.radius - 0.5f32) < 0.0001f32
+    assert pair.label == LABEL_TORCH_FLAME
+    assert pair.duration_ticks == 1u32
+    assert pair.score > 0.0f32
+    assert pt_abs(single.centroid_x - 20.5f32) < 0.0001f32
+    assert pt_abs(single.radius - 0.0f32) < 0.0001f32
+}
+
+test "cluster ignores dead particles and reports radius from centroid" {
+    let buf = ParticleBuffer.new()
+    pt_push_simple(mut buf, 0.5f32, 0.5f32, 0.5f32, KIND_EFFECT, 1u32)
+    pt_push_simple(mut buf, 2.5f32, 0.5f32, 0.5f32, KIND_EFFECT, 1u32)
+    let c = Clusterer.new()
+    assert cluster_tick(mut c, buf, 1u32) == 1u64
+    let cl = pt_find_cluster(c, KIND_EFFECT)
+    assert cl.count == 2u32
+    assert pt_abs(cl.centroid_x - 1.5f32) < 0.0001f32
+    assert pt_abs(cl.radius - 1.0f32) < 0.0001f32
+    assert cl.label == LABEL_POTION_CLOUD
+    // KIND_EFFECT lives 30 ticks, so at tick 31 nothing is alive to cluster.
+    assert cluster_tick(mut c, buf, 31u32) == 0u64
+    assert c.cluster_count() == 0u64
+}
+
+test "cluster duration grows on consecutive ticks and resets on a gap" {
+    let buf = ParticleBuffer.new()
+    let c = Clusterer.new()
+    let tick = 1u32
+    while tick <= 3u32 {
+        pt_push_simple(mut buf, 1.5f32, 64.5f32, 1.5f32, KIND_CAMPFIRE_SMOKE, tick)
+        assert cluster_tick(mut c, buf, tick) == 1u64
+        let cl = pt_find_cluster(c, KIND_CAMPFIRE_SMOKE)
+        assert cl.duration_ticks == tick
+        assert cl.count == tick
+        tick = tick + 1u32
+    }
+    // A tick gap breaks persistence: the same place with a new particle
+    // starts a fresh duration of 1.
+    pt_push_simple(mut buf, 1.5f32, 64.5f32, 1.5f32, KIND_CAMPFIRE_SMOKE, 6u32)
+    assert cluster_tick(mut c, buf, 6u32) == 1u64
+    let cl = pt_find_cluster(c, KIND_CAMPFIRE_SMOKE)
+    assert cl.duration_ticks == 1u32
+    // Score rises with persistence: same label, same count, longer duration.
+    let fresh_score = cluster_score(cl.label, cl.count, 1u32)
+    let persisted_score = cluster_score(cl.label, cl.count, 9u32)
+    assert persisted_score > fresh_score
+}
+
+test "cluster duration follows a slowly drifting cluster across cells" {
+    let buf = ParticleBuffer.new()
+    let c = Clusterer.new()
+    let tick = 1u32
+    let x = 0.5f32
+    while tick <= 4u32 {
+        pt_push_simple(mut buf, x, 64.5f32, 0.5f32, KIND_PORTAL, tick)
+        assert cluster_tick(mut c, buf, tick) == 1u64
+        let cl = pt_find_cluster(c, KIND_PORTAL)
+        assert cl.duration_ticks == tick
+        x = x + 0.8f32
+        tick = tick + 1u32
+    }
+}
+
+test "clusterer cell size is configurable and clamped" {
+    let c = Clusterer.new()
+    assert c.cell_size() == DEFAULT_CELL_SIZE
+    c.set_cell_size(0.01f32)
+    assert c.cell_size() == 0.25f32
+    c.set_cell_size(999.0f32)
+    assert c.cell_size() == 64.0f32
+    c.set_cell_size(4.0f32)
+    assert c.cell_size() == 4.0f32
+    // With 4-block cells these two particles share a cell and merge.
+    let buf = ParticleBuffer.new()
+    pt_push_simple(mut buf, 0.5f32, 0.5f32, 0.5f32, KIND_TRAIL, 1u32)
+    pt_push_simple(mut buf, 3.5f32, 0.5f32, 0.5f32, KIND_TRAIL, 1u32)
+    assert cluster_tick(mut c, buf, 1u32) == 1u64
+    assert pt_find_cluster(c, KIND_TRAIL).count == 2u32
+}
+
+// --- top-K ------------------------------------------------------------------
+
+test "top_k projects the highest scoring clusters in order" {
+    let buf = ParticleBuffer.new()
+    // crit: 10 * 2.0 = 20, effect: 8 * 1.7 = 13.6, smoke: 20 * 0.5 = 10,
+    // trail: 5 * 1.2 = 6. Each cluster sits far from the others.
+    let i = 0u64
+    while i < 10u64 {
+        pt_push_simple(mut buf, 0.5f32 + (i % 2u64).to_f32(), 0.5f32, 0.5f32, KIND_CRIT, 1u32)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < 8u64 {
+        pt_push_simple(mut buf, 100.5f32 + (i % 2u64).to_f32(), 0.5f32, 0.5f32, KIND_EFFECT, 1u32)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < 20u64 {
+        pt_push_simple(mut buf, 200.5f32 + (i % 2u64).to_f32(), 0.5f32, 0.5f32, KIND_SMOKE, 1u32)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < 5u64 {
+        pt_push_simple(mut buf, 300.5f32 + (i % 2u64).to_f32(), 0.5f32, 0.5f32, KIND_TRAIL, 1u32)
+        i = i + 1u64
+    }
+    let c = Clusterer.new()
+    assert cluster_tick(mut c, buf, 1u32) == 4u64
+
+    let out: [ParticleCluster; 16] = [ParticleCluster.empty(); 16]
+    let n = top_k(mut c, 2u64, mut out)
+    assert n == 2u64
+    assert out[0].label == LABEL_CRIT_BURST
+    assert out[1].label == LABEL_POTION_CLOUD
+    assert out[0].score > out[1].score
+    assert out[0].count == 10u32
+    assert out[1].count == 8u32
+
+    // Asking for more than the cluster count yields every cluster, ranked.
+    let all: [ParticleCluster; 16] = [ParticleCluster.empty(); 16]
+    let n2 = top_k(mut c, 10u64, mut all)
+    assert n2 == 4u64
+    assert all[0].label == LABEL_CRIT_BURST
+    assert all[1].label == LABEL_POTION_CLOUD
+    assert all[2].label == LABEL_SMOKE
+    assert all[3].label == LABEL_TRAIL
+    assert all[0].score > all[1].score
+    assert all[1].score > all[2].score
+    assert all[2].score > all[3].score
+
+    // The output slice length caps the projection, and repeat calls are stable.
+    let small: [ParticleCluster; 3] = [ParticleCluster.empty(); 3]
+    assert top_k(mut c, 16u64, mut small) == 3u64
+    assert small[0].label == LABEL_CRIT_BURST
+    assert small[2].label == LABEL_SMOKE
+    let again: [ParticleCluster; 3] = [ParticleCluster.empty(); 3]
+    assert top_k(mut c, 16u64, mut again) == 3u64
+    assert again[0].label == small[0].label
+    assert again[2].label == small[2].label
+    assert top_k(mut c, 0u64, mut small) == 0u64
+}
+
+// --- hot path budget and timing ---------------------------------------------
+
+test "cluster_tick and top_k allocate nothing on the hot path" {
+    let buf = ParticleBuffer.new()
+    pt_fill_full_buffer(mut buf, 1u32)
+    let c = Clusterer.new()
+    let out: [ParticleCluster; 16] = [ParticleCluster.empty(); 16]
+    // Warm up so any one-time initialization happens before the counters.
+    let _w = cluster_tick(mut c, buf, 1u32)
+    let _t = top_k(mut c, 8u64, mut out)
+    let before = std.perf.heap_allocs()
+    let k = 0u64
+    while k < 8u64 {
+        let n = cluster_tick(mut c, buf, 1u32 + (k % 4u64).to_u32())
+        assert n > 0u64
+        let m = top_k(mut c, 8u64, mut out)
+        assert m == 8u64
+        k = k + 1u64
+    }
+    let after = std.perf.heap_allocs()
+    assert after == before
+}
+
+/// Budgeted hot-path wrapper: cluster ticks plus Top-K projections must
+/// complete without one heap allocation or buffer copy, or the runtime traps.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn pt_budgeted_hot_path(mut c: Clusterer, buf: ParticleBuffer, mut out: [ParticleCluster]) -> u64 {
+    let k = 0u64
+    let last = 0u64
+    while k < 5u64 {
+        last = cluster_tick(mut c, buf, 1u32 + (k % 4u64).to_u32())
+        top_k(mut c, 16u64, mut out)
+        k = k + 1u64
+    }
+    last
+}
+
+// The acceptance budget (median < 0.3 ms for a full 4096-particle buffer) is
+// measured in release by bench_cluster_full_buffer (blood bench -k cluster).
+// The dev test profile is unoptimised, so this test records the numbers with
+// dbg and only asserts a loose dev-mode ceiling plus the zero-allocation and
+// zero-copy budget above.
+test "full buffer clustering measurements are reported and bounded" {
+    let buf = ParticleBuffer.new()
+    pt_fill_full_buffer(mut buf, 1u32)
+    let c = Clusterer.new()
+    let out: [ParticleCluster; 16] = [ParticleCluster.empty(); 16]
+
+    // One budgeted pass proves the hot path allocates and copies nothing.
+    assert pt_budgeted_hot_path(mut c, buf, mut out) == 16u64
+
+    let allocs_before = std.perf.heap_allocs()
+    let copies_before = std.perf.buffer_copies()
+    let w = 0u64
+    while w < 4u64 {
+        cluster_tick(mut c, buf, 1u32 + (w % 4u64).to_u32())
+        top_k(mut c, 16u64, mut out)
+        w = w + 1u64
+    }
+    assert std.perf.heap_allocs() == allocs_before
+    assert std.perf.buffer_copies() == copies_before
+
+    let samples: [u64; 21] = [0u64; 21]
+    let k = 0u64
+    while k < 21u64 {
+        let tick = 1u32 + (k % 4u64).to_u32()
+        let t0 = std.perf.now_ns()
+        let n = cluster_tick(mut c, buf, tick)
+        let t1 = std.perf.now_ns()
+        assert n == 16u64
+        samples[k] = t1 - t0
+        k = k + 1u64
+    }
+
+    // Insertion sort for the median and minimum.
+    let i = 1u64
+    while i < 21u64 {
+        let key = samples[i]
+        let j = i
+        while j > 0u64 && samples[j - 1u64] > key {
+            samples[j] = samples[j - 1u64]
+            j = j - 1u64
+        }
+        samples[j] = key
+        i = i + 1u64
+    }
+    let median_ns = samples[10]
+    let min_ns = samples[0]
+    dbg(median_ns)
+    dbg(min_ns)
+    assert median_ns < 5000000u64
+    assert min_ns < 5000000u64
+    assert c.cluster_count() == 16u64
+    assert top_k(mut c, 16u64, mut out) == 16u64
+    assert out[0].score >= out[15].score
+}

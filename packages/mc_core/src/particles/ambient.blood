@@ -1,0 +1,340 @@
+namespace particles
+
+// Source B: the local ambient particle synthesizer. It asks the WorldBlocks
+// service for interesting blocks within its radius (default 16 blocks) and
+// emits deterministic ambient particles for torches, powered redstone dust,
+// campfires, nether portals and dripping blocks. The chunk-backed world
+// reader is a later wiring task; this file declares the service, ships an
+// in-memory layer, and owns the synthesizer toggle and rules.
+
+/// Default scan radius in blocks.
+pub const DEFAULT_AMBIENT_RADIUS: u32 = 16u32
+/// Upper bound accepted by set_radius.
+pub const MAX_AMBIENT_RADIUS: u32 = 128u32
+/// Block samples one synthesis pass can hold.
+pub const AMBIENT_SAMPLE_CAPACITY: u64 = 256u64
+
+/// Block kind ids the synthesizer recognises (internal, not registry ids).
+/// A later wiring task maps vanilla block states onto these ids; the snapshot
+/// has no block-state table, so the mapping itself is ours.
+/// Canonical particle names/ids each rule stands for, read from
+/// packages/mc_proto/src/generated/particles.blood (PARTICLE_NAMES):
+/// - torch -> "flame" (id 32) + "smoke" (id 62)
+/// - powered redstone wire -> "dust" (id 14)
+/// - campfire -> "campfire_cosy_smoke" (id 77)
+/// - soul campfire -> "soul" (id 41)  [未驗證: vanilla selection not in snapshot]
+/// - nether portal -> "portal" (id 60)
+/// - water dripstone -> "dripping_dripstone_water" (id 97)
+/// - lava dripstone -> "dripping_dripstone_lava" (id 95)
+pub const BLOCK_UNKNOWN: u16 = 0u16
+pub const BLOCK_TORCH: u16 = 1u16
+pub const BLOCK_REDSTONE_WIRE: u16 = 2u16
+pub const BLOCK_CAMPFIRE: u16 = 3u16
+pub const BLOCK_SOUL_CAMPFIRE: u16 = 4u16
+pub const BLOCK_NETHER_PORTAL: u16 = 5u16
+pub const BLOCK_DRIPSTONE_WATER: u16 = 6u16
+pub const BLOCK_DRIPSTONE_LAVA: u16 = 7u16
+
+/// Flag bit: the block is in its emitting state (powered redstone wire, lit
+/// campfire or soul campfire).
+pub const BLOCK_FLAG_ACTIVE: u8 = 1u8
+
+// Emission periods in ticks per block rule. 未驗證: the 26.1 snapshot has no
+// client ambient emission-rate table, so every period below is a visual
+// heuristic; only the fact that these blocks emit ambient particles is taken
+// from vanilla behaviour.
+pub const TORCH_FLAME_PERIOD: u64 = 4u64
+pub const TORCH_SMOKE_PERIOD: u64 = 16u64
+pub const REDSTONE_PERIOD: u64 = 3u64
+pub const CAMPFIRE_PERIOD: u64 = 2u64
+pub const PORTAL_PERIOD: u64 = 2u64
+pub const WATER_DRIP_PERIOD: u64 = 6u64
+pub const LAVA_DRIP_PERIOD: u64 = 12u64
+
+/// One block position with its kind and state flags.
+@derive(Copy)
+pub struct BlockSample {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub block: u16
+    pub flags: u8
+}
+
+/// World-reading capability the synthesizer needs. scan fills out with up to
+/// out.len() interesting blocks within radius blocks of (cx, cy, cz) and
+/// returns how many were written.
+pub service WorldBlocks {
+    fn scan(cx: f64, cy: f64, cz: f64, radius: u32, mut out: [BlockSample]) -> u64
+}
+
+/// In-memory world layer: keeps a fixed list of blocks and returns the ones
+/// whose block centre lies within radius of the query point.
+pub layer WorldBlocks.Memory(move cells: Vec<BlockSample>): WorldBlocks {
+    fn scan(cx: f64, cy: f64, cz: f64, radius: u32, mut out: [BlockSample]) -> u64 {
+        let r = radius.to_f64()
+        let r2 = r * r
+        let n = 0u64
+        let i = 0u64
+        while i < cells.len() && n < out.len() {
+            let c = cells[i]
+            let dx = (c.x.to_f64() + 0.5f64) - cx
+            let dy = (c.y.to_f64() + 0.5f64) - cy
+            let dz = (c.z.to_f64() + 0.5f64) - cz
+            if dx * dx + dy * dy + dz * dz <= r2 {
+                out[n] = c
+                n = n + 1u64
+            }
+            i = i + 1u64
+        }
+        n
+    }
+}
+
+/// Position-keyed seed for a block sample. Wraps.
+@overflow(wrap)
+fn block_key(b: BlockSample, salt: u64) -> u64 {
+    mix64(
+        b.x.to_i64().to_u64()
+            ^ (b.y.to_i64().to_u64() << 21u64)
+            ^ (b.z.to_i64().to_u64() << 42u64)
+            ^ (b.block.to_u64() << 58u64)
+            ^ salt
+    )
+}
+
+/// Per-block phase offset so two torches do not puff on the same tick.
+fn block_phase(b: BlockSample, period: u64) -> u64 {
+    block_key(b, 0x9E3779B9u64) % period
+}
+
+/// Key for one emission of one block on one tick. Wraps.
+@overflow(wrap)
+fn emission_key(b: BlockSample, tick: u32, salt: u64) -> u64 {
+    mix64(block_key(b, salt) ^ ((tick.to_u64() + 1u64) * 0xBF58476D1CE4E5B9u64))
+}
+
+/// Local ambient synthesizer state: enabled flag, scan radius, sample scratch
+/// space and the running emitted counter. No step allocates.
+pub struct AmbientSynthesizer {
+    enabled: bool
+    radius: u32
+    samples: [BlockSample; 256]
+    emitted: u64
+}
+
+pub fn AmbientSynthesizer.new() -> AmbientSynthesizer {
+    let empty = BlockSample {
+        x: 0i32, y: 0i32, z: 0i32, block: BLOCK_UNKNOWN, flags: 0u8,
+    }
+    AmbientSynthesizer {
+        enabled: true,
+        radius: DEFAULT_AMBIENT_RADIUS,
+        samples: [empty; 256],
+        emitted: 0u64,
+    }
+}
+
+pub fn AmbientSynthesizer.is_enabled(s: AmbientSynthesizer) -> bool {
+    s.enabled
+}
+
+pub fn AmbientSynthesizer.set_enabled(mut s: AmbientSynthesizer, on: bool) {
+    s.enabled = on
+}
+
+/// Flips the enabled flag and returns the new value.
+pub fn AmbientSynthesizer.toggle(mut s: AmbientSynthesizer) -> bool {
+    s.enabled = !s.enabled
+    s.enabled
+}
+
+pub fn AmbientSynthesizer.radius(s: AmbientSynthesizer) -> u32 {
+    s.radius
+}
+
+/// Sets the scan radius, clamped to [1, MAX_AMBIENT_RADIUS].
+pub fn AmbientSynthesizer.set_radius(mut s: AmbientSynthesizer, radius: u32) {
+    let r = radius
+    if r == 0u32 {
+        r = 1u32
+    }
+    if r > MAX_AMBIENT_RADIUS {
+        r = MAX_AMBIENT_RADIUS
+    }
+    s.radius = r
+}
+
+pub fn AmbientSynthesizer.emitted(s: AmbientSynthesizer) -> u64 {
+    s.emitted
+}
+
+/// Runs one synthesis step at tick: when enabled, scans the world within the
+/// configured radius and pushes the ambient particles due this tick. Returns
+/// how many particles were pushed. Disabled, it does not even scan.
+pub fn AmbientSynthesizer.synthesize(
+    mut s: AmbientSynthesizer,
+    mut buf: ParticleBuffer,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    tick: u32,
+) -> u64 needs { WorldBlocks } {
+    if !s.enabled {
+        return 0u64
+    }
+    let n = WorldBlocks.scan(cx, cy, cz, s.radius, mut s.samples)
+    let total = 0u64
+    let i = 0u64
+    while i < n && i < AMBIENT_SAMPLE_CAPACITY {
+        let b = s.samples[i]
+        total = total + emit_block(mut buf, b, tick)
+        i = i + 1u64
+    }
+    s.emitted = s.emitted + total
+    total
+}
+
+/// Applies the ambient rules for one block sample and returns how many
+/// particles it emitted this tick. 未驗證: the +/-0.10..0.30 offsets, the 0.7 /
+/// 0.9 / 1.1 height offsets and the 0.02..0.06 velocities are heuristics
+/// chosen for this module, not values from the snapshot. Powered redstone
+/// wire and lit campfires are gated on BLOCK_FLAG_ACTIVE; torches and
+/// dripstone always emit.
+pub fn emit_block(mut buf: ParticleBuffer, b: BlockSample, tick: u32) -> u64 {
+    let active = (b.flags & BLOCK_FLAG_ACTIVE) != 0u8
+    let bx = b.x.to_f32() + 0.5f32
+    let by = b.y.to_f32()
+    let bz = b.z.to_f32() + 0.5f32
+    if b.block == BLOCK_TORCH {
+        let out = 0u64
+        if (tick.to_u64() + block_phase(b, TORCH_FLAME_PERIOD)) % TORCH_FLAME_PERIOD == 0u64 {
+            let h = emission_key(b, tick, 0x11u64)
+            let p = Particle {
+                x: bx + unit_signed(h) * 0.12f32,
+                y: by + 0.7f32,
+                z: bz + unit_signed(h >> 24u64) * 0.12f32,
+                vx: 0.0f32, vy: 0.0f32, vz: 0.0f32,
+                kind: KIND_FLAME, ttl_ticks: 0u16,
+                source: SOURCE_AMBIENT, born_tick: tick,
+            }
+            push_particle(mut buf, p, tick)
+            out = out + 1u64
+        }
+        if (tick.to_u64() + block_phase(b, TORCH_SMOKE_PERIOD)) % TORCH_SMOKE_PERIOD == 0u64 {
+            let h = emission_key(b, tick, 0x12u64)
+            let p = Particle {
+                x: bx + unit_signed(h) * 0.10f32,
+                y: by + 0.9f32,
+                z: bz + unit_signed(h >> 24u64) * 0.10f32,
+                vx: 0.0f32, vy: 0.02f32, vz: 0.0f32,
+                kind: KIND_SMOKE, ttl_ticks: 0u16,
+                source: SOURCE_AMBIENT, born_tick: tick,
+            }
+            push_particle(mut buf, p, tick)
+            out = out + 1u64
+        }
+        out
+    } else if b.block == BLOCK_REDSTONE_WIRE {
+        if !active {
+            0u64
+        } else if (tick.to_u64() + block_phase(b, REDSTONE_PERIOD)) % REDSTONE_PERIOD == 0u64 {
+            let h = emission_key(b, tick, 0x21u64)
+            let p = Particle {
+                x: bx + unit_signed(h) * 0.30f32,
+                y: by + 0.15f32,
+                z: bz + unit_signed(h >> 24u64) * 0.30f32,
+                vx: 0.0f32, vy: 0.0f32, vz: 0.0f32,
+                kind: KIND_REDSTONE, ttl_ticks: 0u16,
+                source: SOURCE_AMBIENT, born_tick: tick,
+            }
+            push_particle(mut buf, p, tick)
+            1u64
+        } else {
+            0u64
+        }
+    } else if b.block == BLOCK_CAMPFIRE {
+        if !active {
+            0u64
+        } else if (tick.to_u64() + block_phase(b, CAMPFIRE_PERIOD)) % CAMPFIRE_PERIOD == 0u64 {
+            let h = emission_key(b, tick, 0x31u64)
+            let p = Particle {
+                x: bx + unit_signed(h) * 0.25f32,
+                y: by + 1.1f32,
+                z: bz + unit_signed(h >> 24u64) * 0.25f32,
+                vx: 0.0f32, vy: 0.06f32, vz: 0.0f32,
+                kind: KIND_CAMPFIRE_SMOKE, ttl_ticks: 0u16,
+                source: SOURCE_AMBIENT, born_tick: tick,
+            }
+            push_particle(mut buf, p, tick)
+            1u64
+        } else {
+            0u64
+        }
+    } else if b.block == BLOCK_SOUL_CAMPFIRE {
+        if !active {
+            0u64
+        } else if (tick.to_u64() + block_phase(b, CAMPFIRE_PERIOD)) % CAMPFIRE_PERIOD == 0u64 {
+            let h = emission_key(b, tick, 0x32u64)
+            let p = Particle {
+                x: bx + unit_signed(h) * 0.25f32,
+                y: by + 1.1f32,
+                z: bz + unit_signed(h >> 24u64) * 0.25f32,
+                vx: 0.0f32, vy: 0.05f32, vz: 0.0f32,
+                kind: KIND_SOUL_SMOKE, ttl_ticks: 0u16,
+                source: SOURCE_AMBIENT, born_tick: tick,
+            }
+            push_particle(mut buf, p, tick)
+            1u64
+        } else {
+            0u64
+        }
+    } else if b.block == BLOCK_NETHER_PORTAL {
+        if (tick.to_u64() + block_phase(b, PORTAL_PERIOD)) % PORTAL_PERIOD == 0u64 {
+            let h = emission_key(b, tick, 0x41u64)
+            let hv = mix64(h ^ 0x8EBC6AF09C88C6E3u64)
+            let p = Particle {
+                x: bx + unit_signed(h) * 0.35f32,
+                y: by + 0.5f32 + unit_signed(h >> 24u64) * 0.40f32,
+                z: bz + unit_signed(h >> 40u64) * 0.35f32,
+                vx: unit_signed(hv) * 0.05f32,
+                vy: 0.03f32,
+                vz: unit_signed(hv >> 24u64) * 0.05f32,
+                kind: KIND_PORTAL, ttl_ticks: 0u16,
+                source: SOURCE_AMBIENT, born_tick: tick,
+            }
+            push_particle(mut buf, p, tick)
+            1u64
+        } else {
+            0u64
+        }
+    } else if b.block == BLOCK_DRIPSTONE_WATER {
+        if (tick.to_u64() + block_phase(b, WATER_DRIP_PERIOD)) % WATER_DRIP_PERIOD == 0u64 {
+            let p = Particle {
+                x: bx, y: by + 0.05f32, z: bz,
+                vx: 0.0f32, vy: -0.04f32, vz: 0.0f32,
+                kind: KIND_DRIPPING_WATER, ttl_ticks: 0u16,
+                source: SOURCE_AMBIENT, born_tick: tick,
+            }
+            push_particle(mut buf, p, tick)
+            1u64
+        } else {
+            0u64
+        }
+    } else if b.block == BLOCK_DRIPSTONE_LAVA {
+        if (tick.to_u64() + block_phase(b, LAVA_DRIP_PERIOD)) % LAVA_DRIP_PERIOD == 0u64 {
+            let p = Particle {
+                x: bx, y: by + 0.05f32, z: bz,
+                vx: 0.0f32, vy: -0.03f32, vz: 0.0f32,
+                kind: KIND_DRIPPING_LAVA, ttl_ticks: 0u16,
+                source: SOURCE_AMBIENT, born_tick: tick,
+            }
+            push_particle(mut buf, p, tick)
+            1u64
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+}

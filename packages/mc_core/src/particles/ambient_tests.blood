@@ -1,0 +1,266 @@
+namespace particles
+
+// --- helpers ----------------------------------------------------------------
+
+fn amb_cells(block: u16, flags: u8, x: i32, y: i32, z: i32) -> Vec<BlockSample> {
+    let cells = Vec.new<BlockSample>()
+    cells.push(BlockSample { x: x, y: y, z: z, block: block, flags: flags })
+    cells
+}
+
+fn amb_get(buf: ParticleBuffer, slot: u64) -> Particle {
+    particle_at_slot(buf, slot) ?? particle_at(0.0f32, 0.0f32, 0.0f32, KIND_UNKNOWN)
+}
+
+fn amb_abs(v: f32) -> f32 {
+    if v < 0.0f32 {
+        0.0f32 - v
+    } else {
+        v
+    }
+}
+
+/// Counts the slots that hold one specific kind.
+fn amb_count_kind(buf: ParticleBuffer, kind: u16) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < PARTICLE_CAPACITY {
+        let opt = particle_at_slot(buf, i)
+        if opt.is_some() {
+            let p = opt ?? particle_at(0.0f32, 0.0f32, 0.0f32, KIND_UNKNOWN)
+            if p.kind == kind {
+                n = n + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+/// First written particle of one kind, or an empty particle when absent.
+fn amb_first_of_kind(buf: ParticleBuffer, kind: u16) -> Particle {
+    let i = 0u64
+    while i < PARTICLE_CAPACITY {
+        let opt = particle_at_slot(buf, i)
+        if opt.is_some() {
+            let p = opt ?? particle_at(0.0f32, 0.0f32, 0.0f32, KIND_UNKNOWN)
+            if p.kind == kind {
+                return p
+            }
+        }
+        i = i + 1u64
+    }
+    particle_at(0.0f32, 0.0f32, 0.0f32, KIND_UNKNOWN)
+}
+
+/// Synthesizes ticks 1..=ticks from the query point at the centre of block
+/// (0, 64, 0) and returns the total emitted.
+fn amb_run_ticks(mut s: AmbientSynthesizer, mut buf: ParticleBuffer, ticks: u32) -> u64 needs { WorldBlocks } {
+    let total = 0u64
+    let t = 1u32
+    while t <= ticks {
+        total = total + s.synthesize(mut buf, 0.5f64, 64.5f64, 0.5f64, t)
+        t = t + 1u32
+    }
+    total
+}
+
+// --- toggle and radius ------------------------------------------------------
+
+test "ambient synthesizer is toggleable and defaults to radius 16" {
+    let s = AmbientSynthesizer.new()
+    assert s.is_enabled()
+    assert s.radius() == 16u32
+    assert DEFAULT_AMBIENT_RADIUS == 16u32
+    let cells = amb_cells(BLOCK_TORCH, 0u8, 0i32, 64i32, 0i32)
+    provide { WorldBlocks.Memory(cells) } {
+        let buf = ParticleBuffer.new()
+        s.set_enabled(false)
+        assert !s.is_enabled()
+        assert amb_run_ticks(mut s, mut buf, 32u32) == 0u64
+        assert buf.len() == 0u64
+        assert s.emitted() == 0u64
+
+        assert s.toggle()
+        assert s.is_enabled()
+        let n = amb_run_ticks(mut s, mut buf, 32u32)
+        assert n > 0u64
+        assert s.emitted() == n
+        assert buf.len() == n
+
+        let before = buf.len()
+        s.set_enabled(false)
+        assert s.synthesize(mut buf, 0.5f64, 64.5f64, 0.5f64, 40u32) == 0u64
+        assert buf.len() == before
+        assert s.toggle()
+        assert s.is_enabled()
+    }
+}
+
+test "ambient synthesizer radius filters blocks and clamps" {
+    let s = AmbientSynthesizer.new()
+    s.set_radius(0u32)
+    assert s.radius() == 1u32
+    s.set_radius(1000u32)
+    assert s.radius() == MAX_AMBIENT_RADIUS
+    s.set_radius(16u32)
+    assert s.radius() == 16u32
+
+    let cells = amb_cells(BLOCK_TORCH, 0u8, 30i32, 64i32, 0i32)
+    provide { WorldBlocks.Memory(cells) } {
+        let buf = ParticleBuffer.new()
+        // Block centre (30.5, 64.5, 0.5) is 30 blocks from the query point.
+        assert amb_run_ticks(mut s, mut buf, 32u32) == 0u64
+        assert buf.len() == 0u64
+        s.set_radius(32u32)
+        assert amb_run_ticks(mut s, mut buf, 32u32) > 0u64
+        assert amb_count_kind(buf, KIND_FLAME) > 0u64
+    }
+}
+
+// --- per-block emission rules -----------------------------------------------
+
+test "ambient torch emits flame and smoke above the torch" {
+    let s = AmbientSynthesizer.new()
+    let cells = amb_cells(BLOCK_TORCH, 0u8, 0i32, 64i32, 0i32)
+    provide { WorldBlocks.Memory(cells) } {
+        let buf = ParticleBuffer.new()
+        let n = amb_run_ticks(mut s, mut buf, 32u32)
+        let flames = amb_count_kind(buf, KIND_FLAME)
+        let smoke = amb_count_kind(buf, KIND_SMOKE)
+        assert flames > 0u64
+        assert smoke > 0u64
+        assert flames + smoke == n
+        assert buf.len() == n
+        let f = amb_first_of_kind(buf, KIND_FLAME)
+        assert f.source == SOURCE_AMBIENT
+        assert amb_abs(f.y - 64.7f32) < 0.001f32
+        assert f.x >= 0.38f32 && f.x <= 0.62f32
+        assert f.z >= 0.38f32 && f.z <= 0.62f32
+        assert f.vx == 0.0f32 && f.vy == 0.0f32 && f.vz == 0.0f32
+        let m = amb_first_of_kind(buf, KIND_SMOKE)
+        assert m.source == SOURCE_AMBIENT
+        assert amb_abs(m.y - 64.9f32) < 0.001f32
+        assert m.vy == 0.02f32
+    }
+}
+
+test "ambient redstone wire emits only when powered" {
+    let off = AmbientSynthesizer.new()
+    let off_cells = amb_cells(BLOCK_REDSTONE_WIRE, 0u8, 0i32, 64i32, 0i32)
+    provide { WorldBlocks.Memory(off_cells) } {
+        let buf = ParticleBuffer.new()
+        assert amb_run_ticks(mut off, mut buf, 32u32) == 0u64
+        assert buf.len() == 0u64
+    }
+    let on = AmbientSynthesizer.new()
+    let on_cells = amb_cells(BLOCK_REDSTONE_WIRE, BLOCK_FLAG_ACTIVE, 0i32, 64i32, 0i32)
+    provide { WorldBlocks.Memory(on_cells) } {
+        let buf = ParticleBuffer.new()
+        let n = amb_run_ticks(mut on, mut buf, 32u32)
+        assert n > 0u64
+        assert amb_count_kind(buf, KIND_REDSTONE) == n
+        let p = amb_first_of_kind(buf, KIND_REDSTONE)
+        assert p.source == SOURCE_AMBIENT
+        assert amb_abs(p.y - 64.15f32) < 0.001f32
+        assert amb_abs(p.x - 0.5f32) <= 0.30f32
+        assert amb_abs(p.z - 0.5f32) <= 0.30f32
+        assert p.vx == 0.0f32 && p.vy == 0.0f32 && p.vz == 0.0f32
+    }
+}
+
+test "ambient campfire emits campfire smoke only when lit" {
+    let off = AmbientSynthesizer.new()
+    let off_cells = amb_cells(BLOCK_CAMPFIRE, 0u8, 0i32, 64i32, 0i32)
+    provide { WorldBlocks.Memory(off_cells) } {
+        let buf = ParticleBuffer.new()
+        assert amb_run_ticks(mut off, mut buf, 32u32) == 0u64
+    }
+    let on = AmbientSynthesizer.new()
+    let on_cells = amb_cells(BLOCK_CAMPFIRE, BLOCK_FLAG_ACTIVE, 0i32, 64i32, 0i32)
+    provide { WorldBlocks.Memory(on_cells) } {
+        let buf = ParticleBuffer.new()
+        let n = amb_run_ticks(mut on, mut buf, 32u32)
+        assert n > 0u64
+        assert amb_count_kind(buf, KIND_CAMPFIRE_SMOKE) == n
+        let p = amb_first_of_kind(buf, KIND_CAMPFIRE_SMOKE)
+        assert p.source == SOURCE_AMBIENT
+        assert amb_abs(p.y - 65.1f32) < 0.001f32
+        assert amb_abs(p.x - 0.5f32) <= 0.25f32
+        assert p.vy == 0.06f32
+    }
+}
+
+test "ambient soul campfire emits soul smoke" {
+    let s = AmbientSynthesizer.new()
+    let cells = amb_cells(BLOCK_SOUL_CAMPFIRE, BLOCK_FLAG_ACTIVE, 0i32, 64i32, 0i32)
+    provide { WorldBlocks.Memory(cells) } {
+        let buf = ParticleBuffer.new()
+        let n = amb_run_ticks(mut s, mut buf, 32u32)
+        assert n > 0u64
+        assert amb_count_kind(buf, KIND_SOUL_SMOKE) == n
+        let p = amb_first_of_kind(buf, KIND_SOUL_SMOKE)
+        assert p.source == SOURCE_AMBIENT
+        assert amb_abs(p.y - 65.1f32) < 0.001f32
+        assert p.vy == 0.05f32
+    }
+}
+
+test "ambient nether portal emits portal motes" {
+    let s = AmbientSynthesizer.new()
+    let cells = amb_cells(BLOCK_NETHER_PORTAL, BLOCK_FLAG_ACTIVE, 0i32, 64i32, 0i32)
+    provide { WorldBlocks.Memory(cells) } {
+        let buf = ParticleBuffer.new()
+        let n = amb_run_ticks(mut s, mut buf, 16u32)
+        assert n > 0u64
+        assert amb_count_kind(buf, KIND_PORTAL) == n
+        let p = amb_first_of_kind(buf, KIND_PORTAL)
+        assert p.source == SOURCE_AMBIENT
+        assert p.y >= 64.1f32 && p.y < 64.9f32
+        assert amb_abs(p.x - 0.5f32) <= 0.35f32
+        assert amb_abs(p.z - 0.5f32) <= 0.35f32
+        assert amb_abs(p.vx) <= 0.05f32
+        assert p.vy == 0.03f32
+        assert amb_abs(p.vz) <= 0.05f32
+    }
+}
+
+test "ambient dripstone emits water and lava drips" {
+    let water = AmbientSynthesizer.new()
+    let water_cells = amb_cells(BLOCK_DRIPSTONE_WATER, 0u8, 0i32, 64i32, 0i32)
+    provide { WorldBlocks.Memory(water_cells) } {
+        let buf = ParticleBuffer.new()
+        let n = amb_run_ticks(mut water, mut buf, 36u32)
+        assert n > 0u64
+        assert amb_count_kind(buf, KIND_DRIPPING_WATER) == n
+        let p = amb_first_of_kind(buf, KIND_DRIPPING_WATER)
+        assert p.source == SOURCE_AMBIENT
+        assert amb_abs(p.y - 64.05f32) < 0.001f32
+        assert p.x == 0.5f32 && p.z == 0.5f32
+        assert p.vy == -0.04f32
+    }
+    let lava = AmbientSynthesizer.new()
+    let lava_cells = amb_cells(BLOCK_DRIPSTONE_LAVA, 0u8, 0i32, 64i32, 0i32)
+    provide { WorldBlocks.Memory(lava_cells) } {
+        let buf = ParticleBuffer.new()
+        let n = amb_run_ticks(mut lava, mut buf, 48u32)
+        assert n > 0u64
+        assert amb_count_kind(buf, KIND_DRIPPING_LAVA) == n
+        let p = amb_first_of_kind(buf, KIND_DRIPPING_LAVA)
+        assert p.source == SOURCE_AMBIENT
+        assert amb_abs(p.y - 64.05f32) < 0.001f32
+        assert p.x == 0.5f32 && p.z == 0.5f32
+        assert p.vy == -0.03f32
+    }
+}
+
+test "ambient unknown block emits nothing" {
+    let s = AmbientSynthesizer.new()
+    let cells = amb_cells(BLOCK_UNKNOWN, 0u8, 0i32, 64i32, 0i32)
+    provide { WorldBlocks.Memory(cells) } {
+        let buf = ParticleBuffer.new()
+        assert amb_run_ticks(mut s, mut buf, 48u32) == 0u64
+        assert buf.len() == 0u64
+        assert s.emitted() == 0u64
+    }
+}

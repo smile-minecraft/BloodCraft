@@ -1,0 +1,332 @@
+namespace particles
+
+// Source A input types: what the networking task's decoders hand over once the
+// world_particles, world_event, entity_status and animation packets are
+// parsed. The wire decoding is a later wiring task; this file owns the input
+// shapes and their deterministic conversion into the particle ring buffer.
+//
+// Field shapes follow tools/codegen/spec/26.1/protocol.json
+// (play.toClient.types):
+// - packet_world_particles: longDistance bool, alwaysShow bool, x/y/z f64,
+//   offsetX/offsetY/offsetZ f32, velocityOffset f32, amount i32, particle.
+// - packet_world_event: effectId i32, location position, data i32, global bool.
+// - packet_entity_status: entityId i32, entityStatus i8 (no data byte).
+// - packet_animation: entityId varint, animation u8.
+//
+// That snapshot lists packet shapes only, not event/animation id meanings,
+// burst counts, spatial layout or lifetimes. Every numeric choice below that
+// cannot be traced to it is marked 未驗證 and is a tunable heuristic.
+//
+// Critical-hit particles are NOT entity event 47: in vanilla, entity event 47
+// is the main-hand equipment break, while crit (animation 4) and enchanted
+// crit (animation 5) come from the clientbound entity animation packet. The
+// entity_status ids handled here are the heart pop (18) and the totem revival
+// (35); all other ids, 47 included, convert to nothing.
+
+/// One decoded world_particles packet (LevelParticles; protocol.json
+/// packet_world_particles). `kind` is the internal particle kind the decoder
+/// resolved from the packet's Particle registry id.
+@derive(Copy)
+pub struct LevelParticles {
+    pub kind: u16
+    /// Packet field longDistance.
+    pub long_distance: bool
+    /// Packet field alwaysShow.
+    pub always_show: bool
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// Packet field offsetX.
+    pub offset_x: f32
+    /// Packet field offsetY.
+    pub offset_y: f32
+    /// Packet field offsetZ.
+    pub offset_z: f32
+    /// Packet field velocityOffset.
+    pub velocity_offset: f32
+    /// Packet field amount; values <= 0 mean one particle.
+    pub amount: i32
+    /// Extra Particle option data (for example a block state for block dust).
+    pub data: u32
+}
+
+/// One decoded world_event packet (protocol.json packet_world_event).
+@derive(Copy)
+pub struct WorldEvent {
+    /// Packet field effectId.
+    pub effect_id: i32
+    /// The packet's packed location, already split into block coordinates.
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub data: i32
+    pub global: bool
+}
+
+/// One decoded entity_status packet (protocol.json packet_entity_status:
+/// entityId i32, entityStatus i8). The packet carries no position, so the
+/// conversion takes the anchor the entity tracker resolved for entity_id.
+@derive(Copy)
+pub struct EntityEvent {
+    pub entity_id: i32
+    /// entityStatus is i8 on the wire; handled values are non-negative.
+    pub event_id: u8
+}
+
+/// One decoded entity animation packet (protocol.json packet_animation:
+/// entityId varint, animation u8), the clientbound packet behind critical-hit
+/// particles. Like entity_status it carries no position.
+@derive(Copy)
+pub struct EntityAnimation {
+    pub entity_id: i32
+    pub animation: u8
+}
+
+/// world_event effectId for the block-break particle effect: 2001 in vanilla
+/// (2000 starts the mining animation and carries progress in data).
+/// 未驗證: protocol.json types effectId as i32 but does not list id values.
+pub const WORLD_EVENT_BLOCK_BREAK: i32 = 2001i32
+/// Debris particles one block-break world event expands into. The packet has
+/// no count field; this fixed burst size is ours. 未驗證 heuristic.
+pub const WORLD_EVENT_DEBRIS_COUNT: u64 = 16u64
+
+/// entity_status id for a living entity's heart pop (vanilla 18).
+/// 未驗證: protocol.json types entityStatus as i8 but lists no id values; the
+/// value comes from the review correction (vanilla EntityEvent hearts).
+pub const ENTITY_EVENT_HEARTS: u8 = 18u8
+/// entity_status id for the totem-of-undying activation (vanilla 35).
+/// 未驗證: same source as ENTITY_EVENT_HEARTS (vanilla totem revival).
+pub const ENTITY_EVENT_TOTEM: u8 = 35u8
+/// Hearts one ENTITY_EVENT_HEARTS event emits. 未驗證 heuristic.
+pub const ENTITY_EVENT_HEART_COUNT: u64 = 1u64
+/// Particles one ENTITY_EVENT_TOTEM event emits. 未驗證 heuristic.
+pub const ENTITY_EVENT_TOTEM_COUNT: u64 = 16u64
+
+/// animation id for a critical hit (vanilla animation 4): "crit" particles.
+/// 未驗證: protocol.json types animation as u8 but lists no id values; the
+/// value comes from the review correction (entity animation 4).
+pub const ENTITY_ANIMATION_CRIT: u8 = 4u8
+/// animation id for an enchanted critical hit (vanilla 5): "enchanted_hit".
+/// 未驗證: same source as ENTITY_ANIMATION_CRIT.
+pub const ENTITY_ANIMATION_ENCHANTED_CRIT: u8 = 5u8
+/// Crit sparkles one crit animation emits. 未驗證 heuristic.
+pub const ENTITY_ANIMATION_CRIT_COUNT: u64 = 8u64
+/// Sparkles one enchanted crit animation emits. 未驗證 heuristic.
+pub const ENTITY_ANIMATION_ENCHANTED_COUNT: u64 = 8u64
+
+/// Deterministic per-index seed derivation for event expansion. Wraps.
+@overflow(wrap)
+fn index_seed(seed: u64, index: u64) -> u64 {
+    mix64(seed ^ ((index + 1u64) * 0x9E3779B97F4A7C15u64))
+}
+
+/// Expands one world_particles packet into ring entries and returns how many
+/// were pushed.
+///
+/// Behavior basis (未驗證 where noted): amount <= 0 spawns one particle at the
+/// exact position with (offsetX, offsetY, offsetZ) as its velocity; amount > 0
+/// spawns amount particles inside the +/-offset box with velocity scaled by
+/// velocityOffset. 未驗證: vanilla draws these offsets from a gaussian RNG and
+/// the exact single-particle velocity fields are not documented in the
+/// snapshot; this module substitutes a keyed hash over the event and tick so
+/// the same packet and tick always reproduce the same particles.
+pub fn apply_level_particles(mut buf: ParticleBuffer, ev: LevelParticles, tick: u32) -> u64 {
+    let bx = ev.x.to_f32()
+    let by = ev.y.to_f32()
+    let bz = ev.z.to_f32()
+    if ev.amount <= 0 {
+        let single = Particle {
+            x: bx, y: by, z: bz,
+            vx: ev.offset_x, vy: ev.offset_y, vz: ev.offset_z,
+            kind: ev.kind, ttl_ticks: 0u16,
+            source: SOURCE_LEVEL_PARTICLES, born_tick: tick,
+        }
+        push_particle(mut buf, single, tick)
+        return 1u64
+    }
+    let n = ev.amount.to_u64()
+    if n > PARTICLE_CAPACITY {
+        n = PARTICLE_CAPACITY
+    }
+    let seed = mix64(
+        ev.kind.to_u64()
+            ^ (ev.data.to_u64() << 16u64)
+            ^ std.f64.to_bits(ev.x)
+            ^ std.f64.to_bits(ev.y)
+            ^ std.f64.to_bits(ev.z)
+            ^ (tick.to_u64() << 48u64)
+    )
+    let i = 0u64
+    while i < n {
+        let h = index_seed(seed, i)
+        let hv = mix64(h ^ 0xD6E8FEB86659FD93u64)
+        let p = Particle {
+            x: bx + unit_signed(h) * ev.offset_x,
+            y: by + unit_signed(h >> 24u64) * ev.offset_y,
+            z: bz + unit_signed(h >> 40u64) * ev.offset_z,
+            vx: unit_signed(hv) * ev.velocity_offset,
+            vy: unit_signed(hv >> 24u64) * ev.velocity_offset,
+            vz: unit_signed(hv >> 40u64) * ev.velocity_offset,
+            kind: ev.kind, ttl_ticks: 0u16,
+            source: SOURCE_LEVEL_PARTICLES, born_tick: tick,
+        }
+        push_particle(mut buf, p, tick)
+        i = i + 1u64
+    }
+    n
+}
+
+/// Expands a world_event packet into ring entries. Only the block-break
+/// effect (2001) emits particles this phase: WORLD_EVENT_DEBRIS_COUNT debris
+/// spread around the block centre; every other effect id converts to nothing.
+/// 未驗證: the snapshot only defines effectId as i32; the 2001 id, the 16-piece
+/// burst and the +/-0.5 spread are heuristics (the block state carried in data
+/// is only folded into the seed, not turned into state-specific debris).
+pub fn apply_world_event(mut buf: ParticleBuffer, ev: WorldEvent, tick: u32) -> u64 {
+    if ev.effect_id != WORLD_EVENT_BLOCK_BREAK {
+        return 0u64
+    }
+    let bx = ev.x.to_f32() + 0.5f32
+    let by = ev.y.to_f32() + 0.5f32
+    let bz = ev.z.to_f32() + 0.5f32
+    let seed = mix64(
+        ev.data.to_i64().to_u64()
+            ^ (ev.x.to_i64().to_u64() << 16u64)
+            ^ (ev.y.to_i64().to_u64() << 32u64)
+            ^ (ev.z.to_i64().to_u64() << 48u64)
+            ^ (tick.to_u64() << 8u64)
+    )
+    let i = 0u64
+    while i < WORLD_EVENT_DEBRIS_COUNT {
+        let h = index_seed(seed, i)
+        let hv = mix64(h ^ 0xA0761D6478BD642Fu64)
+        let p = Particle {
+            x: bx + unit_signed(h) * 0.5f32,
+            y: by + unit_signed(h >> 24u64) * 0.5f32,
+            z: bz + unit_signed(h >> 40u64) * 0.5f32,
+            vx: unit_signed(hv) * 0.25f32,
+            vy: 0.15f32 + unit_signed(hv >> 24u64) * 0.15f32,
+            vz: unit_signed(hv >> 40u64) * 0.25f32,
+            kind: KIND_BLOCK_DEBRIS, ttl_ticks: 0u16,
+            source: SOURCE_WORLD_EVENT, born_tick: tick,
+        }
+        push_particle(mut buf, p, tick)
+        i = i + 1u64
+    }
+    WORLD_EVENT_DEBRIS_COUNT
+}
+
+/// Expands an entity_status packet into ring entries around (x, y, z), the
+/// entity anchor the tracker resolved. Event 18 emits ENTITY_EVENT_HEART_COUNT
+/// hearts above the anchor; event 35 emits ENTITY_EVENT_TOTEM_COUNT totem
+/// particles around it. Every other id, entity event 47 included (main-hand
+/// equipment break, not a particle burst), converts to nothing.
+/// 未驗證: counts and the +/-0.6 (totem) / +/-0.25 + 0.6 up (hearts) layout are
+/// heuristics; the snapshot has no event id table or spawn offsets.
+pub fn apply_entity_event(
+    mut buf: ParticleBuffer,
+    ev: EntityEvent,
+    x: f32,
+    y: f32,
+    z: f32,
+    tick: u32,
+) -> u64 {
+    let kind = KIND_UNKNOWN
+    let n = 0u64
+    if ev.event_id == ENTITY_EVENT_HEARTS {
+        kind = KIND_HEART
+        n = ENTITY_EVENT_HEART_COUNT
+    } else if ev.event_id == ENTITY_EVENT_TOTEM {
+        kind = KIND_TOTEM
+        n = ENTITY_EVENT_TOTEM_COUNT
+    } else {
+        return 0u64
+    }
+    let seed = mix64(
+        ev.entity_id.to_i64().to_u64()
+            ^ (ev.event_id.to_u64() << 56u64)
+            ^ (tick.to_u64() << 20u64)
+    )
+    let i = 0u64
+    while i < n {
+        let h = index_seed(seed, i)
+        let hv = mix64(h ^ 0xE7037ED1A0B428DBu64)
+        let p = if kind == KIND_TOTEM {
+            Particle {
+                x: x + unit_signed(h) * 0.6f32,
+                y: y + 0.2f32 + unit_signed(h >> 24u64) * 0.6f32,
+                z: z + unit_signed(h >> 40u64) * 0.6f32,
+                vx: unit_signed(hv) * 0.25f32,
+                vy: 0.15f32 + unit_signed(hv >> 24u64) * 0.2f32,
+                vz: unit_signed(hv >> 40u64) * 0.25f32,
+                kind: KIND_TOTEM, ttl_ticks: 0u16,
+                source: SOURCE_ENTITY_EVENT, born_tick: tick,
+            }
+        } else {
+            Particle {
+                x: x + unit_signed(h) * 0.25f32,
+                y: y + 0.6f32 + unit_signed(h >> 24u64) * 0.25f32,
+                z: z + unit_signed(h >> 40u64) * 0.25f32,
+                vx: unit_signed(hv) * 0.05f32,
+                vy: 0.08f32 + unit_signed(hv >> 24u64) * 0.08f32,
+                vz: unit_signed(hv >> 40u64) * 0.05f32,
+                kind: KIND_HEART, ttl_ticks: 0u16,
+                source: SOURCE_ENTITY_EVENT, born_tick: tick,
+            }
+        }
+        push_particle(mut buf, p, tick)
+        i = i + 1u64
+    }
+    n
+}
+
+/// Expands an entity animation packet into ring entries around (x, y, z), the
+/// entity anchor the tracker resolved. Animation 4 (crit) emits
+/// ENTITY_ANIMATION_CRIT_COUNT "crit" particles; animation 5 (enchanted crit)
+/// emits ENTITY_ANIMATION_ENCHANTED_COUNT "enchanted_hit" particles. Every
+/// other animation number converts to nothing.
+/// 未驗證: the animation numbers and burst counts are heuristics from the
+/// review correction; the snapshot only types animation as u8.
+pub fn apply_entity_animation(
+    mut buf: ParticleBuffer,
+    ev: EntityAnimation,
+    x: f32,
+    y: f32,
+    z: f32,
+    tick: u32,
+) -> u64 {
+    let kind = KIND_UNKNOWN
+    let n = 0u64
+    if ev.animation == ENTITY_ANIMATION_CRIT {
+        kind = KIND_CRIT
+        n = ENTITY_ANIMATION_CRIT_COUNT
+    } else if ev.animation == ENTITY_ANIMATION_ENCHANTED_CRIT {
+        kind = KIND_ENCHANTED_CRIT
+        n = ENTITY_ANIMATION_ENCHANTED_COUNT
+    } else {
+        return 0u64
+    }
+    let seed = mix64(
+        ev.entity_id.to_i64().to_u64()
+            ^ (ev.animation.to_u64() << 56u64)
+            ^ (tick.to_u64() << 20u64)
+    )
+    let i = 0u64
+    while i < n {
+        let h = index_seed(seed, i)
+        let hv = mix64(h ^ 0x94D049BB133111EBu64)
+        let p = Particle {
+            x: x + unit_signed(h) * 0.35f32,
+            y: y + unit_signed(h >> 24u64) * 0.35f32,
+            z: z + unit_signed(h >> 40u64) * 0.35f32,
+            vx: unit_signed(hv) * 0.15f32,
+            vy: 0.10f32 + unit_signed(hv >> 24u64) * 0.12f32,
+            vz: unit_signed(hv >> 40u64) * 0.15f32,
+            kind: kind, ttl_ticks: 0u16,
+            source: SOURCE_ENTITY_ANIMATION, born_tick: tick,
+        }
+        push_particle(mut buf, p, tick)
+        i = i + 1u64
+    }
+    n
+}

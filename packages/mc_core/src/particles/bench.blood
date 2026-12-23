@@ -1,0 +1,111 @@
+namespace particles
+
+// Rerunnable measurements for the clustering hot path. Run with:
+//   blood bench -k cluster
+// The functions follow the std.perf.Bencher contract: one mut Bencher, u64
+// return, no needs/fails/requires. Bench runs build in release with overflow
+// checks kept by the toolchain default.
+
+/// Fills the ring buffer with 4096 clustered particles: 16 spatial patches of
+/// 256 same-kind particles jittered inside roughly three blocks.
+fn bench_fill_clustered(mut buf: ParticleBuffer, tick: u32) {
+    let n = 0u64
+    while n < PARTICLE_CAPACITY {
+        let patch = n / 256u64
+        let inner = n % 256u64
+        let px = (patch % 4u64).to_f32() * 12.0f32
+        let py = ((patch / 4u64) % 4u64).to_f32() * 10.0f32 + 64.0f32
+        let h = mix64(n + 0x2000u64)
+        let ox = unit_signed(h) * 1.1f32
+        let oz = unit_signed(h >> 24u64) * 1.1f32
+        let k = patch % 4u64
+        let kind = if k == 0u64 {
+            KIND_FLAME
+        } else if k == 1u64 {
+            KIND_REDSTONE
+        } else if k == 2u64 {
+            KIND_EFFECT
+        } else {
+            KIND_TRAIL
+        }
+        let p = Particle {
+            x: px + 0.5f32 + ox,
+            y: py + (inner % 16u64).to_f32() * 0.2f32,
+            z: 0.5f32 + oz,
+            vx: 0.0f32, vy: 0.02f32, vz: 0.0f32,
+            kind: kind, ttl_ticks: 60u16, source: SOURCE_UNKNOWN, born_tick: tick,
+        }
+        push_particle(mut buf, p, tick)
+        n = n + 1u64
+    }
+}
+
+/// Fills the ring buffer with 4096 isolated particles spread on a 16 x 16
+/// lattice 20 blocks apart: the worst case where every particle is its own
+/// cluster and every cell is occupied.
+fn bench_fill_dispersed(mut buf: ParticleBuffer, tick: u32) {
+    let n = 0u64
+    while n < PARTICLE_CAPACITY {
+        let ix = n % 16u64
+        let iy = (n / 16u64) % 16u64
+        let iz = n / 256u64
+        let p = Particle {
+            x: ix.to_f32() * 20.0f32 + 0.5f32,
+            y: iy.to_f32() * 20.0f32 + 64.5f32,
+            z: iz.to_f32() * 20.0f32 + 0.5f32,
+            vx: 0.0f32, vy: 0.0f32, vz: 0.0f32,
+            kind: KIND_SMOKE, ttl_ticks: 60u16, source: SOURCE_UNKNOWN, born_tick: tick,
+        }
+        push_particle(mut buf, p, tick)
+        n = n + 1u64
+    }
+}
+
+/// Clustering a full 4096-particle buffer of 16 mixed-kind patches, with
+/// cross-tick duration tracking active (ticks cycle 1..4).
+pub fn bench_cluster_full_buffer(mut b: std.perf.Bencher) -> u64 {
+    let buf = ParticleBuffer.new()
+    bench_fill_clustered(mut buf, 1u32)
+    let c = Clusterer.new()
+    let acc = 0u64
+    let k = 0u64
+    while b.step() {
+        let n = cluster_tick(mut c, buf, 1u32 + (k % 4u64).to_u32())
+        acc = acc + n
+        k = k + 1u64
+    }
+    acc
+}
+
+/// Clustering plus the Top-K projection over the same full buffer.
+pub fn bench_cluster_and_top_k(mut b: std.perf.Bencher) -> u64 {
+    let buf = ParticleBuffer.new()
+    bench_fill_clustered(mut buf, 1u32)
+    let c = Clusterer.new()
+    let out: [ParticleCluster; 16] = [ParticleCluster.empty(); 16]
+    let acc = 0u64
+    let k = 0u64
+    while b.step() {
+        let n = cluster_tick(mut c, buf, 1u32 + (k % 4u64).to_u32())
+        let m = top_k(mut c, 16u64, mut out)
+        acc = acc + n + m
+        k = k + 1u64
+    }
+    acc
+}
+
+/// Worst case: 4096 dispersed singletons, so the cluster table fills to its
+/// 4096-entry bound and every particle becomes its own cluster.
+pub fn bench_cluster_dispersed_buffer(mut b: std.perf.Bencher) -> u64 {
+    let buf = ParticleBuffer.new()
+    bench_fill_dispersed(mut buf, 1u32)
+    let c = Clusterer.new()
+    let acc = 0u64
+    let k = 0u64
+    while b.step() {
+        let n = cluster_tick(mut c, buf, 1u32 + (k % 4u64).to_u32())
+        acc = acc + n
+        k = k + 1u64
+    }
+    acc
+}

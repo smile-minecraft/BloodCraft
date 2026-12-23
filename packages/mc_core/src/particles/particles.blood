@@ -1,0 +1,1273 @@
+namespace particles
+
+// Dual-source particle perception: a fixed 4096-entry SoA ring buffer fed by
+// decoded protocol events and by the local ambient synthesizer, plus a
+// deterministic spatial-grid clusterer and Top-K projection.
+//
+// Nothing on the hot path allocates: every table is a fixed-size array inside
+// a value struct, so a cluster tick and a Top-K projection only rewrite fields
+// that already exist.
+//
+// Provenance (26.1, protocol 775):
+// - Particle names and registry ids named in comments come from
+//   packages/mc_proto/src/generated/particles.blood (PARTICLE_NAMES).
+// - Packet field shapes are in tools/codegen/spec/26.1/protocol.json.
+// - The snapshot has no particle lifetimes, emission rates, burst counts,
+//   event-id tables or ranking weights. Every such constant below is a
+//   tunable heuristic and is marked 未驗證.
+
+/// Capacity of the particle ring buffer.
+pub const PARTICLE_CAPACITY: u64 = 4096u64
+/// Ring mask (PARTICLE_CAPACITY is a power of two).
+const PARTICLE_MASK: u64 = 4095u64
+/// Capacity of the cluster table: at most one cluster per particle.
+pub const CLUSTER_CAPACITY: u64 = 4096u64
+/// Capacity of the typed spatial cells: at most one per particle.
+const CELL_CAPACITY: u64 = 4096u64
+/// Direct-mapped spatial buckets: 32 x 32 x 32.
+const BUCKET_COUNT: u64 = 32768u64
+/// Direct-mapped history buckets: 16 x 16 x 16.
+const HISTORY_BUCKETS: u64 = 4096u64
+/// Largest K a Top-K projection accepts. 未驗證: internal API bound.
+pub const MAX_TOP_K: u64 = 16u64
+/// Default grid cell edge in blocks. Same-kind particles in the same cell, or
+/// in cells that touch (26-adjacency), form one connected cluster.
+/// 未驗證: the 2.0-block edge is a clustering heuristic, not vanilla data.
+pub const DEFAULT_CELL_SIZE: f32 = 2.0f32
+/// Sentinel for "no slot".
+const NONE_SLOT: u16 = 0xFFFFu16
+/// Sentinel for "no history entry".
+const NONE_HIST: u64 = 0xFFFFFFFFFFFFFFFFu64
+/// Coordinate clamp so cell math cannot overflow. 未驗證: the 30,000,000
+/// magnitude mirrors the vanilla world-border scale (~29,999,984), not a
+/// value in the 26.1 snapshot; it only guards floor_i32/cell arithmetic.
+const COORD_LIMIT: f32 = 30000000.0f32
+
+// --- particle kinds ---------------------------------------------------------
+
+pub const KIND_UNKNOWN: u16 = 0u16
+/// Torch / fire flame (vanilla particle "flame", id 32).
+pub const KIND_FLAME: u16 = 1u16
+/// Plain smoke (vanilla particle "smoke", id 62).
+pub const KIND_SMOKE: u16 = 2u16
+/// Critical-hit burst (vanilla particle "crit", id 6).
+pub const KIND_CRIT: u16 = 3u16
+/// Effect / spell cloud (vanilla particle "effect", id 16).
+pub const KIND_EFFECT: u16 = 4u16
+/// Water splash and bubbles (vanilla "splash" id 70 / "fishing" id 31).
+pub const KIND_WATER_SPLASH: u16 = 5u16
+/// Entity movement trail mote (vanilla "trail", id 49).
+pub const KIND_TRAIL: u16 = 6u16
+/// Powered redstone dust (vanilla "dust", id 14).
+pub const KIND_REDSTONE: u16 = 7u16
+/// Campfire smoke (vanilla "campfire_cosy_smoke", id 77).
+pub const KIND_CAMPFIRE_SMOKE: u16 = 8u16
+/// Soul campfire smoke. 未驗證: mapped to vanilla "soul" (id 41); the exact
+/// vanilla particle for a soul campfire ambient puff is not in the snapshot.
+pub const KIND_SOUL_SMOKE: u16 = 9u16
+/// Nether portal mote (vanilla "portal", id 60).
+pub const KIND_PORTAL: u16 = 10u16
+/// Dripping water (vanilla "dripping_dripstone_water", id 97).
+pub const KIND_DRIPPING_WATER: u16 = 11u16
+/// Dripping lava (vanilla "dripping_dripstone_lava", id 95).
+pub const KIND_DRIPPING_LAVA: u16 = 12u16
+/// Block-break debris. 未驗證: vanilla emits block dust/block_crumble per
+/// broken state; this module aggregates it into one debris kind.
+pub const KIND_BLOCK_DEBRIS: u16 = 13u16
+/// Heart pop (vanilla particle "heart", id 45).
+pub const KIND_HEART: u16 = 14u16
+/// Totem-of-undying burst (vanilla "totem_of_undying", id 68).
+pub const KIND_TOTEM: u16 = 15u16
+/// Enchanted critical-hit sparkle (vanilla "enchanted_hit", id 18).
+pub const KIND_ENCHANTED_CRIT: u16 = 16u16
+
+// --- semantic labels --------------------------------------------------------
+
+pub const LABEL_UNKNOWN: u16 = 0u16
+pub const LABEL_FISHING_SPLASH: u16 = 1u16
+pub const LABEL_POTION_CLOUD: u16 = 2u16
+pub const LABEL_CRIT_BURST: u16 = 3u16
+pub const LABEL_TRAIL: u16 = 4u16
+pub const LABEL_TORCH_FLAME: u16 = 5u16
+pub const LABEL_CAMPFIRE_SMOKE: u16 = 6u16
+pub const LABEL_SOUL_FIRE: u16 = 7u16
+pub const LABEL_PORTAL_SWIRL: u16 = 8u16
+pub const LABEL_REDSTONE_DUST: u16 = 9u16
+pub const LABEL_WATER_DRIP: u16 = 10u16
+pub const LABEL_LAVA_DRIP: u16 = 11u16
+pub const LABEL_DEBRIS_BURST: u16 = 12u16
+pub const LABEL_SMOKE: u16 = 13u16
+pub const LABEL_HEART: u16 = 14u16
+pub const LABEL_TOTEM: u16 = 15u16
+
+// --- particle sources -------------------------------------------------------
+
+pub const SOURCE_UNKNOWN: u8 = 0u8
+/// Decoded LevelParticles packet (source A).
+pub const SOURCE_LEVEL_PARTICLES: u8 = 1u8
+/// Decoded World Event packet (source A).
+pub const SOURCE_WORLD_EVENT: u8 = 2u8
+/// Decoded Entity Event (entity_status) packet (source A).
+pub const SOURCE_ENTITY_EVENT: u8 = 3u8
+/// Local ambient synthesizer (source B).
+pub const SOURCE_AMBIENT: u8 = 4u8
+/// Decoded Entity Animation packet (source A).
+pub const SOURCE_ENTITY_ANIMATION: u8 = 5u8
+
+/// Stable display name of a particle kind.
+pub fn kind_name(kind: u16) -> str {
+    if kind == KIND_FLAME {
+        "flame"
+    } else if kind == KIND_SMOKE {
+        "smoke"
+    } else if kind == KIND_CRIT {
+        "crit"
+    } else if kind == KIND_EFFECT {
+        "effect"
+    } else if kind == KIND_WATER_SPLASH {
+        "water_splash"
+    } else if kind == KIND_TRAIL {
+        "trail"
+    } else if kind == KIND_REDSTONE {
+        "redstone"
+    } else if kind == KIND_CAMPFIRE_SMOKE {
+        "campfire_smoke"
+    } else if kind == KIND_SOUL_SMOKE {
+        "soul_smoke"
+    } else if kind == KIND_PORTAL {
+        "portal"
+    } else if kind == KIND_DRIPPING_WATER {
+        "dripping_water"
+    } else if kind == KIND_DRIPPING_LAVA {
+        "dripping_lava"
+    } else if kind == KIND_BLOCK_DEBRIS {
+        "block_debris"
+    } else if kind == KIND_HEART {
+        "heart"
+    } else if kind == KIND_TOTEM {
+        "totem_of_undying"
+    } else if kind == KIND_ENCHANTED_CRIT {
+        "enchanted_hit"
+    } else {
+        "unknown"
+    }
+}
+
+/// Default lifetime in ticks for a kind when the caller leaves ttl_ticks at 0.
+/// 未驗證: the 26.1 snapshot lists no particle lifetimes; every value here is
+/// a display heuristic tuned for this module's fixed tick budgets.
+pub fn default_ttl(kind: u16) -> u16 {
+    if kind == KIND_FLAME {
+        8u16
+    } else if kind == KIND_SMOKE {
+        20u16
+    } else if kind == KIND_CRIT {
+        6u16
+    } else if kind == KIND_EFFECT {
+        30u16
+    } else if kind == KIND_WATER_SPLASH {
+        12u16
+    } else if kind == KIND_TRAIL {
+        10u16
+    } else if kind == KIND_REDSTONE {
+        16u16
+    } else if kind == KIND_CAMPFIRE_SMOKE {
+        40u16
+    } else if kind == KIND_SOUL_SMOKE {
+        40u16
+    } else if kind == KIND_PORTAL {
+        25u16
+    } else if kind == KIND_DRIPPING_WATER {
+        15u16
+    } else if kind == KIND_DRIPPING_LAVA {
+        20u16
+    } else if kind == KIND_BLOCK_DEBRIS {
+        20u16
+    } else if kind == KIND_HEART {
+        10u16
+    } else if kind == KIND_TOTEM {
+        20u16
+    } else if kind == KIND_ENCHANTED_CRIT {
+        6u16
+    } else {
+        10u16
+    }
+}
+
+/// Semantic label of a particle kind.
+pub fn label_of_kind(kind: u16) -> u16 {
+    if kind == KIND_FLAME {
+        LABEL_TORCH_FLAME
+    } else if kind == KIND_SMOKE {
+        LABEL_SMOKE
+    } else if kind == KIND_CRIT {
+        LABEL_CRIT_BURST
+    } else if kind == KIND_EFFECT {
+        LABEL_POTION_CLOUD
+    } else if kind == KIND_WATER_SPLASH {
+        LABEL_FISHING_SPLASH
+    } else if kind == KIND_TRAIL {
+        LABEL_TRAIL
+    } else if kind == KIND_REDSTONE {
+        LABEL_REDSTONE_DUST
+    } else if kind == KIND_CAMPFIRE_SMOKE {
+        LABEL_CAMPFIRE_SMOKE
+    } else if kind == KIND_SOUL_SMOKE {
+        LABEL_SOUL_FIRE
+    } else if kind == KIND_PORTAL {
+        LABEL_PORTAL_SWIRL
+    } else if kind == KIND_DRIPPING_WATER {
+        LABEL_WATER_DRIP
+    } else if kind == KIND_DRIPPING_LAVA {
+        LABEL_LAVA_DRIP
+    } else if kind == KIND_BLOCK_DEBRIS {
+        LABEL_DEBRIS_BURST
+    } else if kind == KIND_HEART {
+        LABEL_HEART
+    } else if kind == KIND_TOTEM {
+        LABEL_TOTEM
+    } else if kind == KIND_ENCHANTED_CRIT {
+        LABEL_CRIT_BURST
+    } else {
+        LABEL_UNKNOWN
+    }
+}
+
+/// Stable display name of a semantic label.
+pub fn label_name(label: u16) -> str {
+    if label == LABEL_FISHING_SPLASH {
+        "fishing_splash"
+    } else if label == LABEL_POTION_CLOUD {
+        "potion_cloud"
+    } else if label == LABEL_CRIT_BURST {
+        "crit_burst"
+    } else if label == LABEL_TRAIL {
+        "trail"
+    } else if label == LABEL_TORCH_FLAME {
+        "torch_flame"
+    } else if label == LABEL_CAMPFIRE_SMOKE {
+        "campfire_smoke"
+    } else if label == LABEL_SOUL_FIRE {
+        "soul_fire"
+    } else if label == LABEL_PORTAL_SWIRL {
+        "portal_swirl"
+    } else if label == LABEL_REDSTONE_DUST {
+        "redstone_dust"
+    } else if label == LABEL_WATER_DRIP {
+        "water_drip"
+    } else if label == LABEL_LAVA_DRIP {
+        "lava_drip"
+    } else if label == LABEL_DEBRIS_BURST {
+        "debris_burst"
+    } else if label == LABEL_SMOKE {
+        "smoke"
+    } else if label == LABEL_HEART {
+        "heart"
+    } else if label == LABEL_TOTEM {
+        "totem_of_undying"
+    } else {
+        "unknown"
+    }
+}
+
+/// Priority weight a label gives a cluster when ranking Top-K projections.
+/// 未驗證: ranking weights are this module's heuristic; no snapshot source.
+pub fn label_weight(label: u16) -> f32 {
+    if label == LABEL_CRIT_BURST {
+        2.0f32
+    } else if label == LABEL_FISHING_SPLASH {
+        1.8f32
+    } else if label == LABEL_POTION_CLOUD {
+        1.7f32
+    } else if label == LABEL_PORTAL_SWIRL {
+        1.4f32
+    } else if label == LABEL_LAVA_DRIP {
+        1.3f32
+    } else if label == LABEL_TRAIL {
+        1.2f32
+    } else if label == LABEL_TORCH_FLAME {
+        1.0f32
+    } else if label == LABEL_CAMPFIRE_SMOKE {
+        0.9f32
+    } else if label == LABEL_SOUL_FIRE {
+        0.9f32
+    } else if label == LABEL_REDSTONE_DUST {
+        0.8f32
+    } else if label == LABEL_WATER_DRIP {
+        0.7f32
+    } else if label == LABEL_DEBRIS_BURST {
+        0.6f32
+    } else if label == LABEL_SMOKE {
+        0.5f32
+    } else if label == LABEL_HEART {
+        0.8f32
+    } else if label == LABEL_TOTEM {
+        1.6f32
+    } else {
+        0.3f32
+    }
+}
+
+// --- particle value type and SoA ring buffer --------------------------------
+
+/// One particle as passed to the buffer or read back from it. born_tick is
+/// ignored on push (the tick argument is authoritative) and filled in on read.
+@derive(Copy)
+pub struct Particle {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub vx: f32 = 0.0f32
+    pub vy: f32 = 0.0f32
+    pub vz: f32 = 0.0f32
+    pub kind: u16 = KIND_UNKNOWN
+    pub ttl_ticks: u16 = 0u16
+    pub source: u8 = SOURCE_UNKNOWN
+    pub born_tick: u32 = 0u32
+}
+
+/// A particle resting at a position with no velocity, default lifetime.
+pub fn particle_at(x: f32, y: f32, z: f32, kind: u16) -> Particle {
+    Particle {
+        x: x, y: y, z: z, vx: 0.0f32, vy: 0.0f32, vz: 0.0f32, kind: kind,
+        ttl_ticks: 0u16, source: SOURCE_UNKNOWN, born_tick: 0u32,
+    }
+}
+
+/// Fixed 4096-entry SoA ring buffer. The write cursor wraps and overwrites the
+/// oldest slot; ttls[slot] == 0 marks a slot that has never been written since
+/// clear, so stale slots read as dead without clearing each array.
+pub struct ParticleBuffer {
+    xs: [f32; 4096]
+    ys: [f32; 4096]
+    zs: [f32; 4096]
+    vxs: [f32; 4096]
+    vys: [f32; 4096]
+    vzs: [f32; 4096]
+    kinds: [u16; 4096]
+    ttls: [u16; 4096]
+    borns: [u32; 4096]
+    sources: [u8; 4096]
+    write: u64
+    filled: u64
+    pushed: u64
+    overwritten: u64
+}
+
+pub fn ParticleBuffer.new() -> ParticleBuffer {
+    ParticleBuffer {
+        xs: [0.0f32; 4096],
+        ys: [0.0f32; 4096],
+        zs: [0.0f32; 4096],
+        vxs: [0.0f32; 4096],
+        vys: [0.0f32; 4096],
+        vzs: [0.0f32; 4096],
+        kinds: [0u16; 4096],
+        ttls: [0u16; 4096],
+        borns: [0u32; 4096],
+        sources: [0u8; 4096],
+        write: 0u64,
+        filled: 0u64,
+        pushed: 0u64,
+        overwritten: 0u64,
+    }
+}
+
+/// Drops every slot and resets the counters and the write cursor.
+pub fn ParticleBuffer.clear(mut b: ParticleBuffer) {
+    b.ttls = [0u16; 4096]
+    b.write = 0u64
+    b.filled = 0u64
+    b.pushed = 0u64
+    b.overwritten = 0u64
+}
+
+pub fn ParticleBuffer.len(b: ParticleBuffer) -> u64 {
+    b.filled
+}
+
+pub fn ParticleBuffer.capacity() -> u64 {
+    PARTICLE_CAPACITY
+}
+
+pub fn ParticleBuffer.pushed(b: ParticleBuffer) -> u64 {
+    b.pushed
+}
+
+pub fn ParticleBuffer.overwritten(b: ParticleBuffer) -> u64 {
+    b.overwritten
+}
+
+pub fn ParticleBuffer.write_cursor(b: ParticleBuffer) -> u64 {
+    b.write
+}
+
+fn clamp_coord(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        return 0.0f32
+    }
+    if v > COORD_LIMIT {
+        return COORD_LIMIT
+    }
+    if v < -COORD_LIMIT {
+        return -COORD_LIMIT
+    }
+    v
+}
+
+/// Appends one particle at the ring cursor, overwriting the oldest slot once
+/// the buffer is full, and returns the slot it was written to.
+pub fn push_particle(mut b: ParticleBuffer, p: Particle, tick: u32) -> u64 {
+    let slot = b.write & PARTICLE_MASK
+    let ttl = if p.ttl_ticks == 0u16 { default_ttl(p.kind) } else { p.ttl_ticks }
+    if b.ttls[slot] != 0u16 {
+        b.overwritten = b.overwritten + 1u64
+    } else if b.filled < PARTICLE_CAPACITY {
+        b.filled = b.filled + 1u64
+    }
+    b.xs[slot] = clamp_coord(p.x)
+    b.ys[slot] = clamp_coord(p.y)
+    b.zs[slot] = clamp_coord(p.z)
+    b.vxs[slot] = clamp_coord(p.vx)
+    b.vys[slot] = clamp_coord(p.vy)
+    b.vzs[slot] = clamp_coord(p.vz)
+    b.kinds[slot] = p.kind
+    b.ttls[slot] = ttl
+    b.borns[slot] = tick
+    b.sources[slot] = p.source
+    b.write = b.write + 1u64
+    b.pushed = b.pushed + 1u64
+    slot
+}
+
+/// A slot is alive when it was written and tick is in [born, born + ttl).
+pub fn particle_alive(b: ParticleBuffer, slot: u64, tick: u32) -> bool {
+    if slot >= PARTICLE_CAPACITY {
+        return false
+    }
+    let ttl = b.ttls[slot]
+    if ttl == 0u16 {
+        return false
+    }
+    let born = b.borns[slot]
+    if tick < born {
+        return false
+    }
+    (tick - born) < ttl.to_u32()
+}
+
+/// The stored particle in a slot, or .None when the slot was never written.
+pub fn particle_at_slot(b: ParticleBuffer, slot: u64) -> Option<Particle> {
+    if slot >= PARTICLE_CAPACITY {
+        return .None
+    }
+    if b.ttls[slot] == 0u16 {
+        return .None
+    }
+    .Some(Particle {
+        x: b.xs[slot], y: b.ys[slot], z: b.zs[slot],
+        vx: b.vxs[slot], vy: b.vys[slot], vz: b.vzs[slot],
+        kind: b.kinds[slot], ttl_ticks: b.ttls[slot],
+        source: b.sources[slot], born_tick: b.borns[slot],
+    })
+}
+
+/// Number of slots alive at tick.
+pub fn alive_count(b: ParticleBuffer, tick: u32) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < PARTICLE_CAPACITY {
+        if particle_alive(b, i, tick) {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+// --- clusters ---------------------------------------------------------------
+
+/// One clustered group of same-kind nearby particles. All fields are plain
+/// values so copying a cluster out of the table is a fixed-size copy.
+@derive(Copy)
+pub struct ParticleCluster {
+    pub kind: u16
+    pub label: u16
+    pub centroid_x: f32
+    pub centroid_y: f32
+    pub centroid_z: f32
+    pub avg_vx: f32
+    pub avg_vy: f32
+    pub avg_vz: f32
+    pub radius: f32
+    pub score: f32
+    pub count: u32
+    /// Consecutive ticks this cluster has been observed (1 for a new cluster).
+    pub duration_ticks: u32
+}
+
+pub fn ParticleCluster.empty() -> ParticleCluster {
+    ParticleCluster {
+        kind: KIND_UNKNOWN,
+        label: LABEL_UNKNOWN,
+        centroid_x: 0.0f32,
+        centroid_y: 0.0f32,
+        centroid_z: 0.0f32,
+        avg_vx: 0.0f32,
+        avg_vy: 0.0f32,
+        avg_vz: 0.0f32,
+        radius: 0.0f32,
+        score: 0.0f32,
+        count: 0u32,
+        duration_ticks: 0u32,
+    }
+}
+
+/// Deterministic score used for Top-K ranking. 未驗證: the 0.125 per-tick
+/// persistence bonus is a heuristic, not vanilla data.
+fn cluster_score(label: u16, count: u32, duration_ticks: u32) -> f32 {
+    let persistence = 1.0f32 + (duration_ticks.to_f32() - 1.0f32) * 0.125f32
+    label_weight(label) * count.to_f32() * persistence
+}
+
+// --- deterministic hashing --------------------------------------------------
+
+/// 64-bit mix used for keyed offsets and ambient phases. Wraps on purpose.
+@overflow(wrap)
+fn mix64(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Uniform value in [-1, 1) from the low 24 bits of h.
+fn unit_signed(h: u64) -> f32 {
+    let scaled = (h & 0xFFFFFFu64).to_f32() * (2.0f32 / 16777216.0f32)
+    scaled - 1.0f32
+}
+
+/// Rounds x down to i32, clamping far values and treating NaN as the low edge.
+fn floor_i32(x: f32) -> i32 {
+    if !(x > -1000000.0f32) {
+        return -1000000
+    }
+    if x >= 1000000.0f32 {
+        return 1000000
+    }
+    let t = x.to_i32_sat()
+    if t.to_f32() > x {
+        t - 1
+    } else {
+        t
+    }
+}
+
+fn bucket_of(ix: i32, iy: i32, iz: i32) -> u64 {
+    ((ix & 31).to_u64()) | (((iy & 31).to_u64()) << 5u64) | (((iz & 31).to_u64()) << 10u64)
+}
+
+fn hist_bucket_of(ix: i32, iy: i32, iz: i32) -> u64 {
+    ((ix & 15).to_u64()) | (((iy & 15).to_u64()) << 4u64) | (((iz & 15).to_u64()) << 8u64)
+}
+
+// --- clusterer --------------------------------------------------------------
+
+/// Per-tick spatial clusterer: a direct-mapped spatial hash of (cell, kind),
+/// union-find over the 26-adjacent cells, fixed cluster table, and a
+/// fixed-size history table that carries duration_ticks across consecutive
+/// ticks. Every table lives inside this value; no tick allocates.
+pub struct Clusterer {
+    cell_size: f32
+    buckets: [u16; 32768]
+    cell_x: [i32; 4096]
+    cell_y: [i32; 4096]
+    cell_z: [i32; 4096]
+    cell_kind: [u16; 4096]
+    cell_next: [u16; 4096]
+    cell_head: [u16; 4096]
+    cell_parent: [u16; 4096]
+    particle_next: [u16; 4096]
+    particle_cell: [u16; 4096]
+    root_cluster: [u16; 4096]
+    radius_sq: [f32; 4096]
+    cell_count: u32
+    clusters: [ParticleCluster; 4096]
+    cluster_count: u32
+    hist_buckets: [u16; 4096]
+    hist_x: [i32; 4096]
+    hist_y: [i32; 4096]
+    hist_z: [i32; 4096]
+    hist_kind: [u16; 4096]
+    hist_next: [u16; 4096]
+    hist_cx: [f32; 4096]
+    hist_cy: [f32; 4096]
+    hist_cz: [f32; 4096]
+    hist_ticks: [u32; 4096]
+    hist_count: u32
+    last_tick: u32
+    has_last_tick: bool
+    picked_gen: [u32; 4096]
+    pick_round: u32
+}
+
+pub fn Clusterer.new() -> Clusterer {
+    let empty = ParticleCluster.empty()
+    Clusterer {
+        cell_size: DEFAULT_CELL_SIZE,
+        buckets: [0u16; 32768],
+        cell_x: [0i32; 4096],
+        cell_y: [0i32; 4096],
+        cell_z: [0i32; 4096],
+        cell_kind: [0u16; 4096],
+        cell_next: [0u16; 4096],
+        cell_head: [0u16; 4096],
+        cell_parent: [0u16; 4096],
+        particle_next: [0u16; 4096],
+        particle_cell: [0u16; 4096],
+        root_cluster: [0u16; 4096],
+        radius_sq: [0.0f32; 4096],
+        cell_count: 0u32,
+        clusters: [empty; 4096],
+        cluster_count: 0u32,
+        hist_buckets: [0u16; 4096],
+        hist_x: [0i32; 4096],
+        hist_y: [0i32; 4096],
+        hist_z: [0i32; 4096],
+        hist_kind: [0u16; 4096],
+        hist_next: [0u16; 4096],
+        hist_cx: [0.0f32; 4096],
+        hist_cy: [0.0f32; 4096],
+        hist_cz: [0.0f32; 4096],
+        hist_ticks: [0u32; 4096],
+        hist_count: 0u32,
+        last_tick: 0u32,
+        has_last_tick: false,
+        picked_gen: [0u32; 4096],
+        pick_round: 0u32,
+    }
+}
+
+pub fn Clusterer.cell_size(c: Clusterer) -> f32 {
+    c.cell_size
+}
+
+/// Changes the cell edge. History is dropped because its cells were measured
+/// with the old size.
+pub fn Clusterer.set_cell_size(mut c: Clusterer, size: f32) {
+    let s = size
+    if std.f32.is_nan(s) || s < 0.25f32 {
+        s = 0.25f32
+    }
+    if s > 64.0f32 {
+        s = 64.0f32
+    }
+    c.cell_size = s
+    c.hist_count = 0u32
+    c.has_last_tick = false
+}
+
+pub fn Clusterer.cluster_count(c: Clusterer) -> u64 {
+    c.cluster_count.to_u64()
+}
+
+pub fn Clusterer.cluster_at(c: Clusterer, index: u64) -> Option<ParticleCluster> {
+    if index >= c.cluster_count.to_u64() {
+        return .None
+    }
+    .Some(c.clusters[index])
+}
+
+fn find_or_insert_cell(mut c: Clusterer, ix: i32, iy: i32, iz: i32, kind: u16) -> u16 {
+    let bucket = bucket_of(ix, iy, iz)
+    let head = c.buckets[bucket]
+    let link = head
+    while link != 0u16 {
+        let slot = (link - 1u16).to_u64()
+        if c.cell_x[slot] == ix && c.cell_y[slot] == iy && c.cell_z[slot] == iz && c.cell_kind[slot] == kind {
+            return (slot.to_u32()).to_u16()
+        }
+        link = c.cell_next[slot]
+    }
+    let count = c.cell_count.to_u64()
+    if count >= CELL_CAPACITY {
+        return NONE_SLOT
+    }
+    c.cell_x[count] = ix
+    c.cell_y[count] = iy
+    c.cell_z[count] = iz
+    c.cell_kind[count] = kind
+    c.cell_head[count] = 0u16
+    c.cell_parent[count] = count.to_u16()
+    c.cell_next[count] = head
+    c.root_cluster[count] = NONE_SLOT
+    c.buckets[bucket] = count.to_u16() + 1u16
+    c.cell_count = c.cell_count + 1u32
+    count.to_u16()
+}
+
+fn find_cell(c: Clusterer, ix: i32, iy: i32, iz: i32, kind: u16) -> u16 {
+    let bucket = bucket_of(ix, iy, iz)
+    let link = c.buckets[bucket]
+    while link != 0u16 {
+        let slot = (link - 1u16).to_u64()
+        if c.cell_x[slot] == ix && c.cell_y[slot] == iy && c.cell_z[slot] == iz && c.cell_kind[slot] == kind {
+            return slot.to_u16()
+        }
+        link = c.cell_next[slot]
+    }
+    NONE_SLOT
+}
+
+fn uf_find(mut c: Clusterer, slot: u16) -> u16 {
+    let x = slot
+    while c.cell_parent[x] != x {
+        let p = c.cell_parent[x]
+        let gp = c.cell_parent[p]
+        c.cell_parent[x] = gp
+        x = gp
+    }
+    x
+}
+
+fn uf_union(mut c: Clusterer, a: u16, b: u16) {
+    let ra = uf_find(mut c, a)
+    let rb = uf_find(mut c, b)
+    if ra == rb {
+        return
+    }
+    if ra < rb {
+        c.cell_parent[rb] = ra
+    } else {
+        c.cell_parent[ra] = rb
+    }
+}
+
+/// Probes one history cell for a same-kind entry within the limit and returns
+/// the improved (best slot, best squared distance) pair.
+fn history_probe_cell(
+    c: Clusterer,
+    ix: i32,
+    iy: i32,
+    iz: i32,
+    kind: u16,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    best_h: u64,
+    best_d: f32,
+) -> (u64, f32) {
+    let bucket = hist_bucket_of(ix, iy, iz)
+    let bh = best_h
+    let bd = best_d
+    let link = c.hist_buckets[bucket]
+    while link != 0u16 {
+        let h = (link - 1u16).to_u64()
+        if c.hist_ticks[h] != 0u32 && c.hist_kind[h] == kind
+            && c.hist_x[h] == ix && c.hist_y[h] == iy && c.hist_z[h] == iz {
+            let dx = c.hist_cx[h] - cx
+            let dy = c.hist_cy[h] - cy
+            let dz = c.hist_cz[h] - cz
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 <= bd && (bh == NONE_HIST || d2 < bd) {
+                bh = h
+                bd = d2
+            }
+        }
+        link = c.hist_next[h]
+    }
+    (bh, bd)
+}
+
+/// Finds the closest unconsumed history cluster of the same kind within
+/// match_sq of (cx, cy, cz), consumes it, and returns its previous duration
+/// (0 when there was no match). The centroid cell is probed first so a cluster
+/// that stays put matches in one probe.
+fn history_consume(
+    mut c: Clusterer,
+    ix: i32,
+    iy: i32,
+    iz: i32,
+    kind: u16,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    match_sq: f32,
+) -> u32 {
+    if c.hist_count == 0u32 {
+        return 0u32
+    }
+    let best_h = NONE_HIST
+    let best_d = match_sq
+    let first = history_probe_cell(c, ix, iy, iz, kind, cx, cy, cz, best_h, best_d)
+    best_h = first.0
+    best_d = first.1
+    if best_h == NONE_HIST {
+        let dx0 = -1i32
+        while dx0 <= 1i32 {
+            let dy0 = -1i32
+            while dy0 <= 1i32 {
+                let dz0 = -1i32
+                while dz0 <= 1i32 {
+                    if dx0 != 0i32 || dy0 != 0i32 || dz0 != 0i32 {
+                        let got = history_probe_cell(
+                            c, ix + dx0, iy + dy0, iz + dz0, kind, cx, cy, cz, best_h, best_d,
+                        )
+                        best_h = got.0
+                        best_d = got.1
+                    }
+                    dz0 = dz0 + 1i32
+                }
+                dy0 = dy0 + 1i32
+            }
+            dx0 = dx0 + 1i32
+        }
+    }
+    if best_h == NONE_HIST {
+        return 0u32
+    }
+    let ticks = c.hist_ticks[best_h]
+    c.hist_ticks[best_h] = 0u32
+    ticks
+}
+
+/// Clusters every alive particle of buf at tick and returns the cluster count.
+///
+/// Rule: particles of the same kind whose grid cells (edge cell_size) are equal
+/// or touch through a face, edge or corner belong to one cluster. Each cluster
+/// reports centroid, radius (max distance from centroid), average velocity,
+/// count, semantic label, the consecutive ticks it has persisted, and score.
+pub fn cluster_tick(mut c: Clusterer, buf: ParticleBuffer, tick: u32) -> u64 {
+    let inv = 1.0f32 / c.cell_size
+    c.buckets = [0u16; 32768]
+    c.cell_count = 0u32
+    c.cluster_count = 0u32
+
+    // 1. Fold alive particles into typed cells.
+    let i = 0u64
+    while i < PARTICLE_CAPACITY {
+        if particle_alive(buf, i, tick) {
+            let ix = floor_i32(buf.xs[i] * inv)
+            let iy = floor_i32(buf.ys[i] * inv)
+            let iz = floor_i32(buf.zs[i] * inv)
+            let slot = find_or_insert_cell(mut c, ix, iy, iz, buf.kinds[i])
+            c.particle_cell[i] = slot
+            if slot != NONE_SLOT {
+                let cs = slot.to_u64()
+                c.particle_next[i] = c.cell_head[cs]
+                c.cell_head[cs] = i.to_u16() + 1u16
+            }
+        } else {
+            c.particle_cell[i] = NONE_SLOT
+        }
+        i = i + 1u64
+    }
+
+    // 2. Union 26-adjacent cells of the same kind, each pair once: the +X
+    // plane (9 offsets), the +Y row (3) and the +Z step (1). Fully unrolled
+    // with the 32-wrap masks and shifted bucket fields derived once per cell.
+    let s = 0u64
+    let cell_total = c.cell_count.to_u64()
+    while s < cell_total {
+        let ix = c.cell_x[s]
+        let iy = c.cell_y[s]
+        let iz = c.cell_z[s]
+        let kind = c.cell_kind[s]
+        let self_slot = s.to_u16()
+        let x0 = ix
+        let x1 = ix + 1i32
+        let ya = iy - 1i32
+        let yb = iy
+        let yc = iy + 1i32
+        let za = iz - 1i32
+        let zb = iz
+        let zc = iz + 1i32
+        let mx0 = ix.to_u64() & 31u64
+        let mx1 = x1.to_u64() & 31u64
+        let my0 = ((iy - 1i32).to_u64() & 31u64) << 5u64
+        let my1 = (iy.to_u64() & 31u64) << 5u64
+        let my2 = ((iy + 1i32).to_u64() & 31u64) << 5u64
+        let mz0 = ((iz - 1i32).to_u64() & 31u64) << 10u64
+        let mz1 = (iz.to_u64() & 31u64) << 10u64
+        let mz2 = ((iz + 1i32).to_u64() & 31u64) << 10u64
+        let nb0 = mx1 | my0 | mz0
+        let link0 = c.buckets[nb0]
+        while link0 != 0u16 {
+            let t0 = (link0 - 1u16).to_u64()
+            if c.cell_x[t0] == x1 && c.cell_y[t0] == ya && c.cell_z[t0] == za
+                && c.cell_kind[t0] == kind {
+                uf_union(mut c, self_slot, t0.to_u16())
+                link0 = 0u16
+            } else {
+                link0 = c.cell_next[t0]
+            }
+        }
+        let nb1 = mx1 | my0 | mz1
+        let link1 = c.buckets[nb1]
+        while link1 != 0u16 {
+            let t1 = (link1 - 1u16).to_u64()
+            if c.cell_x[t1] == x1 && c.cell_y[t1] == ya && c.cell_z[t1] == zb
+                && c.cell_kind[t1] == kind {
+                uf_union(mut c, self_slot, t1.to_u16())
+                link1 = 0u16
+            } else {
+                link1 = c.cell_next[t1]
+            }
+        }
+        let nb2 = mx1 | my0 | mz2
+        let link2 = c.buckets[nb2]
+        while link2 != 0u16 {
+            let t2 = (link2 - 1u16).to_u64()
+            if c.cell_x[t2] == x1 && c.cell_y[t2] == ya && c.cell_z[t2] == zc
+                && c.cell_kind[t2] == kind {
+                uf_union(mut c, self_slot, t2.to_u16())
+                link2 = 0u16
+            } else {
+                link2 = c.cell_next[t2]
+            }
+        }
+        let nb3 = mx1 | my1 | mz0
+        let link3 = c.buckets[nb3]
+        while link3 != 0u16 {
+            let t3 = (link3 - 1u16).to_u64()
+            if c.cell_x[t3] == x1 && c.cell_y[t3] == yb && c.cell_z[t3] == za
+                && c.cell_kind[t3] == kind {
+                uf_union(mut c, self_slot, t3.to_u16())
+                link3 = 0u16
+            } else {
+                link3 = c.cell_next[t3]
+            }
+        }
+        let nb4 = mx1 | my1 | mz1
+        let link4 = c.buckets[nb4]
+        while link4 != 0u16 {
+            let t4 = (link4 - 1u16).to_u64()
+            if c.cell_x[t4] == x1 && c.cell_y[t4] == yb && c.cell_z[t4] == zb
+                && c.cell_kind[t4] == kind {
+                uf_union(mut c, self_slot, t4.to_u16())
+                link4 = 0u16
+            } else {
+                link4 = c.cell_next[t4]
+            }
+        }
+        let nb5 = mx1 | my1 | mz2
+        let link5 = c.buckets[nb5]
+        while link5 != 0u16 {
+            let t5 = (link5 - 1u16).to_u64()
+            if c.cell_x[t5] == x1 && c.cell_y[t5] == yb && c.cell_z[t5] == zc
+                && c.cell_kind[t5] == kind {
+                uf_union(mut c, self_slot, t5.to_u16())
+                link5 = 0u16
+            } else {
+                link5 = c.cell_next[t5]
+            }
+        }
+        let nb6 = mx1 | my2 | mz0
+        let link6 = c.buckets[nb6]
+        while link6 != 0u16 {
+            let t6 = (link6 - 1u16).to_u64()
+            if c.cell_x[t6] == x1 && c.cell_y[t6] == yc && c.cell_z[t6] == za
+                && c.cell_kind[t6] == kind {
+                uf_union(mut c, self_slot, t6.to_u16())
+                link6 = 0u16
+            } else {
+                link6 = c.cell_next[t6]
+            }
+        }
+        let nb7 = mx1 | my2 | mz1
+        let link7 = c.buckets[nb7]
+        while link7 != 0u16 {
+            let t7 = (link7 - 1u16).to_u64()
+            if c.cell_x[t7] == x1 && c.cell_y[t7] == yc && c.cell_z[t7] == zb
+                && c.cell_kind[t7] == kind {
+                uf_union(mut c, self_slot, t7.to_u16())
+                link7 = 0u16
+            } else {
+                link7 = c.cell_next[t7]
+            }
+        }
+        let nb8 = mx1 | my2 | mz2
+        let link8 = c.buckets[nb8]
+        while link8 != 0u16 {
+            let t8 = (link8 - 1u16).to_u64()
+            if c.cell_x[t8] == x1 && c.cell_y[t8] == yc && c.cell_z[t8] == zc
+                && c.cell_kind[t8] == kind {
+                uf_union(mut c, self_slot, t8.to_u16())
+                link8 = 0u16
+            } else {
+                link8 = c.cell_next[t8]
+            }
+        }
+        let nb9 = mx0 | my2 | mz0
+        let link9 = c.buckets[nb9]
+        while link9 != 0u16 {
+            let t9 = (link9 - 1u16).to_u64()
+            if c.cell_x[t9] == x0 && c.cell_y[t9] == yc && c.cell_z[t9] == za
+                && c.cell_kind[t9] == kind {
+                uf_union(mut c, self_slot, t9.to_u16())
+                link9 = 0u16
+            } else {
+                link9 = c.cell_next[t9]
+            }
+        }
+        let nb10 = mx0 | my2 | mz1
+        let link10 = c.buckets[nb10]
+        while link10 != 0u16 {
+            let t10 = (link10 - 1u16).to_u64()
+            if c.cell_x[t10] == x0 && c.cell_y[t10] == yc && c.cell_z[t10] == zb
+                && c.cell_kind[t10] == kind {
+                uf_union(mut c, self_slot, t10.to_u16())
+                link10 = 0u16
+            } else {
+                link10 = c.cell_next[t10]
+            }
+        }
+        let nb11 = mx0 | my2 | mz2
+        let link11 = c.buckets[nb11]
+        while link11 != 0u16 {
+            let t11 = (link11 - 1u16).to_u64()
+            if c.cell_x[t11] == x0 && c.cell_y[t11] == yc && c.cell_z[t11] == zc
+                && c.cell_kind[t11] == kind {
+                uf_union(mut c, self_slot, t11.to_u16())
+                link11 = 0u16
+            } else {
+                link11 = c.cell_next[t11]
+            }
+        }
+        let nb12 = mx0 | my1 | mz2
+        let link12 = c.buckets[nb12]
+        while link12 != 0u16 {
+            let t12 = (link12 - 1u16).to_u64()
+            if c.cell_x[t12] == x0 && c.cell_y[t12] == yb && c.cell_z[t12] == zc
+                && c.cell_kind[t12] == kind {
+                uf_union(mut c, self_slot, t12.to_u16())
+                link12 = 0u16
+            } else {
+                link12 = c.cell_next[t12]
+            }
+        }
+        s = s + 1u64
+    }
+
+    // 3. Aggregate every cell into the cluster of its root. Fields are
+    // written straight into the cluster table (no whole-record copies).
+    let ci = 0u64
+    while ci < cell_total {
+        let root = uf_find(mut c, ci.to_u16()).to_u64()
+        let count = 0u32
+        let sx = 0.0f32
+        let sy = 0.0f32
+        let sz = 0.0f32
+        let svx = 0.0f32
+        let svy = 0.0f32
+        let svz = 0.0f32
+        let link = c.cell_head[ci]
+        while link != 0u16 {
+            let p = (link - 1u16).to_u64()
+            count = count + 1u32
+            sx = sx + buf.xs[p]
+            sy = sy + buf.ys[p]
+            sz = sz + buf.zs[p]
+            svx = svx + buf.vxs[p]
+            svy = svy + buf.vys[p]
+            svz = svz + buf.vzs[p]
+            link = c.particle_next[p]
+        }
+        let existing = c.root_cluster[root]
+        if existing == NONE_SLOT {
+            let id = c.cluster_count.to_u64()
+            c.root_cluster[root] = id.to_u16()
+            let kind = c.cell_kind[root]
+            c.clusters[id].kind = kind
+            c.clusters[id].label = label_of_kind(kind)
+            c.clusters[id].centroid_x = sx
+            c.clusters[id].centroid_y = sy
+            c.clusters[id].centroid_z = sz
+            c.clusters[id].avg_vx = svx
+            c.clusters[id].avg_vy = svy
+            c.clusters[id].avg_vz = svz
+            c.clusters[id].radius = 0.0f32
+            c.clusters[id].score = 0.0f32
+            c.clusters[id].count = count
+            c.clusters[id].duration_ticks = 0u32
+            c.radius_sq[id] = 0.0f32
+            c.cluster_count = c.cluster_count + 1u32
+        } else {
+            let id = existing.to_u64()
+            c.clusters[id].count = c.clusters[id].count + count
+            c.clusters[id].centroid_x = c.clusters[id].centroid_x + sx
+            c.clusters[id].centroid_y = c.clusters[id].centroid_y + sy
+            c.clusters[id].centroid_z = c.clusters[id].centroid_z + sz
+            c.clusters[id].avg_vx = c.clusters[id].avg_vx + svx
+            c.clusters[id].avg_vy = c.clusters[id].avg_vy + svy
+            c.clusters[id].avg_vz = c.clusters[id].avg_vz + svz
+        }
+        ci = ci + 1u64
+    }
+
+    // 4. Sums to centroid and average velocity. A single-member cluster needs
+    // no divide (its sums already are its centroid and velocity), and its
+    // radius is zero, so multi tracks whether step 5 has any work at all.
+    let total = c.cluster_count.to_u64()
+    let multi = 0u64
+    let j = 0u64
+    while j < total {
+        let n = c.clusters[j].count
+        if n > 1u32 {
+            multi = multi + 1u64
+            let inv_n = 1.0f32 / n.to_f32()
+            c.clusters[j].centroid_x = c.clusters[j].centroid_x * inv_n
+            c.clusters[j].centroid_y = c.clusters[j].centroid_y * inv_n
+            c.clusters[j].centroid_z = c.clusters[j].centroid_z * inv_n
+            c.clusters[j].avg_vx = c.clusters[j].avg_vx * inv_n
+            c.clusters[j].avg_vy = c.clusters[j].avg_vy * inv_n
+            c.clusters[j].avg_vz = c.clusters[j].avg_vz * inv_n
+        }
+        j = j + 1u64
+    }
+
+    // 5. Radius is the farthest member from the centroid. Skipped entirely
+    // when every cluster is a singleton (a singleton's distance is zero).
+    if multi > 0u64 {
+        let p = 0u64
+        while p < PARTICLE_CAPACITY {
+            let cell = c.particle_cell[p]
+            if cell != NONE_SLOT {
+                let root = uf_find(mut c, cell).to_u64()
+                let id = c.root_cluster[root].to_u64()
+                let dx = buf.xs[p] - c.clusters[id].centroid_x
+                let dy = buf.ys[p] - c.clusters[id].centroid_y
+                let dz = buf.zs[p] - c.clusters[id].centroid_z
+                let d2 = dx * dx + dy * dy + dz * dz
+                if d2 > c.radius_sq[id] {
+                    c.radius_sq[id] = d2
+                }
+            }
+            p = p + 1u64
+        }
+    }
+
+    // 6. Persistence across consecutive ticks, final radius and score.
+    let consecutive = c.has_last_tick && tick > c.last_tick && (tick - c.last_tick) == 1u32
+    if !consecutive {
+        c.hist_count = 0u32
+    }
+    let match_reach = c.cell_size * 1.5f32
+    let match_sq = match_reach * match_reach
+    j = 0u64
+    while j < total {
+        let r2 = c.radius_sq[j]
+        let cx = c.clusters[j].centroid_x
+        let cy = c.clusters[j].centroid_y
+        let cz = c.clusters[j].centroid_z
+        let kind = c.clusters[j].kind
+        let duration = 1u32
+        // Fast path: clusters that keep their table slot from the previous
+        // tick match by index with no hashing or floor work. Anything else
+        // (reordered clusters, freshly created ones) falls back to the cell
+        // hash lookup over the previous tick's table.
+        if c.hist_count > 0u32 && c.hist_ticks[j] != 0u32 && c.hist_kind[j] == kind {
+            let hx = cx - c.hist_cx[j]
+            let hy = cy - c.hist_cy[j]
+            let hz = cz - c.hist_cz[j]
+            if hx * hx + hy * hy + hz * hz <= match_sq {
+                let prev = c.hist_ticks[j]
+                c.hist_ticks[j] = 0u32
+                if prev < 0xFFFFFFFFu32 {
+                    duration = prev + 1u32
+                } else {
+                    duration = prev
+                }
+            }
+        }
+        if duration == 1u32 && c.hist_count > 0u32 {
+            let ix = floor_i32(cx * inv)
+            let iy = floor_i32(cy * inv)
+            let iz = floor_i32(cz * inv)
+            let prev = history_consume(
+                mut c, ix, iy, iz, kind, cx, cy, cz, match_sq,
+            )
+            if prev > 0u32 && prev < 0xFFFFFFFFu32 {
+                duration = prev + 1u32
+            } else if prev == 0xFFFFFFFFu32 {
+                duration = prev
+            }
+        }
+        c.clusters[j].radius = if r2 > 0.0f32 { std.f32.sqrt(r2) } else { 0.0f32 }
+        c.clusters[j].duration_ticks = duration
+        c.clusters[j].score = cluster_score(c.clusters[j].label, c.clusters[j].count, duration)
+        j = j + 1u64
+    }
+
+    // 7. Rebuild the history table from this tick's clusters.
+    c.hist_buckets = [0u16; 4096]
+    j = 0u64
+    while j < total {
+        let ix = floor_i32(c.clusters[j].centroid_x * inv)
+        let iy = floor_i32(c.clusters[j].centroid_y * inv)
+        let iz = floor_i32(c.clusters[j].centroid_z * inv)
+        let bucket = hist_bucket_of(ix, iy, iz)
+        c.hist_x[j] = ix
+        c.hist_y[j] = iy
+        c.hist_z[j] = iz
+        c.hist_kind[j] = c.clusters[j].kind
+        c.hist_cx[j] = c.clusters[j].centroid_x
+        c.hist_cy[j] = c.clusters[j].centroid_y
+        c.hist_cz[j] = c.clusters[j].centroid_z
+        c.hist_ticks[j] = c.clusters[j].duration_ticks
+        c.hist_next[j] = c.hist_buckets[bucket]
+        c.hist_buckets[bucket] = j.to_u16() + 1u16
+        j = j + 1u64
+    }
+    c.hist_count = c.cluster_count
+    c.last_tick = tick
+    c.has_last_tick = true
+    total
+}
+
+/// Writes up to min(k, cluster_count, out.len()) clusters ordered by
+/// descending score into out (ties keep the lower cluster index first) and
+/// returns how many were written. Selection never allocates; the round stamp
+/// replaces clearing a used table.
+pub fn top_k(mut c: Clusterer, k: u64, mut out: [ParticleCluster]) -> u64 {
+    let n = c.cluster_count.to_u64()
+    let limit = k
+    if limit > n {
+        limit = n
+    }
+    if limit > out.len() {
+        limit = out.len()
+    }
+    if c.pick_round == 0xFFFFFFFFu32 {
+        c.picked_gen = [0u32; 4096]
+        c.pick_round = 1u32
+    } else {
+        c.pick_round = c.pick_round + 1u32
+    }
+    let gen = c.pick_round
+    let j = 0u64
+    while j < limit {
+        let found = false
+        let best_i = 0u64
+        let best_score = 0.0f32
+        let i = 0u64
+        while i < n {
+            if c.picked_gen[i] != gen {
+                let s = c.clusters[i].score
+                if !found || s > best_score {
+                    found = true
+                    best_i = i
+                    best_score = s
+                }
+            }
+            i = i + 1u64
+        }
+        if !found {
+            return j
+        }
+        c.picked_gen[best_i] = gen
+        out[j] = c.clusters[best_i]
+        j = j + 1u64
+    }
+    j
+}

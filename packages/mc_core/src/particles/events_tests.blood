@@ -1,0 +1,323 @@
+namespace particles
+
+// --- helpers ----------------------------------------------------------------
+
+fn ev_get(buf: ParticleBuffer, slot: u64) -> Particle {
+    particle_at_slot(buf, slot) ?? particle_at(0.0f32, 0.0f32, 0.0f32, KIND_UNKNOWN)
+}
+
+fn ev_abs(v: f32) -> f32 {
+    if v < 0.0f32 {
+        0.0f32 - v
+    } else {
+        v
+    }
+}
+
+fn ev_level(amount: i32, tick: u32) -> LevelParticles {
+    LevelParticles {
+        kind: KIND_EFFECT, long_distance: false, always_show: false,
+        x: 10.0f64, y: 64.0f64, z: -5.0f64,
+        offset_x: 1.0f32, offset_y: 2.0f32, offset_z: 0.5f32,
+        velocity_offset: 0.4f32, amount: amount, data: 7u32,
+    }
+}
+
+// --- LevelParticles (world_particles) ---------------------------------------
+
+test "level particles amount <= 0 spawns one exact particle" {
+    let buf = ParticleBuffer.new()
+    let ev = LevelParticles {
+        kind: KIND_EFFECT, long_distance: true, always_show: true,
+        x: 1.5f64, y: 64.25f64, z: -3.5f64,
+        offset_x: 0.1f32, offset_y: 0.2f32, offset_z: 0.3f32,
+        velocity_offset: 0.5f32, amount: 0, data: 0u32,
+    }
+    let n = apply_level_particles(mut buf, ev, 7u32)
+    assert n == 1u64
+    assert buf.len() == 1u64
+    let p = ev_get(buf, 0u64)
+    assert p.x == 1.5f32
+    assert p.y == 64.25f32
+    assert p.z == -3.5f32
+    assert p.vx == 0.1f32
+    assert p.vy == 0.2f32
+    assert p.vz == 0.3f32
+    assert p.kind == KIND_EFFECT
+    assert p.source == SOURCE_LEVEL_PARTICLES
+    assert p.born_tick == 7u32
+    assert p.ttl_ticks == default_ttl(KIND_EFFECT)
+    // Negative amount behaves like zero (vanilla treats <= 0 as one particle).
+    let ev_neg = LevelParticles {
+        kind: KIND_SMOKE, long_distance: false, always_show: false,
+        x: 2.0f64, y: 70.0f64, z: 2.0f64,
+        offset_x: 0.0f32, offset_y: 0.0f32, offset_z: 0.0f32,
+        velocity_offset: 0.0f32, amount: -3, data: 0u32,
+    }
+    assert apply_level_particles(mut buf, ev_neg, 8u32) == 1u64
+    assert buf.len() == 2u64
+    let q = ev_get(buf, 1u64)
+    assert q.kind == KIND_SMOKE
+    assert q.x == 2.0f32
+    assert q.source == SOURCE_LEVEL_PARTICLES
+}
+
+test "level particles positive amount expands inside the offset box" {
+    let ev = ev_level(12, 3u32)
+    let buf = ParticleBuffer.new()
+    let n = apply_level_particles(mut buf, ev, 3u32)
+    assert n == 12u64
+    assert buf.len() == 12u64
+    assert buf.overwritten() == 0u64
+    let i = 0u64
+    while i < 12u64 {
+        let p = ev_get(buf, i)
+        assert p.kind == KIND_EFFECT
+        assert p.source == SOURCE_LEVEL_PARTICLES
+        assert p.born_tick == 3u32
+        assert p.ttl_ticks == default_ttl(KIND_EFFECT)
+        assert ev_abs(p.x - 10.0f32) <= 1.0f32
+        assert ev_abs(p.y - 64.0f32) <= 2.0f32
+        assert ev_abs(p.z - (-5.0f32)) <= 0.5f32
+        assert ev_abs(p.vx) <= 0.4f32
+        assert ev_abs(p.vy) <= 0.4f32
+        assert ev_abs(p.vz) <= 0.4f32
+        i = i + 1u64
+    }
+    // Same event and tick reproduces the exact same particles.
+    let buf2 = ParticleBuffer.new()
+    assert apply_level_particles(mut buf2, ev, 3u32) == 12u64
+    i = 0u64
+    while i < 12u64 {
+        let a = ev_get(buf, i)
+        let b = ev_get(buf2, i)
+        assert a.x == b.x
+        assert a.y == b.y
+        assert a.z == b.z
+        assert a.vx == b.vx
+        assert a.vy == b.vy
+        assert a.vz == b.vz
+        i = i + 1u64
+    }
+    // A different tick keys a different layout.
+    let buf3 = ParticleBuffer.new()
+    assert apply_level_particles(mut buf3, ev, 4u32) == 12u64
+    let first = ev_get(buf, 0u64)
+    let shifted = ev_get(buf3, 0u64)
+    assert first.x != shifted.x
+}
+
+test "level particles amount clamps to ring capacity" {
+    let buf = ParticleBuffer.new()
+    let ev = ev_level(5000, 1u32)
+    let n = apply_level_particles(mut buf, ev, 1u32)
+    assert n == PARTICLE_CAPACITY
+    assert buf.len() == PARTICLE_CAPACITY
+    assert buf.overwritten() == 0u64
+    assert buf.pushed() == PARTICLE_CAPACITY
+    let last = ev_get(buf, PARTICLE_CAPACITY - 1u64)
+    assert last.kind == KIND_EFFECT
+    assert last.source == SOURCE_LEVEL_PARTICLES
+}
+
+// --- WorldEvent -------------------------------------------------------------
+
+test "world event block break emits debris around the block" {
+    let buf = ParticleBuffer.new()
+    let ev = WorldEvent {
+        effect_id: WORLD_EVENT_BLOCK_BREAK,
+        x: 3i32, y: 64i32, z: -2i32, data: 42i32, global: false,
+    }
+    let n = apply_world_event(mut buf, ev, 9u32)
+    assert n == WORLD_EVENT_DEBRIS_COUNT
+    assert n == 16u64
+    assert buf.len() == 16u64
+    let i = 0u64
+    while i < 16u64 {
+        let p = ev_get(buf, i)
+        assert p.kind == KIND_BLOCK_DEBRIS
+        assert p.source == SOURCE_WORLD_EVENT
+        assert p.born_tick == 9u32
+        assert p.ttl_ticks == default_ttl(KIND_BLOCK_DEBRIS)
+        assert p.x >= 3.0f32 && p.x < 4.0f32
+        assert p.y >= 64.0f32 && p.y < 65.0f32
+        assert p.z >= -2.0f32 && p.z < -1.0f32
+        assert ev_abs(p.vx) <= 0.25f32
+        assert p.vy >= -0.001f32 && p.vy < 0.3001f32
+        assert ev_abs(p.vz) <= 0.25f32
+        i = i + 1u64
+    }
+    // Deterministic for the same event and tick.
+    let buf2 = ParticleBuffer.new()
+    assert apply_world_event(mut buf2, ev, 9u32) == 16u64
+    let a = ev_get(buf, 0u64)
+    let b = ev_get(buf2, 0u64)
+    assert a.x == b.x && a.y == b.y && a.z == b.z
+    assert a.vx == b.vx && a.vy == b.vy && a.vz == b.vz
+    // Other effect ids produce nothing, including the mining-start id 2000.
+    let other = WorldEvent {
+        effect_id: 2000i32, x: 0i32, y: 0i32, z: 0i32, data: 0i32, global: true,
+    }
+    assert apply_world_event(mut buf, other, 9u32) == 0u64
+    let unknown = WorldEvent {
+        effect_id: 9999i32, x: 0i32, y: 0i32, z: 0i32, data: 0i32, global: true,
+    }
+    assert apply_world_event(mut buf, unknown, 9u32) == 0u64
+    assert buf.len() == 16u64
+}
+
+// --- EntityEvent (entity_status) --------------------------------------------
+
+test "entity event 18 emits a heart above the anchor" {
+    let buf = ParticleBuffer.new()
+    let ev = EntityEvent { entity_id: 42i32, event_id: ENTITY_EVENT_HEARTS }
+    let n = apply_entity_event(mut buf, ev, 1.0f32, 64.0f32, 3.0f32, 5u32)
+    assert n == ENTITY_EVENT_HEART_COUNT
+    assert n == 1u64
+    assert buf.len() == 1u64
+    let p = ev_get(buf, 0u64)
+    assert p.kind == KIND_HEART
+    assert label_of_kind(p.kind) == LABEL_HEART
+    assert p.source == SOURCE_ENTITY_EVENT
+    assert p.born_tick == 5u32
+    assert p.ttl_ticks == default_ttl(KIND_HEART)
+    assert ev_abs(p.x - 1.0f32) <= 0.25f32
+    assert p.y >= 64.34f32 && p.y <= 64.86f32
+    assert ev_abs(p.z - 3.0f32) <= 0.25f32
+    assert ev_abs(p.vx) <= 0.05f32
+    assert p.vy >= 0.0f32 && p.vy <= 0.16f32
+    // Same packet and tick reproduces the same heart.
+    let buf2 = ParticleBuffer.new()
+    assert apply_entity_event(mut buf2, ev, 1.0f32, 64.0f32, 3.0f32, 5u32) == 1u64
+    let b = ev_get(buf2, 0u64)
+    assert p.x == b.x && p.y == b.y && p.z == b.z
+}
+
+test "entity event 35 emits a totem burst around the anchor" {
+    let buf = ParticleBuffer.new()
+    let ev = EntityEvent { entity_id: 42i32, event_id: ENTITY_EVENT_TOTEM }
+    let n = apply_entity_event(mut buf, ev, 1.0f32, 64.0f32, 3.0f32, 6u32)
+    assert n == ENTITY_EVENT_TOTEM_COUNT
+    assert n == 16u64
+    assert buf.len() == 16u64
+    let i = 0u64
+    while i < 16u64 {
+        let p = ev_get(buf, i)
+        assert p.kind == KIND_TOTEM
+        assert label_of_kind(p.kind) == LABEL_TOTEM
+        assert p.source == SOURCE_ENTITY_EVENT
+        assert p.born_tick == 6u32
+        assert ev_abs(p.x - 1.0f32) <= 0.6f32
+        assert p.y >= 63.6f32 && p.y <= 64.81f32
+        assert ev_abs(p.z - 3.0f32) <= 0.6f32
+        assert ev_abs(p.vx) <= 0.25f32
+        assert p.vy >= -0.051f32 && p.vy <= 0.351f32
+        assert ev_abs(p.vz) <= 0.25f32
+        i = i + 1u64
+    }
+}
+
+test "entity event 47 and unknown entity status ids emit nothing" {
+    let buf = ParticleBuffer.new()
+    // Event 47 is the main-hand equipment break, not a crit burst.
+    let equipment_break = EntityEvent { entity_id: 5i32, event_id: 47u8 }
+    assert apply_entity_event(mut buf, equipment_break, 0.0f32, 64.0f32, 0.0f32, 1u32) == 0u64
+    let unknown = EntityEvent { entity_id: 5i32, event_id: 12u8 }
+    assert apply_entity_event(mut buf, unknown, 0.0f32, 64.0f32, 0.0f32, 1u32) == 0u64
+    assert buf.len() == 0u64
+    assert buf.pushed() == 0u64
+}
+
+// --- EntityAnimation --------------------------------------------------------
+
+test "entity animation 4 emits crit particles at the anchor" {
+    let buf = ParticleBuffer.new()
+    let ev = EntityAnimation { entity_id: 123i32, animation: ENTITY_ANIMATION_CRIT }
+    let n = apply_entity_animation(mut buf, ev, 1.0f32, 2.0f32, 3.0f32, 11u32)
+    assert n == ENTITY_ANIMATION_CRIT_COUNT
+    assert n == 8u64
+    assert buf.len() == 8u64
+    let i = 0u64
+    while i < 8u64 {
+        let p = ev_get(buf, i)
+        assert p.kind == KIND_CRIT
+        assert label_of_kind(p.kind) == LABEL_CRIT_BURST
+        assert p.source == SOURCE_ENTITY_ANIMATION
+        assert p.born_tick == 11u32
+        assert p.ttl_ticks == default_ttl(KIND_CRIT)
+        assert ev_abs(p.x - 1.0f32) <= 0.35f32
+        assert ev_abs(p.y - 2.0f32) <= 0.35f32
+        assert ev_abs(p.z - 3.0f32) <= 0.35f32
+        assert ev_abs(p.vx) <= 0.15f32
+        assert p.vy >= -0.021f32 && p.vy < 0.2201f32
+        assert ev_abs(p.vz) <= 0.15f32
+        i = i + 1u64
+    }
+    // Same packet and tick reproduces the same burst.
+    let buf2 = ParticleBuffer.new()
+    assert apply_entity_animation(mut buf2, ev, 1.0f32, 2.0f32, 3.0f32, 11u32) == 8u64
+    let a = ev_get(buf, 0u64)
+    let b = ev_get(buf2, 0u64)
+    assert a.x == b.x && a.y == b.y && a.z == b.z
+    assert a.vx == b.vx && a.vy == b.vy && a.vz == b.vz
+}
+
+test "entity animation 5 emits enchanted_hit particles and other animations are ignored" {
+    let buf = ParticleBuffer.new()
+    let ev = EntityAnimation { entity_id: 9i32, animation: ENTITY_ANIMATION_ENCHANTED_CRIT }
+    let n = apply_entity_animation(mut buf, ev, 0.0f32, 64.0f32, 0.0f32, 2u32)
+    assert n == ENTITY_ANIMATION_ENCHANTED_COUNT
+    assert n == 8u64
+    assert buf.len() == 8u64
+    let p = ev_get(buf, 0u64)
+    assert p.kind == KIND_ENCHANTED_CRIT
+    assert kind_name(p.kind) == "enchanted_hit"
+    assert label_of_kind(p.kind) == LABEL_CRIT_BURST
+    assert p.source == SOURCE_ENTITY_ANIMATION
+    // Swing-arm / damage animations do not produce particles here.
+    let swing = EntityAnimation { entity_id: 9i32, animation: 0u8 }
+    assert apply_entity_animation(mut buf, swing, 0.0f32, 64.0f32, 0.0f32, 2u32) == 0u64
+    assert buf.len() == 8u64
+}
+
+// --- all sources share the ring ---------------------------------------------
+
+test "packet, world, entity status and animation events share the ring by source" {
+    let buf = ParticleBuffer.new()
+    assert apply_level_particles(mut buf, ev_level(4, 1u32), 1u32) == 4u64
+    let world = WorldEvent {
+        effect_id: WORLD_EVENT_BLOCK_BREAK, x: 0i32, y: 64i32, z: 0i32, data: 1i32, global: false,
+    }
+    assert apply_world_event(mut buf, world, 1u32) == 16u64
+    let hearts = EntityEvent { entity_id: 1i32, event_id: ENTITY_EVENT_HEARTS }
+    assert apply_entity_event(mut buf, hearts, 0.0f32, 64.0f32, 0.0f32, 1u32) == 1u64
+    let totem = EntityEvent { entity_id: 2i32, event_id: ENTITY_EVENT_TOTEM }
+    assert apply_entity_event(mut buf, totem, 0.0f32, 64.0f32, 0.0f32, 1u32) == 16u64
+    let crit = EntityAnimation { entity_id: 3i32, animation: ENTITY_ANIMATION_CRIT }
+    assert apply_entity_animation(mut buf, crit, 0.0f32, 64.0f32, 0.0f32, 1u32) == 8u64
+    let enchanted = EntityAnimation { entity_id: 4i32, animation: ENTITY_ANIMATION_ENCHANTED_CRIT }
+    assert apply_entity_animation(mut buf, enchanted, 0.0f32, 64.0f32, 0.0f32, 1u32) == 8u64
+    assert buf.len() == 53u64
+    let packets = 0u64
+    let worlds = 0u64
+    let entities = 0u64
+    let animations = 0u64
+    let i = 0u64
+    while i < 53u64 {
+        let p = ev_get(buf, i)
+        if p.source == SOURCE_LEVEL_PARTICLES {
+            packets = packets + 1u64
+        } else if p.source == SOURCE_WORLD_EVENT {
+            worlds = worlds + 1u64
+        } else if p.source == SOURCE_ENTITY_EVENT {
+            entities = entities + 1u64
+        } else if p.source == SOURCE_ENTITY_ANIMATION {
+            animations = animations + 1u64
+        }
+        i = i + 1u64
+    }
+    assert packets == 4u64
+    assert worlds == 16u64
+    assert entities == 17u64
+    assert animations == 16u64
+}
