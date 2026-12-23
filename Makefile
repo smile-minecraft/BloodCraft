@@ -82,8 +82,12 @@ endif
 # Makefile drives needs -lrt on Linux (see docs/blood-notes.md).
 ifeq ($(UNAME_S),Linux)
 SHM_LIBS ?= -lrt
+# -std=c11 is strict ISO mode, and glibc then withholds the POSIX declarations
+# and MAP_ANONYMOUS from the C test harnesses unless the feature macros are set.
+C11_FEATURE_FLAGS ?= -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
 else
 SHM_LIBS ?=
+C11_FEATURE_FLAGS ?=
 endif
 export CFLAGS MCBOT_CFLAGS MACOSX_DEPLOYMENT_TARGET SHM_LIBS RELEASE_CFLAGS SHARED_LIB
 
@@ -374,7 +378,7 @@ shm-roundtrip: dirs ffi-thin-dylib build
 # The same C code under AddressSanitizer, including the tampering cases.
 shm-asan: dirs
 	@mkdir -p $(BUILD)/ffi-thin
-	@$(CC) $(CFLAGS) $(MCBOT_CFLAGS) -fsanitize=address -I$(ROOT)/ffi-thin/include \
+	@$(CC) $(CFLAGS) $(MCBOT_CFLAGS) $(C11_FEATURE_FLAGS) -fsanitize=address -I$(ROOT)/ffi-thin/include \
 		$(ROOT)/tests/shm-poc/asan_driver.c $(ROOT)/ffi-thin/src/mcbot_shm.c $(SHM_LIBS) -o $(BUILD)/ffi-thin/shm_asan
 	@$(BUILD)/ffi-thin/shm_asan
 	@printf 'shm-asan: clean under AddressSanitizer\n'
@@ -391,7 +395,7 @@ session-timeout: dirs build
 # one of them with a channel.
 shm-create-race: dirs
 	@mkdir -p $(BUILD)/ffi-thin
-	@$(CC) $(CFLAGS) $(MCBOT_CFLAGS) -I$(ROOT)/ffi-thin/include \
+	@$(CC) $(CFLAGS) $(MCBOT_CFLAGS) $(C11_FEATURE_FLAGS) -I$(ROOT)/ffi-thin/include \
 		$(ROOT)/tests/shm/create_race.c $(ROOT)/ffi-thin/src/mcbot_shm.c $(SHM_LIBS) -o $(BUILD)/ffi-thin/shm_create_race
 	@$(BUILD)/ffi-thin/shm_create_race
 	@$(BUILD)/ffi-thin/shm_create_race --rounds 20 --racers 6 --stagger-us 8000
