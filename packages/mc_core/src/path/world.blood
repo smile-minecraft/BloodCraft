@@ -1,0 +1,30 @@
+namespace path
+
+/// Terrain probe the pathfinder reads the world through. Every query takes
+/// block coordinates as three i32 and is read-only, so the finder never
+/// reaches into chunk storage, block ids or any other module. A test provides
+/// an in-memory layer; a game host binds a layer over its own chunk store.
+pub service World {
+    /// True when the block at (x, y, z) stops movement: a solid block. A solid
+    /// cell may still be mined, see `dig`.
+    fn solid(x: i32, y: i32, z: i32) -> bool;
+    /// Mining cost of the block at (x, y, z) in cost units; 0 when the cell
+    /// cannot be mined (air, water or an unbreakable block).
+    fn dig(x: i32, y: i32, z: i32) -> u32;
+    /// True when the block at (x, y, z) is water: swimmable, and it cushions a
+    /// fall into it.
+    fn water(x: i32, y: i32, z: i32) -> bool;
+}
+
+/// A block cell. The finder works on block positions; an entity stands with
+/// its feet in the cell at `y` and its head in the cell at `y + 1`.
+@derive(Copy, Eq)
+pub struct Pos {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+pub fn Pos.new(x: i32, y: i32, z: i32) -> Pos {
+    Pos { x: x, y: y, z: z }
+}

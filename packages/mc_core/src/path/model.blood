@@ -1,0 +1,105 @@
+namespace path
+
+/// Cost model and move toggles for one search. Every cost is a whole cost
+/// unit (no floats), so two runs over the same world with the same options
+/// expand cells in the same order and produce the same path. Per-step costs
+/// are u32; the search accumulates totals as u64.
+@derive(Copy, Eq)
+pub struct Options {
+    /// Cost of one cardinal step on flat ground.
+    pub walk_cost: u32 = 10u32,
+    /// Extra cost of climbing one block up onto a ledge.
+    pub climb_cost: u32 = 10u32,
+    /// Extra cost of jumping across a one-block gap.
+    pub jump_cost: u32 = 15u32,
+    /// Cost per block fallen off a ledge.
+    pub drop_cost: u32 = 5u32,
+    /// Blocks of fall that cost no damage.
+    pub safe_fall: i32 = 3i32,
+    /// Extra cost per block fallen beyond `safe_fall`.
+    pub fall_damage_cost: u32 = 40u32,
+    /// Cost of placing one block: a bridge under the feet, a step to climb,
+    /// or the block under a pillar up.
+    pub place_cost: u32 = 30u32,
+    /// Cost of one swim step (diving, surfacing or moving through water).
+    pub swim_cost: u32 = 12u32,
+    /// Deepest drop considered below the current feet level.
+    pub max_drop: i32 = 6i32,
+    /// Allow mining solid cells whose `World.dig` cost is non-zero.
+    pub allow_dig: bool = true,
+    /// Allow placing blocks to bridge, step up or pillar.
+    pub allow_place: bool = true,
+    /// Allow entering, swimming through and surfacing in water.
+    pub allow_swim: bool = true,
+}
+
+pub fn Options.default() -> Options {
+    Options {
+        walk_cost: 10u32,
+        climb_cost: 10u32,
+        jump_cost: 15u32,
+        drop_cost: 5u32,
+        safe_fall: 3i32,
+        fall_damage_cost: 40u32,
+        place_cost: 30u32,
+        swim_cost: 12u32,
+        max_drop: 6i32,
+        allow_dig: true,
+        allow_place: true,
+        allow_swim: true,
+    }
+}
+
+/// How a step crosses from the previous cell into its own cell.
+@derive(Copy, Eq)
+pub enum MoveKind {
+    /// Walk one cell at the same height, placing support under the feet when
+    /// the cell ahead has none.
+    Walk,
+    /// Swim one cell through water: horizontal, up or down.
+    Swim,
+    /// Jump up one block onto a ledge (a placed block may be the support).
+    StepUp,
+    /// Drop off a ledge and fall one or more blocks.
+    Drop,
+    /// Jump across a one-cell gap at the same height.
+    Jump,
+    /// Place a block at the current feet and climb one block straight up.
+    Pillar,
+}
+
+/// One legal move of a path. `pos` is the cell entered; the start cell is not
+/// a step.
+@derive(Copy, Eq)
+pub struct Step {
+    pub pos: Pos,
+    pub kind: MoveKind,
+    /// Marginal cost of this step, mining and placement included.
+    pub cost: u64,
+    /// Blocks fallen on this step; 0 except for `MoveKind.Drop`.
+    pub fall: i32,
+    /// Number of solid cells mined to make this step.
+    pub mined: u32,
+    /// True when this step places a block under the feet or as a step.
+    pub placed: bool,
+}
+
+/// Result of one bounded slice of the search.
+pub enum Outcome {
+    /// The goal was reached. `steps` is the full path after the start cell.
+    Found {
+        steps: Vec<Step>,
+        cost: u64,
+        expanded: u64,
+    },
+    /// The budget ran out before the goal was decided; call `Search.run`
+    /// again with the same search to resume exactly where it stopped.
+    Working {
+        expanded: u64,
+        open: u64,
+    },
+    /// No route exists: the reachable region is exhausted.
+    Unreachable {
+        expanded: u64,
+    },
+}

@@ -1,0 +1,558 @@
+namespace path
+
+// --- world probes ---------------------------------------------------------
+
+@derive(Copy)
+struct Cell {
+    solid: bool,
+    water: bool,
+    dig: u32,
+}
+
+fn probe(x: i32, y: i32, z: i32) -> Cell needs { World } {
+    Cell {
+        solid: World.solid(x, y, z),
+        water: World.water(x, y, z),
+        dig: World.dig(x, y, z),
+    }
+}
+
+// --- move costs -----------------------------------------------------------
+
+@derive(Copy)
+struct Clear {
+    cost: u64,
+    mined: u32,
+    water: bool,
+}
+
+/// Feet and head cells of a body standing at (x, y, z), after any mining.
+fn clear_body(x: i32, y: i32, z: i32, opt: Options) -> Option<Clear> needs { World } {
+    let feet = probe(x, y, z)
+    let head = probe(x, y + 1i32, z)
+    let cost = 0u64
+    let mined = 0u32
+    if feet.solid {
+        if !opt.allow_dig || feet.dig == 0u32 {
+            return Option.None
+        }
+        cost = cost + feet.dig.to_u64()
+        mined = mined + 1u32
+    }
+    if head.solid {
+        if !opt.allow_dig || head.dig == 0u32 {
+            return Option.None
+        }
+        cost = cost + head.dig.to_u64()
+        mined = mined + 1u32
+    }
+    Option.Some(Clear { cost: cost, mined: mined, water: feet.water && !feet.solid })
+}
+
+@derive(Copy)
+struct Support {
+    cost: u64,
+    placed: bool,
+}
+
+/// What holds the feet at (x, y, z): the solid block below, or a block placed
+/// there when `may_place` and the options allow it.
+fn support_for(x: i32, y: i32, z: i32, opt: Options, may_place: bool) -> Option<Support> needs { World } {
+    let under = probe(x, y - 1i32, z)
+    if under.solid {
+        return Option.Some(Support { cost: 0u64, placed: false })
+    }
+    if may_place && opt.allow_place {
+        return Option.Some(Support { cost: opt.place_cost.to_u64(), placed: true })
+    }
+    Option.None
+}
+
+fn fall_damage(d: i32, opt: Options) -> u64 {
+    if d <= opt.safe_fall {
+        return 0u64
+    }
+    (d - opt.safe_fall).to_u64() * opt.fall_damage_cost.to_u64()
+}
+
+@derive(Copy)
+struct Edge {
+    cost: u64,
+    kind: MoveKind,
+    fall: i32,
+    mined: u32,
+    placed: bool,
+}
+
+/// One cardinal horizontal move from a column whose feet are at `from_y`
+/// into column (nx, nz) with the destination feet at `ny`.
+fn step_to(from_y: i32, nx: i32, ny: i32, nz: i32, opt: Options) -> Option<Edge> needs { World } {
+    if ny > from_y {
+        // Step or jump up one block onto a ledge.
+        let clear = clear_body(nx, ny, nz, opt)?
+        if clear.water {
+            if !opt.allow_swim {
+                return Option.None
+            }
+            return Option.Some(Edge {
+                cost: opt.swim_cost.to_u64() + clear.cost,
+                kind: MoveKind.Swim,
+                fall: 0i32,
+                mined: clear.mined,
+                placed: false,
+            })
+        }
+        let support = support_for(nx, ny, nz, opt, true)?
+        Option.Some(Edge {
+            cost: opt.walk_cost.to_u64() + opt.climb_cost.to_u64() + clear.cost + support.cost,
+            kind: MoveKind.StepUp,
+            fall: 0i32,
+            mined: clear.mined,
+            placed: support.placed,
+        })
+    } else if ny == from_y {
+        let clear = clear_body(nx, ny, nz, opt)?
+        if clear.water {
+            if !opt.allow_swim {
+                return Option.None
+            }
+            return Option.Some(Edge {
+                cost: opt.swim_cost.to_u64() + clear.cost,
+                kind: MoveKind.Swim,
+                fall: 0i32,
+                mined: clear.mined,
+                placed: false,
+            })
+        }
+        let support = support_for(nx, ny, nz, opt, true)?
+        Option.Some(Edge {
+            cost: opt.walk_cost.to_u64() + clear.cost + support.cost,
+            kind: MoveKind.Walk,
+            fall: 0i32,
+            mined: clear.mined,
+            placed: support.placed,
+        })
+    } else {
+        // Drop off the ledge. Nothing can be mined or placed while falling:
+        // the whole destination column must already be open.
+        let d = from_y - ny
+        if d > opt.max_drop {
+            return Option.None
+        }
+        let yy = ny
+        while yy <= from_y {
+            let c = probe(nx, yy, nz)
+            if c.solid {
+                return Option.None
+            }
+            yy = yy + 1i32
+        }
+        let feet = probe(nx, ny, nz)
+        if feet.water {
+            if !opt.allow_swim {
+                return Option.None
+            }
+            // Water cushions the fall: only the drop itself is charged.
+            return Option.Some(Edge {
+                cost: opt.walk_cost.to_u64() + d.to_u64() * opt.drop_cost.to_u64(),
+                kind: MoveKind.Drop,
+                fall: d,
+                mined: 0u32,
+                placed: false,
+            })
+        }
+        let support = support_for(nx, ny, nz, opt, false)?
+        Option.Some(Edge {
+            cost: opt.walk_cost.to_u64() + d.to_u64() * opt.drop_cost.to_u64() + fall_damage(d, opt),
+            kind: MoveKind.Drop,
+            fall: d,
+            mined: 0u32,
+            placed: support.placed,
+        })
+    }
+}
+
+/// Jump over a one-cell gap in direction (dx, dz), landing two cells away at
+/// the same height. Neither the gap cell nor the landing may be mined, and
+/// the landing needs solid ground: nothing is placed mid-air.
+fn jump_gap(dx: i32, dz: i32, x: i32, y: i32, z: i32, opt: Options) -> Option<Edge> needs { World } {
+    let mx = x + dx
+    let mz = z + dz
+    if probe(mx, y, mz).solid || probe(mx, y + 1i32, mz).solid {
+        return Option.None
+    }
+    let nx = x + dx * 2i32
+    let nz = z + dz * 2i32
+    let clear = clear_body(nx, y, nz, opt)?
+    if clear.water {
+        if !opt.allow_swim {
+            return Option.None
+        }
+        return Option.Some(Edge {
+            cost: opt.walk_cost.to_u64() * 2u64 + opt.jump_cost.to_u64() + clear.cost,
+            kind: MoveKind.Jump,
+            fall: 0i32,
+            mined: clear.mined,
+            placed: false,
+        })
+    }
+    let support = support_for(nx, y, nz, opt, false)?
+    Option.Some(Edge {
+        cost: opt.walk_cost.to_u64() * 2u64 + opt.jump_cost.to_u64() + clear.cost + support.cost,
+        kind: MoveKind.Jump,
+        fall: 0i32,
+        mined: clear.mined,
+        placed: support.placed,
+    })
+}
+
+/// Place a block where the feet are and climb one block straight up.
+fn pillar_up(x: i32, y: i32, z: i32, opt: Options) -> Option<Edge> needs { World } {
+    if !opt.allow_place {
+        return Option.None
+    }
+    let here = probe(x, y, z)
+    if here.solid {
+        return Option.None
+    }
+    let clear = clear_body(x, y + 1i32, z, opt)?
+    if clear.water && !opt.allow_swim {
+        return Option.None
+    }
+    Option.Some(Edge {
+        cost: opt.climb_cost.to_u64() + opt.place_cost.to_u64() + clear.cost,
+        kind: MoveKind.Pillar,
+        fall: 0i32,
+        mined: clear.mined,
+        placed: true,
+    })
+}
+
+/// Swim straight up (dir = 1) or down (dir = -1) while the feet are in water.
+fn swim_vertical(x: i32, y: i32, z: i32, dir: i32, opt: Options) -> Option<Edge> needs { World } {
+    if !opt.allow_swim {
+        return Option.None
+    }
+    let here = probe(x, y, z)
+    if !here.water || here.solid {
+        return Option.None
+    }
+    let ny = y + dir
+    let clear = clear_body(x, ny, z, opt)?
+    if !clear.water {
+        return Option.None
+    }
+    Option.Some(Edge {
+        cost: opt.swim_cost.to_u64() + clear.cost,
+        kind: MoveKind.Swim,
+        fall: 0i32,
+        mined: clear.mined,
+        placed: false,
+    })
+}
+
+// --- search state ---------------------------------------------------------
+
+/// Pack a cell into one u64 key for the best-g map: x and z get 26 bits
+/// around zero (the Minecraft world border is +/- 29,999,984) and y gets 12
+/// bits around zero.
+fn pack_pos(p: Pos) -> u64 {
+    let sx = (p.x.to_i64() + 33554432i64) & 67108863i64
+    let sz = (p.z.to_i64() + 33554432i64) & 67108863i64
+    let sy = (p.y.to_i64() + 2048i64) & 4095i64
+    (sx.to_u64() * 67108864u64 + sz.to_u64()) * 4096u64 + sy.to_u64()
+}
+
+fn heuristic(a: Pos, b: Pos, opt: Options) -> u64 {
+    let dx = a.x.to_i64() - b.x.to_i64()
+    let dz = a.z.to_i64() - b.z.to_i64()
+    let ax = if dx < 0i64 { 0i64 - dx } else { dx }
+    let az = if dz < 0i64 { 0i64 - dz } else { dz }
+    (ax + az).to_u64() * opt.walk_cost.to_u64()
+}
+
+@derive(Copy)
+struct Node {
+    pos: Pos,
+    g: u64,
+    f: u64,
+    parent: i64,
+    kind: MoveKind,
+    step_cost: u64,
+    fall: i32,
+    mined: u32,
+    placed: bool,
+}
+
+@derive(Copy)
+struct Entry {
+    f: u64,
+    h: u64,
+    idx: u64,
+    pos: Pos,
+}
+
+fn entry_less(a: Entry, b: Entry) -> bool {
+    if a.f != b.f {
+        return a.f < b.f
+    }
+    if a.h != b.h {
+        return a.h < b.h
+    }
+    if a.pos.x != b.pos.x {
+        return a.pos.x < b.pos.x
+    }
+    if a.pos.y != b.pos.y {
+        return a.pos.y < b.pos.y
+    }
+    a.pos.z < b.pos.z
+}
+
+/// Push into a binary min-heap ordered by (f, h, position), so ties break in
+/// the same order no matter how the search was sliced across ticks.
+fn heap_push(mut heap: Vec<Entry>, move item: Entry) {
+    heap.push(move item)
+    let at = heap.len() - 1u64
+    while at > 0u64 {
+        let parent = (at - 1u64) / 2u64
+        if !entry_less(heap[at], heap[parent]) {
+            break
+        }
+        let up = heap[parent]
+        let down = heap[at]
+        heap[parent] = down
+        heap[at] = up
+        at = parent
+    }
+}
+
+fn heap_pop(mut heap: Vec<Entry>) -> Option<Entry> {
+    let n = heap.len()
+    if n == 0u64 {
+        return Option.None
+    }
+    let top = heap[0u64]
+    let last: Entry = heap.pop() ?? top
+    if n > 1u64 {
+        heap[0u64] = last
+        let at = 0u64
+        let done = false
+        while !done {
+            let left = at * 2u64 + 1u64
+            if left >= heap.len() {
+                done = true
+            } else {
+                let right = left + 1u64
+                let child = left
+                if right < heap.len() && entry_less(heap[right], heap[left]) {
+                    child = right
+                }
+                if entry_less(heap[child], heap[at]) {
+                    let up = heap[at]
+                    let down = heap[child]
+                    heap[at] = down
+                    heap[child] = up
+                    at = child
+                } else {
+                    done = true
+                }
+            }
+        }
+    }
+    Option.Some(top)
+}
+
+/// One incremental A* search. The caller keeps the search between ticks and
+/// calls `run` with each tick's expansion budget; resuming expands the same
+/// cells in the same order as a single unbounded run.
+pub struct Search {
+    priv goal: Pos,
+    priv options: Options,
+    priv nodes: Vec<Node>,
+    priv open: Vec<Entry>,
+    priv best: Map<u64, u64>,
+    priv expanded: u64,
+}
+
+/// Start a search at `start` (assumed standable or swimming; the start cell
+/// is not validated) toward `goal`. Coordinates are expected inside the
+/// world border: x and z fit 26 bits around zero and y fits 12 bits around
+/// zero in the cell key.
+pub fn Search.new(start: Pos, goal: Pos, options: Options) -> Search {
+    let nodes: Vec<Node> = Vec.new<Node>()
+    let open: Vec<Entry> = Vec.new<Entry>()
+    let best: Map<u64, u64> = Map.new<u64, u64>()
+    let h = heuristic(start, goal, options)
+    nodes.push(move Node {
+        pos: start,
+        g: 0u64,
+        f: h,
+        parent: -1i64,
+        kind: MoveKind.Walk,
+        step_cost: 0u64,
+        fall: 0i32,
+        mined: 0u32,
+        placed: false,
+    })
+    heap_push(mut open, move Entry { f: h, h: h, idx: 0u64, pos: start })
+    best.insert(pack_pos(start), 0u64)
+    Search {
+        goal: goal,
+        options: options,
+        nodes: nodes,
+        open: open,
+        best: best,
+        expanded: 0u64,
+    }
+}
+
+/// How many cells this search has expanded so far.
+pub fn Search.expanded(s: Search) -> u64 {
+    s.expanded
+}
+
+/// How many cells are still waiting on the open heap.
+pub fn Search.open_count(s: Search) -> u64 {
+    s.open.len()
+}
+
+fn relax(mut s: Search, parent_idx: u64, to: Pos, edge: Edge) {
+    let g2 = s.nodes[parent_idx].g + edge.cost
+    let h = heuristic(to, s.goal, s.options)
+    let key = pack_pos(to)
+    match s.best.lookup(key) {
+        .Some(found) => {
+            if g2 < s.nodes[found].g {
+                s.nodes[found].g = g2
+                s.nodes[found].f = g2 + h
+                s.nodes[found].parent = parent_idx.to_i64()
+                s.nodes[found].kind = edge.kind
+                s.nodes[found].step_cost = edge.cost
+                s.nodes[found].fall = edge.fall
+                s.nodes[found].mined = edge.mined
+                s.nodes[found].placed = edge.placed
+                heap_push(mut s.open, Entry { f: g2 + h, h: h, idx: found, pos: to })
+            }
+        },
+        .None => {
+            let node_idx = s.nodes.len()
+            s.nodes.push(move Node {
+                pos: to,
+                g: g2,
+                f: g2 + h,
+                parent: parent_idx.to_i64(),
+                kind: edge.kind,
+                step_cost: edge.cost,
+                fall: edge.fall,
+                mined: edge.mined,
+                placed: edge.placed,
+            })
+            s.best.insert(key, node_idx)
+            heap_push(mut s.open, Entry { f: g2 + h, h: h, idx: node_idx, pos: to })
+        },
+    }
+}
+
+fn expand(mut s: Search, idx: u64) needs { World } {
+    let p = s.nodes[idx].pos
+    let opt = s.options
+    let dir = 0u64
+    while dir < 4u64 {
+        let dx = if dir == 0u64 { 1i32 } else if dir == 1u64 { -1i32 } else { 0i32 }
+        let dz = if dir == 2u64 { 1i32 } else if dir == 3u64 { -1i32 } else { 0i32 }
+        let nx = p.x + dx
+        let nz = p.z + dz
+        let up = 0i32
+        while up <= 1i32 {
+            let ny = p.y + up
+            match step_to(p.y, nx, ny, nz, opt) {
+                Option.Some(edge) => relax(mut s, idx, Pos.new(nx, ny, nz), edge),
+                Option.None => (),
+            }
+            up = up + 1i32
+        }
+        let d = 1i32
+        while d <= opt.max_drop {
+            let ny = p.y - d
+            match step_to(p.y, nx, ny, nz, opt) {
+                Option.Some(edge) => relax(mut s, idx, Pos.new(nx, ny, nz), edge),
+                Option.None => (),
+            }
+            d = d + 1i32
+        }
+        match jump_gap(dx, dz, p.x, p.y, p.z, opt) {
+            Option.Some(edge) => relax(mut s, idx, Pos.new(p.x + dx * 2i32, p.y, p.z + dz * 2i32), edge),
+            Option.None => (),
+        }
+        dir = dir + 1u64
+    }
+    match pillar_up(p.x, p.y, p.z, opt) {
+        Option.Some(edge) => relax(mut s, idx, Pos.new(p.x, p.y + 1i32, p.z), edge),
+        Option.None => (),
+    }
+    match swim_vertical(p.x, p.y, p.z, 1i32, opt) {
+        Option.Some(edge) => relax(mut s, idx, Pos.new(p.x, p.y + 1i32, p.z), edge),
+        Option.None => (),
+    }
+    match swim_vertical(p.x, p.y, p.z, -1i32, opt) {
+        Option.Some(edge) => relax(mut s, idx, Pos.new(p.x, p.y - 1i32, p.z), edge),
+        Option.None => (),
+    }
+}
+
+fn reconstruct(s: Search, goal_idx: u64) -> Vec<Step> {
+    let steps: Vec<Step> = Vec.new<Step>()
+    let at = goal_idx
+    while at != 0u64 {
+        let n = s.nodes[at]
+        steps.push(move Step {
+            pos: n.pos,
+            kind: n.kind,
+            cost: n.step_cost,
+            fall: n.fall,
+            mined: n.mined,
+            placed: n.placed,
+        })
+        at = n.parent.to_u64()
+    }
+    steps.reverse()
+    steps
+}
+
+/// Expand at most `budget` cells and report progress. Calling this again on
+/// the same search continues from the exact heap and best-g state, so a path
+/// computed across many ticks is the same path a single large budget finds.
+pub fn Search.run(mut s: Search, budget: u64) -> Outcome needs { World } {
+    let used = 0u64
+    while used < budget {
+        match heap_pop(mut s.open) {
+            Option.None => {
+                return Outcome.Unreachable { expanded: s.expanded }
+            },
+            Option.Some(top) => {
+                // Skip a stale heap entry whose node already has a lower f.
+                if top.f != s.nodes[top.idx].f {
+                    continue
+                }
+                if s.nodes[top.idx].pos == s.goal {
+                    let steps = reconstruct(s, top.idx)
+                    let cost = s.nodes[top.idx].g
+                    return Outcome.Found { steps: steps, cost: cost, expanded: s.expanded }
+                }
+                expand(mut s, top.idx)
+                s.expanded = s.expanded + 1u64
+                used = used + 1u64
+            },
+        }
+    }
+    if s.open.len() == 0u64 {
+        return Outcome.Unreachable { expanded: s.expanded }
+    }
+    Outcome.Working { expanded: s.expanded, open: s.open.len() }
+}
+
+/// Convenience: search from `start` to `goal` in one large budget.
+pub fn find(start: Pos, goal: Pos, options: Options) -> Outcome needs { World } {
+    let s = Search.new(start, goal, options)
+    s.run(1000000000u64)
+}

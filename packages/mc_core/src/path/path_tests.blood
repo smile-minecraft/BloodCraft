@@ -1,0 +1,617 @@
+namespace path
+
+// --- in-memory fake world -------------------------------------------------
+
+const AIR: u8 = 0u8
+const STONE: u8 = 1u8
+const DIRT: u8 = 2u8
+const BEDROCK: u8 = 3u8
+const WATER: u8 = 4u8
+
+const STONE_DIG: u32 = 20u32
+const DIRT_DIG: u32 = 8u32
+
+@derive(Copy)
+struct Box {
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+}
+
+fn box_of(sx: i32, sy: i32, sz: i32) -> Box {
+    Box { x0: 0i32, y0: 0i32, z0: 0i32, sx: sx, sy: sy, sz: sz }
+}
+
+fn cells_new(b: Box, fill: u8) -> Vec<u8> {
+    let cells: Vec<u8> = Vec.new<u8>()
+    let total = (b.sx.to_i64() * b.sy.to_i64() * b.sz.to_i64()).to_u64()
+    let block = fill
+    let i = 0u64
+    while i < total {
+        cells.push(block)
+        i = i + 1u64
+    }
+    cells
+}
+
+fn offset_of(b: Box, x: i32, y: i32, z: i32) -> u64 {
+    let ix = (x - b.x0).to_i64()
+    let iy = (y - b.y0).to_i64()
+    let iz = (z - b.z0).to_i64()
+    ((iy * b.sz.to_i64() + iz) * b.sx.to_i64() + ix).to_u64()
+}
+
+fn fill_box(mut cells: Vec<u8>, b: Box, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32, block: u8) {
+    let y = y1
+    while y <= y2 {
+        let z = z1
+        while z <= z2 {
+            let x = x1
+            while x <= x2 {
+                if x >= b.x0 && x < b.x0 + b.sx && y >= b.y0 && y < b.y0 + b.sy && z >= b.z0 && z < b.z0 + b.sz {
+                    let idx = offset_of(b, x, y, z)
+                    cells[idx] = block
+                }
+                x = x + 1i32
+            }
+            z = z + 1i32
+        }
+        y = y + 1i32
+    }
+}
+
+/// Outside the box is empty air (void): no support, nothing to mine.
+fn grid_read(cells: Vec<u8>, b: Box, x: i32, y: i32, z: i32) -> u8 {
+    let ix = (x - b.x0).to_i64()
+    let iy = (y - b.y0).to_i64()
+    let iz = (z - b.z0).to_i64()
+    if ix < 0i64 || iy < 0i64 || iz < 0i64 || ix >= b.sx.to_i64() || iy >= b.sy.to_i64() || iz >= b.sz.to_i64() {
+        return AIR
+    }
+    cells[((iy * b.sz.to_i64() + iz) * b.sx.to_i64() + ix).to_u64()]
+}
+
+/// The finder's whole view of a test world: three block coordinates in and a
+/// block answer out, served from the flat cell array.
+layer World.Memory(b: Box, move cells: Vec<u8>): World {
+    fn solid(x: i32, y: i32, z: i32) -> bool {
+        let c = grid_read(cells, b, x, y, z)
+        c == STONE || c == DIRT || c == BEDROCK
+    }
+    fn dig(x: i32, y: i32, z: i32) -> u32 {
+        let c = grid_read(cells, b, x, y, z)
+        if c == STONE {
+            STONE_DIG
+        } else if c == DIRT {
+            DIRT_DIG
+        } else {
+            0u32
+        }
+    }
+    fn water(x: i32, y: i32, z: i32) -> bool {
+        grid_read(cells, b, x, y, z) == WATER
+    }
+}
+
+// --- test helpers ---------------------------------------------------------
+
+struct Found {
+    steps: Vec<Step>,
+    cost: u64,
+    expanded: u64,
+}
+
+fn solve(start: Pos, goal: Pos, opt: Options) -> Outcome needs { World } {
+    let s = Search.new(start, goal, opt)
+    s.run(1000000000u64)
+}
+
+fn expect_found(move out: Outcome) -> Found needs { std.test.Asserts } {
+    match out {
+        .Found { steps, cost, expanded } => Found { steps: steps, cost: cost, expanded: expanded },
+        _ => {
+            assert false
+            Found { steps: Vec.new<Step>(), cost: 0u64, expanded: 0u64 }
+        },
+    }
+}
+
+fn expect_unreachable(move out: Outcome) -> u64 needs { std.test.Asserts } {
+    match out {
+        .Unreachable { expanded } => expanded,
+        _ => {
+            assert false
+            0u64
+        },
+    }
+}
+
+fn abs_i32(v: i32) -> i32 {
+    if v < 0i32 {
+        0i32 - v
+    } else {
+        v
+    }
+}
+
+/// Replays every step against the static world and checks the move geometry,
+/// clearance/mining, placed support and that the path ends on the goal.
+fn valid_path(start: Pos, goal: Pos, steps: Vec<Step>, opt: Options) -> bool needs { World } {
+    let at = start
+    for st in steps {
+        let dx = st.pos.x - at.x
+        let dy = st.pos.y - at.y
+        let dz = st.pos.z - at.z
+        let horiz = abs_i32(dx) + abs_i32(dz)
+        let depth = abs_i32(dy)
+        let shape = match st.kind {
+            MoveKind.Walk => dy == 0i32 && horiz == 1i32 && st.fall == 0i32,
+            MoveKind.Swim => (horiz == 1i32 && depth <= 1i32) || (horiz == 0i32 && depth == 1i32) && st.fall == 0i32,
+            MoveKind.StepUp => dy == 1i32 && horiz == 1i32 && st.fall == 0i32,
+            MoveKind.Drop => dy < 0i32 && st.fall == 0i32 - dy && st.fall >= 1i32 && horiz == 1i32,
+            MoveKind.Jump => dy == 0i32 && horiz == 2i32 && st.fall == 0i32,
+            MoveKind.Pillar => horiz == 0i32 && dy == 1i32 && st.fall == 0i32,
+        }
+        if !shape {
+            return false
+        }
+        if st.kind == MoveKind.Drop {
+            if st.mined != 0u32 {
+                return false
+            }
+            let yy = st.pos.y
+            while yy <= at.y {
+                if World.solid(st.pos.x, yy, st.pos.z) {
+                    return false
+                }
+                yy = yy + 1i32
+            }
+        } else {
+            let needed = 0u32
+            if World.solid(st.pos.x, st.pos.y, st.pos.z) {
+                needed = needed + 1u32
+                if !opt.allow_dig || World.dig(st.pos.x, st.pos.y, st.pos.z) == 0u32 {
+                    return false
+                }
+            }
+            if World.solid(st.pos.x, st.pos.y + 1i32, st.pos.z) {
+                needed = needed + 1u32
+                if !opt.allow_dig || World.dig(st.pos.x, st.pos.y + 1i32, st.pos.z) == 0u32 {
+                    return false
+                }
+            }
+            if st.mined != needed {
+                return false
+            }
+        }
+        if st.kind == MoveKind.Jump {
+            let stepx = if dx > 0i32 { 1i32 } else if dx < 0i32 { -1i32 } else { 0i32 }
+            let stepz = if dz > 0i32 { 1i32 } else if dz < 0i32 { -1i32 } else { 0i32 }
+            if World.solid(at.x + stepx, at.y, at.z + stepz) || World.solid(at.x + stepx, at.y + 1i32, at.z + stepz) {
+                return false
+            }
+        }
+        let swimming = World.water(st.pos.x, st.pos.y, st.pos.z) && !World.solid(st.pos.x, st.pos.y, st.pos.z)
+        if swimming {
+            if !opt.allow_swim {
+                return false
+            }
+        } else {
+            let support = World.solid(st.pos.x, st.pos.y - 1i32, st.pos.z)
+            if st.kind == MoveKind.Drop {
+                if !support {
+                    return false
+                }
+            } else if !support && !st.placed {
+                return false
+            }
+            if st.placed && !opt.allow_place {
+                return false
+            }
+        }
+        at = st.pos
+    }
+    at == goal
+}
+
+fn count_kind(steps: Vec<Step>, kind: MoveKind) -> u64 {
+    let n = 0u64
+    for st in steps {
+        if st.kind == kind {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+fn count_placed(steps: Vec<Step>) -> u64 {
+    let n = 0u64
+    for st in steps {
+        if st.placed {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+fn expect_step(steps: Vec<Step>, kind: MoveKind) -> Step needs { std.test.Asserts } {
+    for st in steps {
+        if st.kind == kind {
+            return st
+        }
+    }
+    assert false
+    Step {
+        pos: Pos.new(0i32, 0i32, 0i32),
+        kind: MoveKind.Walk,
+        cost: 0u64,
+        fall: 0i32,
+        mined: 0u32,
+        placed: false,
+    }
+}
+
+fn expect_mined(steps: Vec<Step>) -> Step needs { std.test.Asserts } {
+    for st in steps {
+        if st.mined > 0u32 {
+            return st
+        }
+    }
+    assert false
+    Step {
+        pos: Pos.new(0i32, 0i32, 0i32),
+        kind: MoveKind.Walk,
+        cost: 0u64,
+        fall: 0i32,
+        mined: 0u32,
+        placed: false,
+    }
+}
+
+fn same_steps(a: Vec<Step>, b: Vec<Step>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+// --- acceptance cases -----------------------------------------------------
+
+test "an unbreakable wall is detoured through its opening" {
+    let b = box_of(11i32, 4i32, 5i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 10i32, 0i32, 4i32, STONE)
+    fill_box(mut cells, b, 5i32, 1i32, 1i32, 5i32, 3i32, 4i32, BEDROCK)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        let start = Pos.new(1i32, 1i32, 2i32)
+        let goal = Pos.new(9i32, 1i32, 2i32)
+        let got = expect_found(move solve(start, goal, opt))
+        assert got.steps.len() == 12u64
+        assert got.cost == 120u64
+        assert count_kind(got.steps, MoveKind.Walk) == 12u64
+        assert valid_path(start, goal, got.steps, opt)
+    }
+}
+
+test "a one-block ledge is climbed and stepped off" {
+    let b = box_of(11i32, 6i32, 5i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 10i32, 0i32, 4i32, STONE)
+    fill_box(mut cells, b, 4i32, 1i32, 0i32, 6i32, 1i32, 4i32, BEDROCK)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        let start = Pos.new(1i32, 1i32, 2i32)
+        let goal = Pos.new(9i32, 1i32, 2i32)
+        let got = expect_found(move solve(start, goal, opt))
+        assert got.steps.len() == 8u64
+        assert got.cost == 95u64
+        assert count_kind(got.steps, MoveKind.StepUp) == 1u64
+        assert count_kind(got.steps, MoveKind.Drop) == 1u64
+        let drop = expect_step(got.steps, MoveKind.Drop)
+        assert drop.fall == 1i32
+        assert valid_path(start, goal, got.steps, opt)
+    }
+}
+
+test "a long fall charges damage per block past the safe fall" {
+    let b = box_of(6i32, 8i32, 4i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 5i32, 0i32, 3i32, STONE)
+    fill_box(mut cells, b, 1i32, 1i32, 0i32, 2i32, 4i32, 3i32, BEDROCK)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        let start = Pos.new(1i32, 5i32, 2i32)
+        let goal = Pos.new(3i32, 1i32, 2i32)
+        let got = expect_found(move solve(start, goal, opt))
+        assert got.cost == 80u64
+        let drop = expect_step(got.steps, MoveKind.Drop)
+        assert drop.fall == 4i32
+        // 10 walk + 4 * 5 drop + (4 - 3) * 40 damage.
+        assert drop.cost == 70u64
+        assert valid_path(start, goal, got.steps, opt)
+    }
+}
+
+test "landing in water cushions the same fall" {
+    let b = box_of(6i32, 8i32, 4i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 5i32, 0i32, 3i32, STONE)
+    fill_box(mut cells, b, 1i32, 1i32, 0i32, 2i32, 4i32, 3i32, BEDROCK)
+    fill_box(mut cells, b, 3i32, 1i32, 2i32, 3i32, 1i32, 2i32, WATER)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        let start = Pos.new(1i32, 5i32, 2i32)
+        let goal = Pos.new(3i32, 1i32, 2i32)
+        let got = expect_found(move solve(start, goal, opt))
+        assert got.cost == 40u64
+        let drop = expect_step(got.steps, MoveKind.Drop)
+        assert drop.fall == 4i32
+        // 10 walk + 4 * 5 drop, no damage: the water cushioned the fall.
+        assert drop.cost == 30u64
+        assert valid_path(start, goal, got.steps, opt)
+    }
+}
+
+test "a water channel is swum across" {
+    let b = box_of(9i32, 4i32, 5i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 8i32, 0i32, 4i32, STONE)
+    fill_box(mut cells, b, 3i32, 1i32, 0i32, 5i32, 2i32, 4i32, WATER)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        let start = Pos.new(1i32, 1i32, 2i32)
+        let goal = Pos.new(7i32, 1i32, 2i32)
+        let got = expect_found(move solve(start, goal, opt))
+        assert got.steps.len() == 6u64
+        assert got.cost == 66u64
+        assert count_kind(got.steps, MoveKind.Swim) == 3u64
+        assert valid_path(start, goal, got.steps, opt)
+    }
+}
+
+test "a void gap is bridged by placing blocks, and not without placing" {
+    let b = box_of(9i32, 4i32, 5i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 2i32, 0i32, 4i32, STONE)
+    fill_box(mut cells, b, 6i32, 0i32, 0i32, 8i32, 0i32, 4i32, STONE)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        let start = Pos.new(1i32, 1i32, 2i32)
+        let goal = Pos.new(7i32, 1i32, 2i32)
+        let got = expect_found(move solve(start, goal, opt))
+        // Place under x=3 and x=4, jump the last gap cell to x=6, then walk.
+        assert got.steps.len() == 5u64
+        assert got.cost == 135u64
+        assert count_placed(got.steps) == 2u64
+        assert count_kind(got.steps, MoveKind.Jump) == 1u64
+        assert valid_path(start, goal, got.steps, opt)
+
+        let blocked = Options.default()
+        blocked.allow_place = false
+        let none = expect_unreachable(move solve(start, goal, blocked))
+        assert none > 0u64
+    }
+}
+
+test "a pillar of placed blocks climbs straight up" {
+    let b = box_of(5i32, 6i32, 4i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 4i32, 0i32, 3i32, STONE)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        let start = Pos.new(1i32, 1i32, 2i32)
+        let goal = Pos.new(1i32, 3i32, 2i32)
+        let got = expect_found(move solve(start, goal, opt))
+        assert got.cost == 80u64
+        assert count_kind(got.steps, MoveKind.Pillar) == 2u64
+        assert count_placed(got.steps) == 2u64
+        assert valid_path(start, goal, got.steps, opt)
+
+        let blocked = Options.default()
+        blocked.allow_place = false
+        let none = expect_unreachable(move solve(start, goal, blocked))
+        assert none > 0u64
+    }
+}
+
+test "a dirt wall is mined through, and not without mining" {
+    let b = box_of(9i32, 4i32, 5i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 8i32, 0i32, 4i32, STONE)
+    fill_box(mut cells, b, 4i32, 1i32, 0i32, 4i32, 2i32, 4i32, DIRT)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        let start = Pos.new(1i32, 1i32, 2i32)
+        let goal = Pos.new(7i32, 1i32, 2i32)
+        let got = expect_found(move solve(start, goal, opt))
+        assert got.cost == 76u64
+        let dig = expect_mined(got.steps)
+        assert dig.kind == MoveKind.Walk
+        assert dig.pos.x == 4i32 && dig.pos.y == 1i32 && dig.pos.z == 2i32
+        assert dig.mined == 2u32
+        assert dig.cost == 26u64
+        assert valid_path(start, goal, got.steps, opt)
+
+        let blocked = Options.default()
+        blocked.allow_dig = false
+        blocked.allow_place = false
+        let none = expect_unreachable(move solve(start, goal, blocked))
+        assert none > 0u64
+    }
+}
+
+test "a one-cell pit is jumped across" {
+    let b = box_of(7i32, 4i32, 5i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 2i32, 0i32, 4i32, STONE)
+    fill_box(mut cells, b, 4i32, 0i32, 0i32, 6i32, 0i32, 4i32, STONE)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        let start = Pos.new(1i32, 1i32, 2i32)
+        let goal = Pos.new(5i32, 1i32, 2i32)
+        let got = expect_found(move solve(start, goal, opt))
+        assert got.steps.len() == 3u64
+        assert got.cost == 55u64
+        assert count_kind(got.steps, MoveKind.Jump) == 1u64
+        assert valid_path(start, goal, got.steps, opt)
+    }
+}
+
+test "water is swum straight down and straight up" {
+    let b = box_of(5i32, 6i32, 3i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 4i32, 0i32, 2i32, STONE)
+    fill_box(mut cells, b, 2i32, 1i32, 1i32, 2i32, 4i32, 1i32, WATER)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        let top = Pos.new(2i32, 4i32, 1i32)
+        let bottom = Pos.new(2i32, 1i32, 1i32)
+
+        let down = expect_found(move solve(top, bottom, opt))
+        assert down.steps.len() == 3u64
+        assert down.cost == 36u64
+        assert count_kind(down.steps, MoveKind.Swim) == 3u64
+        assert valid_path(top, bottom, down.steps, opt)
+
+        let up = expect_found(move solve(bottom, top, opt))
+        assert up.steps.len() == 3u64
+        assert up.cost == 36u64
+        assert count_kind(up.steps, MoveKind.Swim) == 3u64
+        assert valid_path(bottom, top, up.steps, opt)
+    }
+}
+
+test "negative coordinates walk the same as positive ones" {
+    let b = Box { x0: -5i32, y0: -2i32, z0: -3i32, sx: 10i32, sy: 5i32, sz: 5i32 }
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, -5i32, -2i32, -3i32, 4i32, -2i32, 1i32, STONE)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        let start = Pos.new(-4i32, -1i32, -1i32)
+        let goal = Pos.new(3i32, -1i32, -1i32)
+        let got = expect_found(move solve(start, goal, opt))
+        assert got.steps.len() == 7u64
+        assert got.cost == 70u64
+        assert valid_path(start, goal, got.steps, opt)
+    }
+}
+
+test "a search that starts on its goal returns an empty path" {
+    let b = box_of(3i32, 3i32, 3i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 2i32, 0i32, 2i32, STONE)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        let start = Pos.new(1i32, 1i32, 1i32)
+        let got = expect_found(move find(start, start, opt))
+        assert got.steps.len() == 0u64
+        assert got.cost == 0u64
+        assert valid_path(start, start, got.steps, opt)
+    }
+}
+
+test "a sealed bedrock wall makes the goal unreachable" {
+    let b = box_of(7i32, 5i32, 5i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 6i32, 0i32, 4i32, STONE)
+    fill_box(mut cells, b, 3i32, 1i32, 0i32, 3i32, 4i32, 4i32, BEDROCK)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        opt.allow_place = false
+        let start = Pos.new(1i32, 1i32, 2i32)
+        let goal = Pos.new(5i32, 1i32, 2i32)
+        let none = expect_unreachable(move solve(start, goal, opt))
+        assert none > 0u64
+    }
+}
+
+test "a zero budget expands nothing and the search resumes" {
+    let b = box_of(7i32, 4i32, 5i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 2i32, 0i32, 4i32, STONE)
+    fill_box(mut cells, b, 4i32, 0i32, 0i32, 6i32, 0i32, 4i32, STONE)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        let start = Pos.new(1i32, 1i32, 2i32)
+        let goal = Pos.new(5i32, 1i32, 2i32)
+        let s = Search.new(start, goal, opt)
+        let idle = match s.run(0u64) {
+            .Working { expanded, open } => {
+                assert expanded == 0u64
+                assert open > 0u64
+                true
+            },
+            _ => false,
+        }
+        assert idle
+        assert s.expanded() == 0u64
+        assert s.open_count() == 1u64
+        let got = expect_found(move s.run(1000000000u64))
+        assert got.steps.len() == 3u64
+        assert got.cost == 55u64
+    }
+}
+
+test "budgeted ticks resume to the same path as one unbounded run" {
+    let b = box_of(11i32, 4i32, 5i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 10i32, 0i32, 4i32, STONE)
+    fill_box(mut cells, b, 5i32, 1i32, 1i32, 5i32, 3i32, 4i32, BEDROCK)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options.default()
+        let start = Pos.new(1i32, 1i32, 2i32)
+        let goal = Pos.new(9i32, 1i32, 2i32)
+        let base = expect_found(move solve(start, goal, opt))
+        assert base.expanded > 2u64
+
+        let s = Search.new(start, goal, opt)
+        assert s.expanded() == 0u64
+        assert s.open_count() == 1u64
+        let prev = 0u64
+        let ticks = 0u64
+        let finished = false
+        let steps: Vec<Step> = Vec.new<Step>()
+        let cost = 0u64
+        while !finished && ticks < 100000u64 {
+            match s.run(2u64) {
+                .Working { expanded, .. } => {
+                    assert expanded >= prev
+                    assert expanded - prev <= 2u64
+                    prev = expanded
+                    ticks = ticks + 1u64
+                },
+                .Found { steps: walked, cost: spent, expanded } => {
+                    assert expanded >= prev
+                    assert expanded - prev <= 2u64
+                    prev = expanded
+                    ticks = ticks + 1u64
+                    steps = walked
+                    cost = spent
+                    finished = true
+                },
+                _ => {
+                    assert false
+                    finished = true
+                },
+            }
+        }
+        assert finished
+        assert ticks == 12u64
+        assert s.expanded() == prev
+        assert prev == base.expanded
+        assert cost == base.cost
+        assert same_steps(base.steps, steps)
+        assert valid_path(start, goal, steps, opt)
+    }
+}
