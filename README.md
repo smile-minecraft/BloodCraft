@@ -9,14 +9,14 @@ English | [繁體中文](./README.zh-TW.md)
 `mcbot` is built around a dual-brain architecture:
 
 - **System 2 (CLI & native MCP server)**: connect to real Minecraft servers from test harnesses or LLM agents for functional verification, behavioural regression testing, differential server testing and high-level play.
-- **System 1 (real-time decision control)**: lock-free POSIX shared-memory observation/action rings for RL policies and behaviour trees, at 20 Hz live or >1,000 TPS in headless simulation.
+- **System 1 (real-time decision control)**: lock-free POSIX shared-memory observation/action channels for RL policies and behaviour trees — one versioned header, one producer and one consumer per direction, ordered with C11 acquire/release and read in place (zero copy) — at 20 Hz live or >1,000 TPS in headless simulation.
 
 ## Architecture
 
 ```
-ffi-thin/            C11 + OS symbols only: ABI facade and the shared-memory ring
+ffi-thin/            C11 + OS symbols only: ABI facade and the shared-memory channel
 packages/mc_proto/   wire types and the codegen output
-packages/mc_core/    sessions, the one FFI binding, ring framing
+packages/mc_core/    sessions, the one FFI binding, channel framing
 packages/mc_mcp/     JSON-RPC envelopes for the MCP surface
 packages/mc_render/  read-only views over packed snapshots
 packages/mc_cli/     the `mcbot` binary, entry `mc_cli.main`
@@ -48,7 +48,7 @@ The gate reads each `package.blood` `deps` list, the workspace member list and t
 
 ## Status
 
-Phase 0 is in progress (the cross-process shared-memory round trip is not verified yet). Already gated: the toolchain is pinned in `workspace.blood` (`toolchain: "0.0.19"`), `make verify` runs every gate, and the single-process shared-memory FFI chain is exercised (Blood workspace -> `mc_core` binding -> `ffi-thin` C -> a real shared mapping, plus the built `mcbot --self-check`).
+Phase 0 is gated end to end. The toolchain is pinned in `workspace.blood` (`toolchain: "0.0.19"`), `make verify` runs every gate, and the shared-memory FFI chain is proven across processes: Blood creates the versioned `McShmChannel`, an independent Python process maps the same segment, and the two complete 100,000 zero-copy observation/action round trips with no error, flat resident memory and a clean AddressSanitizer run (`make shm-roundtrip`, `make shm-asan`). Ordering is C11 acquire/release on the counters; the Python side has no atomics, so it reaches that same code through ctypes and only touches payload words in place. Each direction is single-producer/single-consumer, with bounded waits and explicit codes when the peer is missing, the header is from another build or the counters do not add up.
 
 The gated six-phase roadmap:
 
@@ -68,4 +68,4 @@ make build      # build/bin/mcbot
 make smoke      # run the binary's --version and --self-check
 ```
 
-`make verify` covers: the toolchain pin (`scripts/toolchain.lock`), codegen freshness, the Python unit tests, a zero-warning gate for both C and Blood (each with a negative self-test), the one-way dependency matrix (with a negative self-test), `blood check`, `blood test`, a CLI smoke test, and an incrementality check that the second run is served from the compiler's store and cache.
+`make verify` covers: the toolchain pin (`scripts/toolchain.lock`), codegen freshness, the Python unit tests, a zero-warning gate for both C and Blood (each with a negative self-test), the one-way dependency matrix (with a negative self-test), `blood check`, `blood test`, a CLI smoke test, and an incrementality check that the second run is served from the compiler's store and cache. Three of those gates cover the shared-memory channel: `make shm-contract` compares the Python mirror of the header layout against the compiled build, `make shm-roundtrip` runs the 100,000 Blood <-> Python round trips plus the header-tampering negative cases, and `make shm-asan` runs the same C code under AddressSanitizer. They use real POSIX shared memory (`shm_open`), so a sandbox that refuses it fails them with the returned code rather than skipping them.

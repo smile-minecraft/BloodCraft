@@ -95,15 +95,82 @@ the linker print `object file was built for newer 'macOS' version (27.2) than
 being linked (15.0)`. The Makefile therefore compiles ffi-thin with
 `-mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)`, default `15.0`, on Darwin.
 
-## Shared memory in a sandbox
+## The shared-memory channel
 
-The ring is a POSIX shared-memory object (`shm_open` + `mmap`). Some agent
-sandboxes refuse `shm_open` with `EPERM`. That is a limit of the sandbox, not of
-macOS or Blood: do not replace the backing with a regular file to get a green
-run. Report the failure and let the gate run outside the sandbox.
+`ffi-thin/include/mcbot_shm.h` defines one versioned channel (`McShmChannel`) in
+a POSIX shared-memory segment (`shm_open` + `mmap`): two rings, one producer and
+one consumer each. `obs` goes from the creator (Blood) to the peer, `act` comes
+back. Every field is fixed width, the C side proves `sizeof`/`offsetof` with
+`_Static_assert`, and `tests/shm-poc` mirrors the same numbers and compares them
+against the compiled library (`make shm-contract`).
 
-macOS specifics: names are limited to 31 bytes, `ftruncate` can size an object
-only once, and `read()` does not work on a shared-memory descriptor.
+Naming: `/mcb2_<16 hex digits of the token>`. The name depends on the token alone,
+so the second process opens the same object without exchanging a pid. macOS
+limits shared-memory names to 31 bytes; the longest form here is 22 plus the NUL.
+`ftruncate` sizes the object exactly once at create, and `read()` does not work
+on the descriptor, so everything is inspected through the mapping.
+
+### Ordering, and what it does not cover
+
+- C peers: the producer stores the payload word relaxed and publishes it with a
+  `memory_order_release` store to its head counter; the consumer
+  `memory_order_acquire`-loads that head before touching the payload and advances
+  its tail with a `memory_order_release` store.
+- Python has no atomics and arm64 is weakly ordered, so the Python peer never
+  loads or stores a counter itself. It calls `mcbot_shm_ready`/`wait`/`next`/
+  `consume`/`reserve`/`commit`, which do the acquire and release in C on the same
+  counters, and touches only payload words, through the address those calls
+  return. The body stays zero-copy; the barriers stay in C. An aligned 64-bit
+  load or store is single-copy atomic on arm64 and x86-64, and the call boundary
+  is the compiler barrier on both sides of it.
+- Not covered: more than one producer or consumer per direction, crash atomicity
+  (a peer that dies mid-write leaves what it wrote), liveness (the header carries
+  no heartbeat, so "the peer is gone" is always a caller timeout), durability
+  across reboot, and trust in a third process that maps the segment and ignores
+  the protocol.
+
+### The header is untrusted input
+
+A peer can rewrite the header, so ffi-thin validates the geometry once at
+create/open and caches it in the per-process handle; the hot path never reads
+capacity, offsets or the segment size from shared memory again. The head and
+tail counters are still read from shared memory on every access, so they are
+validated as untrusted input: `head < tail`, or more words in flight than the
+cached capacity, is `MCBOT_SHM_CORRUPT` rather than an index. That is why a zeroed
+capacity cannot divide by zero and a raised one cannot make the writer run past
+the end of its ring. `tests/shm-poc/negative.py` and
+`tests/shm-poc/asan_driver.c` reproduce both by rewriting a live header from
+outside the protocol, with a canary word in the neighbouring ring to prove it was
+not touched.
+
+### Bounded waits and cleanup
+
+Every wait takes a millisecond timeout (`nanosleep` polling) and returns 0 when it
+expires, so nothing spins without a limit. A missing peer is `NO_SEGMENT`, and a
+creator that has created the name but not yet published its header is
+`NOT_PUBLISHED`; the peer retries both until its attach timeout.
+`create` never replaces a segment whose recorded creator is still alive
+(`BUSY`), so use `mcbot_shm_process_token` or a random token per run. A creator
+that died before recording its pid needs an explicit `mcbot_shm_unlink`. A wrong magic,
+ABI version or size is an immediate, explicit code. The creator unlinks on
+destroy, and create() clears a stale segment left by an aborted run before
+mapping a fresh one.
+
+### Python: do not reach for multiprocessing.shared_memory
+
+`multiprocessing.shared_memory.SharedMemory` registers its segment with
+`resource_tracker`, which unlinks it when the creating process exits or is
+garbage collected. A Blood-created segment would be unlinked underneath the other
+side, and a Python-created one would vanish when the peer exits first.
+`tests/shm-poc` therefore loads `build/ffi-thin/libmcbot.{dylib,so}` with ctypes
+and speaks only to ffi-thin.
+
+### Shared memory in a sandbox
+
+Some agent sandboxes refuse `shm_open` with `EPERM`. That is a limit of the
+sandbox, not of macOS or Blood: do not replace the backing with a regular file to
+get a green run. The gates then fail with the returned code (`IO`, -9) and the
+rest is reported as unverified outside the sandbox.
 
 ## Testing
 
@@ -183,3 +250,15 @@ run and a CI run cannot diverge:
 
 The self-tests build their fixtures under `build/` and delete them again, so no
 negative case can leak into the tree.
+
+Three further gates cover the shared-memory channel, attached to `verify` as a
+second prerequisite list so the list above stays as it is:
+
+- `shm-contract` - the Python mirror of the header layout against the numbers
+  the compiled library reports, and the header text. Needs no shared memory.
+- `shm-roundtrip` - 100,000 zero-copy round trips between Blood and an
+  independent Python process, then the header-tampering negative cases.
+- `shm-asan` - the same C code, tampering included, under AddressSanitizer.
+
+All three of the processes use real POSIX shared memory, so a host that refuses
+`shm_open` fails them with the returned code instead of skipping.

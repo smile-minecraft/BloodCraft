@@ -50,9 +50,9 @@ MCBOT_CFLAGS ?= -Wall -Wextra -Werror -fPIC
 endif
 export CFLAGS MCBOT_CFLAGS MACOSX_DEPLOYMENT_TARGET
 
-.PHONY: all verify dirs toolchain ffi-thin-lib codegen codegen-check unittest \
+.PHONY: all verify dirs toolchain ffi-thin-lib ffi-thin-dylib codegen codegen-check unittest \
         c-warnings dep-matrix blood-check blood-warnings blood-test build smoke \
-        incremental clean
+        incremental shm-contract shm-roundtrip shm-asan clean
 
 all: verify
 
@@ -78,6 +78,23 @@ FFI_THIN_SRC := $(wildcard $(ROOT)/ffi-thin/src/*.c)
 FFI_THIN_OBJ := $(patsubst $(ROOT)/ffi-thin/src/%.c,$(BUILD)/ffi-thin/obj/%.o,$(FFI_THIN_SRC))
 
 ffi-thin-lib: $(FFI_THIN_LIB)
+
+# The same objects as a shared library, so a second process without C11 atomics
+# (the Python peer) reaches the ordering code through ctypes instead of
+# inventing its own ordering on the counters.
+ifeq ($(UNAME_S),Darwin)
+FFI_THIN_SO := $(BUILD)/ffi-thin/libmcbot.dylib
+FFI_THIN_SO_FLAGS := -dynamiclib
+else
+FFI_THIN_SO := $(BUILD)/ffi-thin/libmcbot.so
+FFI_THIN_SO_FLAGS := -shared
+endif
+
+ffi-thin-dylib: $(FFI_THIN_SO)
+
+$(FFI_THIN_SO): $(FFI_THIN_OBJ)
+	@$(CC) $(FFI_THIN_SO_FLAGS) -o $@ $(FFI_THIN_OBJ)
+	@printf 'ffi-thin: $@ (the ctypes peer loads this)\n'
 
 $(FFI_THIN_LIB): $(FFI_THIN_OBJ)
 	@rm -f $@
@@ -138,3 +155,26 @@ incremental: ffi-thin-lib
 clean:
 	@rm -rf $(BUILD) $(ROOT)/.tmp $(ROOT)/.blood $(ROOT)/packages/*/native
 	@printf 'clean: removed build, .tmp, .blood and packages/*/native\n'
+
+# --- cross-process shared-memory round trip (phase 0 acceptance) ------------
+# These gates add themselves to verify as a second prerequisite list, so the
+# verify rule above keeps its own line untouched.
+verify: shm-contract shm-roundtrip shm-asan
+
+# The layout contract needs no shared memory: it compares the numbers Python
+# mirrors with the ones this build was compiled with.
+shm-contract: dirs ffi-thin-dylib
+	@$(PYTHON) -m unittest discover -s tests/shm-poc -t tests/shm-poc -p 'test_contract.py'
+
+# Blood writes, an independent Python process reads and answers, Blood checks
+# the answer, 100,000 times, plus the header-tampering negative cases.
+shm-roundtrip: dirs ffi-thin-dylib build
+	@$(PYTHON) tests/shm-poc/roundtrip.py --mcbot $(MCBOT)
+
+# The same C code under AddressSanitizer, including the tampering cases.
+shm-asan: dirs
+	@mkdir -p $(BUILD)/ffi-thin
+	@$(CC) $(CFLAGS) $(MCBOT_CFLAGS) -fsanitize=address -I$(ROOT)/ffi-thin/include \
+		$(ROOT)/tests/shm-poc/asan_driver.c $(ROOT)/ffi-thin/src/mcbot_shm.c -o $(BUILD)/ffi-thin/shm_asan
+	@$(BUILD)/ffi-thin/shm_asan
+	@printf 'shm-asan: clean under AddressSanitizer\n'

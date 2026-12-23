@@ -4,7 +4,12 @@ The only non-Blood code in BloodCraft, and deliberately the smallest part of
 it: a C11 boundary that exposes OS symbols and nothing else.
 
 - `include/mcbot.h` - ABI revision and version strings.
-- `include/mcbot_shm.h` - a fixed-size ring of u64 words in a shared mapping.
+- `include/mcbot_shm.h` - the versioned shared-memory channel (`McShmChannel`):
+  one 320-byte header and two u64 rings, `obs` (creator -> peer) and `act`
+  (peer -> creator), each single-producer/single-consumer with C11
+  acquire/release counters. The header states what the ordering does and does
+  not guarantee; `tests/shm-poc` is the second implementation that keeps the
+  layout honest.
 - `src/mcbot_version.c`, `src/mcbot_shm.c` - the implementations (no allocator,
   no global state beyond a static handle table, no BloodCraft business logic).
 
@@ -24,3 +29,5 @@ publishes `libmcbot.a` next to the packages that link it (`mc_core`, `mc_cli`),
 because Blood only links archives that live inside the package declaring the
 `ffi` block. `make c-warnings` is the gate, and `docs/blood-notes.md` records
 what a sandboxed build cannot test (`shm_open` is refused there).
+`make ffi-thin-dylib` builds the same objects as a shared library for the
+ctypes peer in `tests/shm-poc`.

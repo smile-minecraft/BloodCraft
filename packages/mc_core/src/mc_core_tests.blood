@@ -13,32 +13,102 @@ test "frames pack and unpack without loss" {
     assert frame_payload(word) == 0x0000FFFFFFFFFFFFu64
 }
 
-test "a frame survives a real shared memory ring" {
+test "a frame travels both ways through a real shared memory channel" {
     provide { Shm } {
-        let before = live_rings()
-        let ring = create_ring(1u64, 8u64)
-        assert ring != 0u64
-        assert capacity(ring) == 8u64
-        assert live_rings() == before + 1u64
-        assert send_frame(ring, mc_proto.hello(41u64)) == SHM_OK
-        assert send_frame(ring, mc_proto.goodbye(2u32)) == SHM_OK
-        assert receive_kind(ring) == mc_proto.FRAME_HELLO_ID
-        assert receive_kind(ring) == mc_proto.FRAME_GOODBYE_ID
-        assert destroy_ring(ring) == SHM_OK
-        assert live_rings() == before
+        let before = live_channels()
+        let token = process_token(4242u32)
+        let creator = create_channel(token, 8u64, 8u64)
+        assert creator != 0u64
+        assert channel_capacity(creator, RING_OBS) == 8u64
+        assert channel_capacity(creator, RING_ACT) == 8u64
+        assert live_channels() == before + 1u64
+
+        let peer = open_channel(token)
+        assert peer != 0u64
+        assert live_channels() == before + 2u64
+
+        assert push_word(creator, RING_OBS, hello_word(41u64)) == SHM_OK
+        assert ready(peer, RING_OBS) == 1i32
+        let observed = pop_word(peer, RING_OBS)
+        assert frame_kind(observed) == mc_proto.FRAME_HELLO_ID
+        assert frame_payload(observed) == 41u64
+        assert ready(peer, RING_OBS) == 0i32
+
+        assert push_word(peer, RING_ACT, echo_word(7u64)) == SHM_OK
+        assert ready(creator, RING_ACT) == 1i32
+        assert pop_word(creator, RING_ACT) == echo_word(7u64)
+
+        assert destroy_channel(peer) == SHM_OK
+        assert destroy_channel(creator) == SHM_OK
+        assert live_channels() == before
     }
 }
 
-test "a full ring refuses the next frame" {
+test "a full ring refuses the next word and recovers when one leaves" {
     provide { Shm } {
-        let ring = create_ring(2u64, 1u64)
-        assert ring != 0u64
-        assert push_word(ring, 1u64) == SHM_OK
-        assert push_word(ring, 2u64) == SHM_FULL
-        assert pop_word(ring) == 1u64
-        assert push_word(ring, 3u64) == SHM_OK
-        assert pop_word(ring) == 3u64
-        assert destroy_ring(ring) == SHM_OK
+        let token = process_token(4243u32)
+        let creator = create_channel(token, 1u64, 1u64)
+        let peer = open_channel(token)
+        assert creator != 0u64 && peer != 0u64
+        assert push_word(creator, RING_OBS, 1u64) == SHM_OK
+        assert push_word(creator, RING_OBS, 2u64) == SHM_FULL
+        assert pop_word(peer, RING_OBS) == 1u64
+        assert push_word(creator, RING_OBS, 3u64) == SHM_OK
+        assert pop_word(peer, RING_OBS) == 3u64
+        assert destroy_channel(peer) == SHM_OK
+        assert destroy_channel(creator) == SHM_OK
+    }
+}
+
+test "an empty ring pops 0 and a 0 word is refused" {
+    provide { Shm } {
+        let token = process_token(4244u32)
+        let creator = create_channel(token, 4u64, 4u64)
+        let peer = open_channel(token)
+        assert pop_word(peer, RING_OBS) == 0u64
+        assert push_word(creator, RING_OBS, 0u64) == SHM_BAD_ARGUMENT
+        assert ready(peer, RING_OBS) == 0i32
+        assert destroy_channel(peer) == SHM_OK
+        assert destroy_channel(creator) == SHM_OK
+    }
+}
+
+test "each handle may only produce on its own ring" {
+    provide { Shm } {
+        let token = process_token(4245u32)
+        let creator = create_channel(token, 4u64, 4u64)
+        let peer = open_channel(token)
+        assert ready(creator, RING_OBS) == SHM_WRONG_ROLE
+        assert push_word(creator, RING_ACT, 1u64) == SHM_WRONG_ROLE
+        assert ready(peer, RING_ACT) == SHM_WRONG_ROLE
+        assert push_word(peer, RING_OBS, 1u64) == SHM_WRONG_ROLE
+        assert destroy_channel(peer) == SHM_OK
+        assert destroy_channel(creator) == SHM_OK
+    }
+}
+
+test "waiting longer than the channel has data is bounded" {
+    provide { Shm } {
+        let token = process_token(4246u32)
+        let creator = create_channel(token, 4u64, 4u64)
+        let peer = open_channel(token)
+        assert wait_ready(peer, RING_OBS, 2u64) == 0i32
+        assert wait_space(creator, RING_OBS, 2u64) == 1i32
+        assert destroy_channel(peer) == SHM_OK
+        assert destroy_channel(creator) == SHM_OK
+    }
+}
+
+test "an absent channel is refused with a code and destroy leaves nothing" {
+    provide { Shm } {
+        let token = process_token(4247u32)
+        assert open_channel(token) == 0u64
+        assert shm_last_error() == SHM_NO_SEGMENT
+        let creator = create_channel(token, 2u64, 2u64)
+        assert creator != 0u64
+        assert destroy_channel(creator) == SHM_OK
+        assert open_channel(token) == 0u64
+        assert shm_last_error() == SHM_NO_SEGMENT
     }
 }
 

@@ -1,19 +1,27 @@
 namespace mc_core
 
 /// Phase 0 has exactly one FFI boundary, and this is it: ffi-thin's shared
-/// memory ring. Every parameter and result is a fixed-width integer, so no
+/// memory channel. Every parameter and result is a fixed-width integer, so no
 /// struct layout, string or allocator crosses the boundary.
+///
+/// The channel is bidirectional (obs: creator -> peer, act: peer -> creator)
+/// and each direction is single-producer/single-consumer. A handle from create
+/// produces obs and consumes act; a handle from open does the reverse, and
+/// ffi-thin refuses the wrong role rather than letting a caller corrupt a ring.
 extern service Shm {
-    fn create(id: u64, capacity_slots: u64) -> u64 = "mcbot_shm_create";
-    fn open(id: u64) -> u64 = "mcbot_shm_open";
-    fn destroy(ring: u64) -> i32 = "mcbot_shm_destroy";
-    fn capacity(ring: u64) -> u64 = "mcbot_shm_capacity";
-    fn push_u64(ring: u64, value: u64) -> i32 = "mcbot_shm_push_u64";
-    fn pop_u64(ring: u64) -> u64 = "mcbot_shm_pop_u64";
-    fn pushed(ring: u64) -> u64 = "mcbot_shm_pushed";
-    fn popped(ring: u64) -> u64 = "mcbot_shm_popped";
-    fn empty_pops(ring: u64) -> u64 = "mcbot_shm_empty_pops";
-    fn live_rings() -> u64 = "mcbot_shm_live_rings";
+    fn create(token: u64, obs_slots: u64, act_slots: u64) -> u64 = "mcbot_shm_create";
+    fn open(token: u64) -> u64 = "mcbot_shm_open";
+    fn destroy(channel: u64) -> i32 = "mcbot_shm_destroy";
+    fn unlink(token: u64) -> i32 = "mcbot_shm_unlink";
+    fn last_error() -> i32 = "mcbot_shm_last_error";
+    fn push(channel: u64, ring: i32, value: u64) -> i32 = "mcbot_shm_push";
+    fn pop(channel: u64, ring: i32) -> u64 = "mcbot_shm_pop";
+    fn ready(channel: u64, ring: i32) -> i32 = "mcbot_shm_ready";
+    fn wait(channel: u64, ring: i32, what: i32, timeout_ms: u64) -> i32 = "mcbot_shm_wait";
+    fn capacity(channel: u64, ring: i32) -> u64 = "mcbot_shm_capacity";
+    fn live_channels() -> u64 = "mcbot_shm_live_channels";
+    fn status(channel: u64) -> i32 = "mcbot_shm_status";
+    fn process_token(salt: u32) -> u64 = "mcbot_shm_process_token";
 }
 
 /// The version facade of ffi-thin/include/mcbot.h.
@@ -27,11 +35,39 @@ pub const SHM_OK: i32 = 0
 /// MCBOT_SHM_FULL from ffi-thin/include/mcbot_shm.h.
 pub const SHM_FULL: i32 = -1
 
-/// Slots the self-check ring uses; small on purpose.
+/// MCBOT_SHM_BAD_ARGUMENT from ffi-thin/include/mcbot_shm.h.
+pub const SHM_BAD_ARGUMENT: i32 = -4
+
+/// MCBOT_SHM_NO_SEGMENT from ffi-thin/include/mcbot_shm.h.
+pub const SHM_NO_SEGMENT: i32 = -5
+
+/// MCBOT_SHM_WRONG_ROLE from ffi-thin/include/mcbot_shm.h.
+pub const SHM_WRONG_ROLE: i32 = -10
+
+/// MCBOT_SHM_CORRUPT from ffi-thin/include/mcbot_shm.h.
+pub const SHM_CORRUPT: i32 = -11
+
+/// Ring selectors from ffi-thin/include/mcbot_shm.h.
+pub const RING_OBS: i32 = 0
+pub const RING_ACT: i32 = 1
+
+/// What mcbot_shm_wait waits for.
+pub const WAIT_READY: i32 = 0
+pub const WAIT_SPACE: i32 = 1
+
+/// Slots the self-check channel uses; small on purpose.
 pub const SELF_CHECK_SLOTS: u64 = 4u64
 
 /// Payload mask for a packed frame word (the low 48 bits).
 pub const PAYLOAD_MASK: u64 = 0x0000FFFFFFFFFFFFu64
+
+/// The peer's only transform: an answer that carries the payload back, not
+/// just the sequence number. tests/shm-poc/shm_client.py uses the same value.
+pub const ECHO_XOR: u64 = 0x0000AAAAAAAAAAAAu64
+
+pub const ROUNDTRIP_SLOTS: u64 = 1024u64
+pub const ROUNDTRIP_ROUNDS: u64 = 100000u64
+pub const ROUNDTRIP_TIMEOUT_MS: u64 = 30000u64
 
 /// The ABI version ffi-thin reports. Providing HostAbi is the caller's job:
 /// only a root (main or a test) may provide.
@@ -45,34 +81,9 @@ pub fn frame_count() -> u32 {
     mc_proto.frame_count()
 }
 
-/// A hello frame packed into the u64 word the ring carries.
+/// A hello frame packed into the u64 word the channel carries.
 pub fn hello_word(payload: u64) -> u64 {
     pack_frame(mc_proto.hello(payload))
-}
-
-/// Creates a ring with the given slot count. 0 means the host refused.
-pub fn create_ring(id: u64, slots: u64) -> u64 needs { Shm } {
-    Shm.create(id, slots)
-}
-
-pub fn destroy_ring(ring: u64) -> i32 needs { Shm } {
-    Shm.destroy(ring)
-}
-
-pub fn push_word(ring: u64, word: u64) -> i32 needs { Shm } {
-    Shm.push_u64(ring, word)
-}
-
-pub fn pop_word(ring: u64) -> u64 needs { Shm } {
-    Shm.pop_u64(ring)
-}
-
-pub fn capacity(ring: u64) -> u64 needs { Shm } {
-    Shm.capacity(ring)
-}
-
-pub fn live_rings() -> u64 needs { Shm } {
-    Shm.live_rings()
 }
 
 /// Frames travel as one u64 word: kind in the high 16 bits, payload below.
@@ -109,31 +120,148 @@ pub fn goodbye_kind() -> u16 {
     mc_proto.goodbye(0u32).kind
 }
 
-/// Pushes one frame; returns SHM_OK when the ring accepted it.
-pub fn send_frame(ring: u64, frame: mc_proto.Frame) -> i32 needs { Shm } {
-    Shm.push_u64(ring, pack_frame(frame))
+/// The observation word of one round: the round's sequence number.
+pub fn obs_word(seq: u64) -> u64 {
+    word_of(mc_proto.FRAME_OBSERVATION_ID, seq)
 }
 
-/// Pops one frame word and reports the kind that came back.
-pub fn receive_kind(ring: u64) -> u16 needs { Shm } {
-    frame_kind(Shm.pop_u64(ring))
+/// The answer the peer sends back for that round.
+pub fn echo_word(seq: u64) -> u64 {
+    word_of(mc_proto.FRAME_ACTION_ID, seq ^ ECHO_XOR)
+}
+
+/// Creates a channel. 0 means the host refused; shm_last_error() says why.
+pub fn create_channel(token: u64, obs_slots: u64, act_slots: u64) -> u64 needs { Shm } {
+    Shm.create(token, obs_slots, act_slots)
+}
+
+/// Attaches to a channel created by another process (or by another handle of
+/// this one). 0 means no segment, a header from another build, or a bad size.
+pub fn open_channel(token: u64) -> u64 needs { Shm } {
+    Shm.open(token)
+}
+
+pub fn destroy_channel(channel: u64) -> i32 needs { Shm } {
+    Shm.destroy(channel)
+}
+
+pub fn unlink_channel(token: u64) -> i32 needs { Shm } {
+    Shm.unlink(token)
+}
+
+pub fn shm_last_error() -> i32 needs { Shm } {
+    Shm.last_error()
+}
+
+pub fn channel_capacity(channel: u64, ring: i32) -> u64 needs { Shm } {
+    Shm.capacity(channel, ring)
+}
+
+pub fn live_channels() -> u64 needs { Shm } {
+    Shm.live_channels()
+}
+
+/// A token unique to this process, for channels no other run may collide with.
+pub fn process_token(salt: u32) -> u64 needs { Shm } {
+    Shm.process_token(salt)
+}
+
+pub fn channel_status(channel: u64) -> i32 needs { Shm } {
+    Shm.status(channel)
+}
+
+/// One word out, never blocking: SHM_OK, SHM_FULL or an error code.
+pub fn push_word(channel: u64, ring: i32, word: u64) -> i32 needs { Shm } {
+    Shm.push(channel, ring, word)
+}
+
+/// One word in, never blocking: 0 when the ring is empty.
+pub fn pop_word(channel: u64, ring: i32) -> u64 needs { Shm } {
+    Shm.pop(channel, ring)
+}
+
+/// 1 when a word is waiting, 0 when not, negative on an error.
+pub fn ready(channel: u64, ring: i32) -> i32 needs { Shm } {
+    Shm.ready(channel, ring)
+}
+
+/// Bounded wait for a word. 1 when it arrived, 0 when timeout_ms expired.
+pub fn wait_ready(channel: u64, ring: i32, timeout_ms: u64) -> i32 needs { Shm } {
+    Shm.wait(channel, ring, WAIT_READY, timeout_ms)
+}
+
+/// Bounded wait for room in a ring this handle produces.
+pub fn wait_space(channel: u64, ring: i32, timeout_ms: u64) -> i32 needs { Shm } {
+    Shm.wait(channel, ring, WAIT_SPACE, timeout_ms)
+}
+
+/// Drives the Blood half of the cross-process round trip: one observation in,
+/// one answer out, per round. Returns 0 when every answer carried the expected
+/// sequence number and payload, or a negative stage code:
+///   -1 the channel could not be created, or a push was refused,
+///   -3 the peer never answered within timeout_ms,
+///   -4 an answer did not match the round it belongs to,
+///   -5 the channel could not be destroyed.
+/// Every wait is bounded, so a peer that never starts costs at most
+/// timeout_ms once and then a clear failure instead of a hang.
+pub fn shm_roundtrip(token: u64, slots: u64, rounds: u64, timeout_ms: u64) -> i32 needs { Shm } {
+    let channel = Shm.create(token, slots, slots)
+    if channel == 0u64 {
+        return -1
+    }
+    let seq = 1u64
+    let failure = 0i32
+    while seq <= rounds && failure == 0i32 {
+        // Lockstep: the previous observation was consumed before its answer
+        // arrived, so the ring is empty here and any refusal is a failure.
+        if push_word(channel, RING_OBS, obs_word(seq)) != SHM_OK {
+            failure = -1
+        }
+        if failure == 0i32 {
+            if wait_ready(channel, RING_ACT, timeout_ms) != 1i32 {
+                failure = -3
+            } else {
+                let answer = pop_word(channel, RING_ACT)
+                if answer != echo_word(seq) {
+                    failure = -4
+                }
+            }
+        }
+        seq = seq + 1u64
+    }
+    if Shm.destroy(channel) != SHM_OK && failure == 0i32 {
+        failure = -5
+    }
+    failure
 }
 
 /// Drives the whole FFI chain once and returns 0 when ffi-thin behaved:
-/// 1 means no ring, 2 a failed push or destroy, 3 a frame that came back as
-/// the wrong kind.
+/// 1 means no channel (or no peer handle on it), 2 a refused push or destroy,
+/// 3 a frame that came back as the wrong kind.
 pub fn self_check() -> i32 needs { Shm, HostAbi } {
-    let ring = Shm.create(1u64, SELF_CHECK_SLOTS)
-    if ring == 0u64 {
+    let token = Shm.process_token(1u32)
+    let creator = Shm.create(token, SELF_CHECK_SLOTS, SELF_CHECK_SLOTS)
+    if creator == 0u64 {
         return 1
     }
-    let sent = Shm.push_u64(ring, pack_frame(mc_proto.hello(41u64)))
-    let word = Shm.pop_u64(ring)
-    let destroyed = Shm.destroy(ring)
-    if sent != SHM_OK || destroyed != SHM_OK {
+    let peer = Shm.open(token)
+    if peer == 0u64 {
+        Shm.destroy(creator)
+        return 1
+    }
+    let sent = Shm.push(creator, RING_OBS, pack_frame(mc_proto.hello(41u64)))
+    let word = Shm.pop(peer, RING_OBS)
+    let answered = Shm.push(peer, RING_ACT, pack_frame(mc_proto.goodbye(7u32)))
+    let reply = Shm.pop(creator, RING_ACT)
+    let closed_peer = Shm.destroy(peer)
+    let closed = Shm.destroy(creator)
+    if sent != SHM_OK || answered != SHM_OK || closed_peer != SHM_OK || closed != SHM_OK {
         return 2
     }
     if frame_kind(word) != mc_proto.FRAME_HELLO_ID || frame_payload(word) != 41u64 {
+        return 3
+    }
+    if frame_kind(reply) != mc_proto.FRAME_GOODBYE_ID || frame_payload(reply) != 7u64 {
         return 3
     }
     0
