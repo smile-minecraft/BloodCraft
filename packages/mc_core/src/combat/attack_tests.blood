@@ -1,0 +1,164 @@
+namespace combat
+
+// Vanilla basis for every number here: Minecraft Java 1.20.1 Player.attack
+// and the generic.attack_speed item modifiers. See attack.blood.
+
+test "weapon attack speeds match the vanilla attribute table" {
+    assert approx_eq(weapon_attack_speed(.Hand), 4.0, 0.000001)
+    assert approx_eq(weapon_attack_speed(.Sword), 1.6, 0.000001)
+    assert approx_eq(weapon_attack_speed(.AxeWooden), 0.8, 0.000001)
+    assert approx_eq(weapon_attack_speed(.AxeStone), 0.8, 0.000001)
+    assert approx_eq(weapon_attack_speed(.AxeIron), 0.9, 0.000001)
+    assert approx_eq(weapon_attack_speed(.AxeGolden), 1.0, 0.000001)
+    assert approx_eq(weapon_attack_speed(.AxeDiamond), 1.0, 0.000001)
+    assert approx_eq(weapon_attack_speed(.AxeNetherite), 1.0, 0.000001)
+    assert approx_eq(weapon_attack_speed(.Pickaxe), 1.2, 0.000001)
+    assert approx_eq(weapon_attack_speed(.Shovel), 1.0, 0.000001)
+    assert approx_eq(weapon_attack_speed(.Trident), 1.1, 0.000001)
+}
+
+test "attack delay is 20 / attack_speed ticks, 1000 / attack_speed ms" {
+    assert approx_eq(attack_delay_ms(4.0), 250.0, 0.000001)
+    assert approx_eq(attack_delay_ms(1.6), 625.0, 0.000001)
+    assert approx_eq(attack_delay_ms(0.8), 1250.0, 0.000001)
+    assert approx_eq(attack_delay_ms(1.1), 909.090909090909, 0.00001)
+}
+
+test "strength scale steps per tick with the vanilla half-tick adjustment" {
+    // Elapsed time is floored to whole server ticks (50 ms) like the vanilla
+    // integer attackStrengthTicker.
+    assert approx_eq(strength_scale(0.0, 4.0), 0.1, 0.000001)
+    assert approx_eq(strength_scale(49.0, 4.0), 0.1, 0.000001)
+    assert approx_eq(strength_scale(50.0, 4.0), 0.3, 0.000001)
+    assert approx_eq(strength_scale(99.0, 4.0), 0.3, 0.000001)
+    assert approx_eq(strength_scale(100.0, 4.0), 0.5, 0.000001)
+    assert approx_eq(strength_scale(150.0, 4.0), 0.7, 0.000001)
+    assert approx_eq(strength_scale(200.0, 4.0), 0.9, 0.000001)
+    assert approx_eq(strength_scale(249.0, 4.0), 0.9, 0.000001)
+    assert approx_eq(strength_scale(250.0, 4.0), 1.0, 0.000001)
+    assert approx_eq(strength_scale(10000.0, 4.0), 1.0, 0.000001)
+    assert approx_eq(strength_scale(-50.0, 4.0), 0.1, 0.000001)
+}
+
+test "damage multiplier is 0.2 + scale squared times 0.8" {
+    assert approx_eq(damage_multiplier(0.0), 0.2, 0.000001)
+    assert approx_eq(damage_multiplier(0.1), 0.208, 0.000001)
+    assert approx_eq(damage_multiplier(0.5), 0.4, 0.000001)
+    assert approx_eq(damage_multiplier(1.0), 1.0, 0.000001)
+}
+
+test "a first swing is at full strength, the next follows the cooldown" {
+    let state = AttackState {}
+    assert attack_ready(state, 0u64)
+    assert approx_eq(current_strength_scale(state, 0u64), 1.0, 0.000001)
+    let out = attack(mut state, AttackContext { target: 7u64, now_ms: 1000u64 })
+    assert out.allowed
+    assert out.target == 7u64
+    assert approx_eq(out.scale, 1.0, 0.000001)
+    assert approx_eq(out.damage_multiplier, 1.0, 0.000001)
+    assert !out.critical
+    assert state.has_attacked
+    assert state.last_attack_ms == 1000u64
+    // 100 ms later an empty hand sits halfway up the bar.
+    assert approx_eq(current_strength_scale(state, 1100u64), 0.5, 0.000001)
+    assert approx_eq(damage_multiplier(current_strength_scale(state, 1100u64)), 0.4, 0.000001)
+    assert !attack_ready(state, 1100u64)
+    assert !attack_ready(state, 1249u64)
+    assert attack_ready(state, 1250u64)
+    assert attack_ready(state, 1500u64)
+}
+
+test "a sword needs 625 ms for a full bar but the scale tops out at 600 ms" {
+    let state = AttackState { weapon: .Sword }
+    let out = attack(mut state, AttackContext { target: 1u64, now_ms: 0u64 })
+    assert out.allowed
+    assert !attack_ready(state, 600u64)
+    assert approx_eq(current_strength_scale(state, 600u64), 1.0, 0.000001)
+    assert attack_ready(state, 625u64)
+    assert approx_eq(current_strength_scale(state, 500u64), 0.84, 0.000001)
+    assert approx_eq(damage_multiplier(0.84), 0.76448, 0.000001)
+    assert approx_eq(attack_delay_ms(weapon_attack_speed(.Sword)), 625.0, 0.000001)
+}
+
+test "the second swing carries the scaled damage multiplier" {
+    let state = AttackState {}
+    let _first = attack(mut state, AttackContext { target: 1u64, now_ms: 0u64 })
+    let second = attack(mut state, AttackContext { target: 2u64, now_ms: 100u64 })
+    assert approx_eq(second.scale, 0.5, 0.000001)
+    assert approx_eq(second.damage_multiplier, 0.4, 0.000001)
+    assert second.target == 2u64
+    assert !second.critical
+    assert state.last_attack_ms == 100u64
+}
+
+test "falling crit needs every vanilla condition" {
+    let base = AttackContext { target: 3u64, now_ms: 1000u64, fall_distance: 1.5, on_ground: false }
+    assert falling_critical(base)
+    assert !falling_critical(AttackContext { fall_distance: 0.0, ..base })
+    assert !falling_critical(AttackContext { on_ground: true, ..base })
+    assert !falling_critical(AttackContext { on_climbable: true, ..base })
+    assert !falling_critical(AttackContext { in_water: true, ..base })
+    assert !falling_critical(AttackContext { blind: true, ..base })
+    assert !falling_critical(AttackContext { passenger: true, ..base })
+    assert !falling_critical(AttackContext { target_is_living: false, ..base })
+    assert !falling_critical(AttackContext { sprinting: true, ..base })
+}
+
+test "the crit roll also needs more than 0.9 attack strength" {
+    let falling = AttackContext { target: 3u64, now_ms: 1000u64, fall_distance: 1.5, on_ground: false }
+    let state = AttackState { has_attacked: true, last_attack_ms: 0u64, weapon: .Hand }
+    let crit = attack(mut state, falling)
+    assert crit.critical
+    assert approx_eq(crit.damage_multiplier, 1.0, 0.000001)
+    assert approx_eq(attack_damage(5.0, crit.damage_multiplier, crit.critical), 7.5, 0.000001)
+
+    // Sword at 500 ms: scale 0.84 is below the 0.9 bar, so the falling hit
+    // does not crit even though every other condition holds.
+    let slow = AttackState { has_attacked: true, last_attack_ms: 0u64, weapon: .Sword }
+    let no_crit = attack(mut slow, AttackContext { now_ms: 500u64, ..falling })
+    assert approx_eq(no_crit.scale, 0.84, 0.000001)
+    assert !no_crit.critical
+    assert approx_eq(attack_damage(5.0, no_crit.damage_multiplier, no_crit.critical), 3.8224, 0.00001)
+
+    // Sword at 600 ms: scale 1.0, above the bar.
+    let fast = AttackState { has_attacked: true, last_attack_ms: 0u64, weapon: .Sword }
+    let crit2 = attack(mut fast, AttackContext { now_ms: 600u64, ..falling })
+    assert crit2.critical
+}
+
+test "the swing outcome carries the attack action to send" {
+    let state = AttackState {}
+    let out = attack(mut state, AttackContext { target: 42u64, now_ms: 300u64, fall_distance: 2.0, on_ground: false })
+    match out.action {
+        .Attack { target, critical, damage_multiplier } => {
+            assert target == 42u64
+            assert critical == out.critical
+            assert approx_eq(damage_multiplier, out.damage_multiplier, 0.000001)
+        }
+        _ => assert false
+    }
+}
+
+test "a sprinting falling hit never crits but still scales damage" {
+    let state = AttackState {}
+    let out = attack(mut state, AttackContext {
+        target: 9u64,
+        now_ms: 100u64,
+        fall_distance: 2.0,
+        on_ground: false,
+        sprinting: true,
+    })
+    assert out.allowed
+    assert !out.critical
+    assert approx_eq(out.scale, 1.0, 0.000001)
+    assert approx_eq(out.damage_multiplier, 1.0, 0.000001)
+}
+
+test "since_last_attack never goes negative and zero before the first swing" {
+    let fresh = AttackState {}
+    assert since_last_attack(fresh, 500u64) == 0u64
+    let swung = AttackState { has_attacked: true, last_attack_ms: 800u64 }
+    assert since_last_attack(swung, 1000u64) == 200u64
+    assert since_last_attack(swung, 700u64) == 0u64
+    assert approx_eq(current_attack_delay_ms(swung), 250.0, 0.000001)
+}

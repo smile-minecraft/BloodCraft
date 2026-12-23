@@ -1,0 +1,192 @@
+namespace combat
+
+/// The weapon classes this package models. The attack speed of each class is
+/// the `generic.attack_speed` modifier vanilla 1.20.1 gives the item:
+///   empty hand 4.0 (the player's base value), sword 1.6, axe 0.8 for wood
+///   and stone, 0.9 for iron and 1.0 for gold, diamond and netherite,
+///   pickaxe 1.2, shovel 1.0, trident 1.1.
+/// Hoes are left out on purpose: their speed ranges from 1.0 to 4.0 depending
+/// on the material, so a single constant here would be wrong.
+@derive(Copy, Eq)
+pub enum WeaponKind {
+    Hand
+    Sword
+    AxeWooden
+    AxeStone
+    AxeIron
+    AxeGolden
+    AxeDiamond
+    AxeNetherite
+    Pickaxe
+    Shovel
+    Trident
+}
+
+pub fn weapon_attack_speed(kind: WeaponKind) -> f64 {
+    match kind {
+        .Hand => 4.0
+        .Sword => 1.6
+        .AxeWooden => 0.8
+        .AxeStone => 0.8
+        .AxeIron => 0.9
+        .AxeGolden => 1.0
+        .AxeDiamond => 1.0
+        .AxeNetherite => 1.0
+        .Pickaxe => 1.2
+        .Shovel => 1.0
+        .Trident => 1.1
+    }
+}
+
+/// Vanilla `getAttackStrengthScale(0.5F) > 0.9F` is the critical-hit bar.
+pub const CRITICAL_SCALE_THRESHOLD: f64 = 0.9
+
+/// A falling hit multiplies the damage by 1.5.
+pub const CRITICAL_DAMAGE_MULTIPLIER: f64 = 1.5
+
+/// The vanilla attack cooldown: `20 / attack_speed` ticks. With 50 ms per
+/// tick that is `1000 / attack_speed` milliseconds.
+pub fn attack_delay_ms(attack_speed: f64) -> f64 {
+    1000.0 / attack_speed
+}
+
+/// Attack strength scale after `elapsed_ms` without a swing.
+/// Vanilla: `clamp((attackStrengthTicker + 0.5) / delay_ticks, 0, 1)`, where the
+/// ticker is a whole number of server ticks (50 ms each) and delay_ticks is
+/// `20 / attack_speed`. So the elapsed time is floored to ticks first:
+/// `clamp((floor(elapsed_ms / 50) + 0.5) * attack_speed / 20, 0, 1)`.
+/// A swing right after the previous one starts at 0.5 ticks of credit (0.1
+/// for an empty hand), never at zero.
+pub fn strength_scale(elapsed_ms: f64, attack_speed: f64) -> f64 {
+    let ticks = if elapsed_ms <= 0.0 {
+        0u64
+    } else {
+        elapsed_ms.to_u64() / TICK_MS
+    }
+    let scale = (ticks.to_f64() + 0.5) * attack_speed / 20.0
+    if scale < 0.0 {
+        0.0
+    } else if scale > 1.0 {
+        1.0
+    } else {
+        scale
+    }
+}
+
+/// Vanilla attack damage factor: `0.2 + scale * scale * 0.8`. A swing at
+/// zero charge still deals 20 percent of the weapon damage.
+pub fn damage_multiplier(scale: f64) -> f64 {
+    0.2 + scale * scale * 0.8
+}
+
+/// What the attacker is doing at the moment of the swing. The falling-crit
+/// conditions are the ones vanilla `Player.attack` checks (1.20.1):
+/// fall distance above zero, not on the ground, not climbing, not in water,
+/// not blinded, not a passenger, a living target, and not sprinting. It then
+/// also needs `getAttackStrengthScale(0.5F) > 0.9`.
+/// Uncertain: a player gliding with elytra is not checked here (vanilla
+/// refuses the crit while gliding); callers that model flight should pass
+/// `on_ground = false` and accept the crit roll.
+@derive(Copy)
+pub struct AttackContext {
+    pub target: u64 = 0u64
+    pub now_ms: u64 = 0u64
+    pub fall_distance: f64 = 0.0
+    pub on_ground: bool = true
+    pub on_climbable: bool = false
+    pub in_water: bool = false
+    pub blind: bool = false
+    pub passenger: bool = false
+    pub sprinting: bool = false
+    pub target_is_living: bool = true
+}
+
+@derive(Copy)
+pub struct AttackState {
+    pub has_attacked: bool = false
+    pub last_attack_ms: u64 = 0u64
+    pub weapon: WeaponKind = .Hand
+}
+
+@derive(Copy)
+pub struct AttackOutcome {
+    pub target: u64 = 0u64
+    pub allowed: bool = false
+    pub scale: f64 = 0.0
+    pub damage_multiplier: f64 = 0.0
+    pub critical: bool = false
+    pub action: Action = Action.Attack { target: 0u64, critical: false, damage_multiplier: 0.0 }
+}
+
+/// Milliseconds since the last swing, or 0 when the player never swung.
+pub fn since_last_attack(state: AttackState, now_ms: u64) -> u64 {
+    if !state.has_attacked || now_ms <= state.last_attack_ms {
+        0u64
+    } else {
+        now_ms - state.last_attack_ms
+    }
+}
+
+/// The vanilla attack strength scale for the player's current weapon.
+/// A player who has not swung yet has a full bar.
+pub fn current_strength_scale(state: AttackState, now_ms: u64) -> f64 {
+    if !state.has_attacked {
+        return 1.0
+    }
+    let elapsed = since_last_attack(state, now_ms).to_f64()
+    strength_scale(elapsed, weapon_attack_speed(state.weapon))
+}
+
+/// Full-charge cooldown duration for the player's current weapon, in ms.
+pub fn current_attack_delay_ms(state: AttackState) -> f64 {
+    attack_delay_ms(weapon_attack_speed(state.weapon))
+}
+
+/// True when the cooldown bar is full.
+pub fn attack_ready(state: AttackState, now_ms: u64) -> bool {
+    if !state.has_attacked {
+        return true
+    }
+    since_last_attack(state, now_ms).to_f64() >= current_attack_delay_ms(state)
+}
+
+/// The falling-crit preconditions alone (no strength scale, no range check).
+pub fn falling_critical(ctx: AttackContext) -> bool {
+    ctx.fall_distance > 0.0
+        && !ctx.on_ground
+        && !ctx.on_climbable
+        && !ctx.in_water
+        && !ctx.blind
+        && !ctx.passenger
+        && ctx.target_is_living
+        && !ctx.sprinting
+}
+
+/// Swings at the context's target. Vanilla lets a player swing at any time
+/// and scales the damage by the attack strength, so the swing is always
+/// allowed; only the returned multiplier and crit flag depend on the timing.
+/// The caller can read the cooldown state back through `attack_ready`.
+pub fn attack(mut state: AttackState, ctx: AttackContext) -> AttackOutcome {
+    let scale = current_strength_scale(state, ctx.now_ms)
+    let multiplier = damage_multiplier(scale)
+    let critical = falling_critical(ctx) && scale > CRITICAL_SCALE_THRESHOLD
+    state.has_attacked = true
+    state.last_attack_ms = ctx.now_ms
+    AttackOutcome {
+        target: ctx.target,
+        allowed: true,
+        scale: scale,
+        damage_multiplier: multiplier,
+        critical: critical,
+        action: Action.Attack { target: ctx.target, critical: critical, damage_multiplier: multiplier },
+    }
+}
+
+/// The damage a landed hit deals: `base * multiplier`, times 1.5 on a crit.
+pub fn attack_damage(base_damage: f64, multiplier: f64, critical: bool) -> f64 {
+    if critical {
+        base_damage * multiplier * CRITICAL_DAMAGE_MULTIPLIER
+    } else {
+        base_damage * multiplier
+    }
+}

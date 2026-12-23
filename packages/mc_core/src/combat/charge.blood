@@ -1,0 +1,183 @@
+namespace combat
+
+/// The three charged items. A bow draws its power over 20 ticks; a crossbow
+/// charges for 25 ticks (less with Quick Charge) and stays loaded; a trident
+/// needs 10 ticks before it can be thrown.
+@derive(Copy, Eq)
+pub enum ChargeKind {
+    Bow
+    Crossbow
+    Trident
+}
+
+/// A bow reaches full power after 20 ticks.
+pub const BOW_FULL_CHARGE_TICKS: u64 = 20u64
+/// A bow only fires when its power is at least 0.1, which in vanilla terms
+/// means three ticks of draw (two ticks give 0.04).
+pub const BOW_MIN_POWER: f64 = 0.1
+/// A fully drawn bow launches an arrow at 3.0.
+pub const BOW_ARROW_SPEED: f64 = 3.0
+
+/// Vanilla `CrossbowItem.getChargeDuration`: 25 ticks minus 5 ticks per
+/// Quick Charge level (so level III charges in 10 ticks).
+pub const CROSSBOW_CHARGE_TICKS: u64 = 25u64
+pub const CROSSBOW_QUICK_CHARGE_TICKS_PER_LEVEL: u64 = 5u64
+/// Vanilla `CrossbowItem.shootProjectile(..., 3.15F, 1.0F)`.
+pub const CROSSBOW_ARROW_SPEED: f64 = 3.15
+
+/// Vanilla `TridentItem.releaseUsing`: 10 ticks of charge before the throw.
+pub const TRIDENT_MIN_CHARGE_TICKS: u64 = 10u64
+/// Vanilla `TridentItem.releaseUsing` calls `shootFromRotation(..., 2.5F, 1.0F)`.
+pub const TRIDENT_THROW_SPEED: f64 = 2.5
+
+/// Vanilla `BowItem.getPowerForTime`:
+/// `f = ticks / 20; f = (f * f + f * 2) / 3; clamp(f, 0, 1)`.
+pub fn bow_power(charge_ticks: u64) -> f64 {
+    let f = charge_ticks.to_f64() / BOW_FULL_CHARGE_TICKS.to_f64()
+    let p = (f * f + f * 2.0) / 3.0
+    if p > 1.0 {
+        1.0
+    } else {
+        p
+    }
+}
+
+/// Milliseconds a full charge takes, per kind and Quick Charge level.
+pub fn charge_duration_ms(kind: ChargeKind, quick_charge_level: u32) -> u64 {
+    match kind {
+        .Bow => BOW_FULL_CHARGE_TICKS * TICK_MS
+        .Crossbow => {
+            let discount = CROSSBOW_QUICK_CHARGE_TICKS_PER_LEVEL * quick_charge_level.to_u64()
+            let ticks = if CROSSBOW_CHARGE_TICKS > discount {
+                CROSSBOW_CHARGE_TICKS - discount
+            } else {
+                0u64
+            }
+            ticks * TICK_MS
+        }
+        .Trident => TRIDENT_MIN_CHARGE_TICKS * TICK_MS
+    }
+}
+
+@derive(Copy)
+pub struct ChargeState {
+    pub active: bool = false
+    pub kind: ChargeKind = .Bow
+    pub hand: Hand = .Main
+    pub started_ms: u64 = 0u64
+    pub quick_charge_level: u32 = 0u32
+    /// A crossbow that finished its charge stays loaded until it shoots.
+    pub crossbow_loaded: bool = false
+}
+
+@derive(Copy)
+pub struct ChargeOutcome {
+    pub kind: ChargeKind = .Bow
+    pub fired: bool = false
+    pub power: f64 = 0.0
+    pub velocity: f64 = 0.0
+    pub loaded: bool = false
+    pub action: Option<Action> = .None
+}
+
+/// Starts a draw (bow, crossbow) or a throw charge (trident).
+/// The caller is expected to have checked that the item is usable
+/// (a loaded crossbow shoots instead: see `crossbow_shoot`).
+pub fn charge_begin(mut s: ChargeState, kind: ChargeKind, hand: Hand, now_ms: u64) {
+    s.active = true
+    s.kind = kind
+    s.hand = hand
+    s.started_ms = now_ms
+}
+
+/// Breaks a charge without releasing: switching items, being hit, etc.
+pub fn charge_cancel(mut s: ChargeState) {
+    s.active = false
+}
+
+pub fn charge_elapsed_ms(s: ChargeState, now_ms: u64) -> u64 {
+    if !s.active || now_ms <= s.started_ms {
+        0u64
+    } else {
+        now_ms - s.started_ms
+    }
+}
+
+/// Ticks of charge so far (floor), the unit vanilla counts in.
+pub fn charge_ticks(s: ChargeState, now_ms: u64) -> u64 {
+    charge_elapsed_ms(s, now_ms) / TICK_MS
+}
+
+/// Releases the use key. Always emits the release action when a charge was in
+/// progress; `fired` says whether the server will launch the projectile.
+///
+/// Bow: fires when the power reaches 0.1 (three ticks of draw), velocity is
+/// `power * 3.0`. Trident: fires at 10 ticks of charge, velocity 2.5.
+/// Crossbow: reaching the charge duration sets `crossbow_loaded` instead of
+/// firing; a second use shoots it (see `crossbow_shoot`).
+pub fn charge_release(mut s: ChargeState, now_ms: u64) -> ChargeOutcome {
+    if !s.active {
+        return ChargeOutcome { kind: s.kind }
+    }
+    let elapsed = charge_elapsed_ms(s, now_ms)
+    let ticks = elapsed / TICK_MS
+    let kind = s.kind
+    let hand = s.hand
+    let outcome = match kind {
+        .Bow => {
+            let power = bow_power(ticks)
+            let fired = power >= BOW_MIN_POWER
+            ChargeOutcome {
+                kind: kind,
+                fired: fired,
+                power: power,
+                velocity: if fired { power * BOW_ARROW_SPEED } else { 0.0 },
+                loaded: false,
+                action: .Some(Action.ReleaseUse { hand: hand }),
+            }
+        }
+        .Trident => {
+            let fired = ticks >= TRIDENT_MIN_CHARGE_TICKS
+            ChargeOutcome {
+                kind: kind,
+                fired: fired,
+                power: if fired { 1.0 } else { 0.0 },
+                velocity: if fired { TRIDENT_THROW_SPEED } else { 0.0 },
+                loaded: false,
+                action: .Some(Action.ReleaseUse { hand: hand }),
+            }
+        }
+        .Crossbow => {
+            let ready = elapsed >= charge_duration_ms(.Crossbow, s.quick_charge_level)
+            if ready {
+                s.crossbow_loaded = true
+            }
+            ChargeOutcome {
+                kind: kind,
+                fired: false,
+                power: if ready { 1.0 } else { 0.0 },
+                velocity: 0.0,
+                loaded: ready,
+                action: .Some(Action.ReleaseUse { hand: hand }),
+            }
+        }
+    }
+    s.active = false
+    outcome
+}
+
+/// Right-clicks a loaded crossbow: the shot leaves at 3.15.
+pub fn crossbow_shoot(mut s: ChargeState) -> ChargeOutcome {
+    if !s.crossbow_loaded {
+        return ChargeOutcome { kind: .Crossbow }
+    }
+    s.crossbow_loaded = false
+    ChargeOutcome {
+        kind: .Crossbow,
+        fired: true,
+        power: 1.0,
+        velocity: CROSSBOW_ARROW_SPEED,
+        loaded: false,
+        action: .Some(Action.UseItem { hand: s.hand }),
+    }
+}

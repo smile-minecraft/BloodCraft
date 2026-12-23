@@ -1,0 +1,139 @@
+namespace combat
+
+// Vanilla basis: BowItem.getPowerForTime / releaseUsing (20 ticks to full,
+// power 0.1 minimum, arrow speed power * 3.0), CrossbowItem (25 ticks,
+// Quick Charge -5 ticks per level, arrow speed 3.15), TridentItem.releaseUsing
+// (10 ticks, speed 2.5). See charge.blood.
+
+test "bow power follows the vanilla curve and stops at one" {
+    assert approx_eq(bow_power(0u64), 0.0, 0.000001)
+    assert approx_eq(bow_power(2u64), 0.07, 0.000001)
+    assert approx_eq(bow_power(3u64), 0.1075, 0.000001)
+    assert approx_eq(bow_power(10u64), 0.4166666666666667, 0.000001)
+    assert approx_eq(bow_power(20u64), 1.0, 0.000001)
+    assert approx_eq(bow_power(100u64), 1.0, 0.000001)
+}
+
+test "charge durations match the vanilla tick counts" {
+    assert charge_duration_ms(.Bow, 0u32) == 1000u64
+    assert charge_duration_ms(.Bow, 3u32) == 1000u64
+    assert charge_duration_ms(.Crossbow, 0u32) == 1250u64
+    assert charge_duration_ms(.Crossbow, 1u32) == 1000u64
+    assert charge_duration_ms(.Crossbow, 2u32) == 750u64
+    assert charge_duration_ms(.Crossbow, 3u32) == 500u64
+    assert charge_duration_ms(.Trident, 0u32) == 500u64
+}
+
+test "a bow under three ticks of draw does not fire" {
+    let s = ChargeState {}
+    charge_begin(mut s, .Bow, .Main, 1000u64)
+    assert s.active
+    assert s.kind == .Bow
+    assert charge_ticks(s, 1100u64) == 2u64
+    let out = charge_release(mut s, 1100u64)
+    assert !out.fired
+    assert approx_eq(out.power, 0.07, 0.000001)
+    assert approx_eq(out.velocity, 0.0, 0.000001)
+    assert !s.active
+    match out.action {
+        .Some(Action.ReleaseUse { hand }) => assert hand == .Main
+        _ => assert false
+    }
+    let again = charge_release(mut s, 1200u64)
+    assert !again.fired
+}
+
+test "three ticks of draw fires a weak arrow" {
+    let s = ChargeState {}
+    charge_begin(mut s, .Bow, .Main, 1000u64)
+    let out = charge_release(mut s, 1150u64)
+    assert out.fired
+    assert out.kind == .Bow
+    assert approx_eq(out.power, 0.1075, 0.000001)
+    assert approx_eq(out.velocity, 0.3225, 0.000001)
+}
+
+test "a full bow draw fires at 3.0 even when held longer" {
+    let s = ChargeState {}
+    charge_begin(mut s, .Bow, .Main, 0u64)
+    let out = charge_release(mut s, 1000u64)
+    assert out.fired
+    assert approx_eq(out.power, 1.0, 0.000001)
+    assert approx_eq(out.velocity, 3.0, 0.000001)
+
+    charge_begin(mut s, .Bow, .Main, 2000u64)
+    let overdraw = charge_release(mut s, 7000u64)
+    assert overdraw.fired
+    assert approx_eq(overdraw.power, 1.0, 0.000001)
+    assert approx_eq(overdraw.velocity, 3.0, 0.000001)
+}
+
+test "a trident needs 10 ticks of charge" {
+    let s = ChargeState {}
+    charge_begin(mut s, .Trident, .Off, 0u64)
+    let short = charge_release(mut s, 450u64)
+    assert !short.fired
+    assert approx_eq(short.velocity, 0.0, 0.000001)
+
+    charge_begin(mut s, .Trident, .Off, 1000u64)
+    let full = charge_release(mut s, 1500u64)
+    assert full.fired
+    assert full.kind == .Trident
+    assert approx_eq(full.velocity, 2.5, 0.000001)
+    assert approx_eq(full.power, 1.0, 0.000001)
+    match full.action {
+        .Some(Action.ReleaseUse { hand }) => assert hand == .Off
+        _ => assert false
+    }
+}
+
+test "a crossbow loads at its charge time and shoots on the next use" {
+    let s = ChargeState {}
+    charge_begin(mut s, .Crossbow, .Main, 0u64)
+    let early = charge_release(mut s, 1000u64)
+    assert !early.loaded
+    assert !early.fired
+    assert !s.crossbow_loaded
+
+    charge_begin(mut s, .Crossbow, .Main, 2000u64)
+    let loaded = charge_release(mut s, 3250u64)
+    assert loaded.loaded
+    assert !loaded.fired
+    assert approx_eq(loaded.power, 1.0, 0.000001)
+    assert s.crossbow_loaded
+
+    let shot = crossbow_shoot(mut s)
+    assert shot.fired
+    assert shot.kind == .Crossbow
+    assert approx_eq(shot.velocity, 3.15, 0.000001)
+    assert !s.crossbow_loaded
+    match shot.action {
+        .Some(Action.UseItem { hand }) => assert hand == .Main
+        _ => assert false
+    }
+    let empty = crossbow_shoot(mut s)
+    assert !empty.fired
+    assert empty.action.is_none()
+}
+
+test "Quick Charge shortens the crossbow charge" {
+    let s = ChargeState { quick_charge_level: 3u32 }
+    charge_begin(mut s, .Crossbow, .Main, 0u64)
+    let at_499 = charge_release(mut s, 499u64)
+    assert !at_499.loaded
+    charge_begin(mut s, .Crossbow, .Main, 1000u64)
+    let at_500 = charge_release(mut s, 1500u64)
+    assert at_500.loaded
+}
+
+test "cancelling a charge drops it" {
+    let s = ChargeState {}
+    charge_begin(mut s, .Bow, .Main, 0u64)
+    assert s.active
+    charge_cancel(mut s)
+    assert !s.active
+    assert charge_elapsed_ms(s, 1000u64) == 0u64
+    let out = charge_release(mut s, 1000u64)
+    assert !out.fired
+    assert out.action.is_none()
+}

@@ -1,0 +1,107 @@
+namespace combat
+
+/// Vanilla `ServerPlayer.canInteractWithEntity(entity, 3.0)`: the server
+/// accepts an entity interaction while the entity's bounding box inflated by
+/// 3.0 blocks still touches the player, measured as `AABB.distanceToSqr`.
+/// Uncertain: the exact per-axis clamp inside 1.20.1's `canInteract` was not
+/// byte-checked; this models the inflated box directly.
+pub const INTERACT_REACH: f64 = 3.0
+
+/// The client cannot repeat a use or attack click faster than every 4 ticks
+/// (`Minecraft.rightClickDelay`, 200 ms). Vanilla only paces the client with
+/// this; servers do not enforce it, so it is this module's rate limit.
+pub const INTERACT_REPEAT_TICKS: u64 = 4u64
+pub const INTERACT_REPEAT_MS: u64 = INTERACT_REPEAT_TICKS * TICK_MS
+
+/// The target's bounding box, positioned relative to the player's feet.
+@derive(Copy)
+pub struct EntityBox {
+    pub id: u64 = 0u64
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    pub dz: f64 = 0.0
+    pub width: f64 = 0.6
+    pub height: f64 = 1.8
+}
+
+@derive(Copy)
+pub struct InteractState {
+    pub has_interacted: bool = false
+    pub last_interact_ms: u64 = 0u64
+}
+
+@derive(Copy)
+pub struct InteractOutcome {
+    pub allowed: bool = false
+    pub in_reach: bool = false
+    pub distance_sq: f64 = 0.0
+    pub action: Option<Action> = .None
+}
+
+/// Distance on one horizontal axis from the origin to a box spanning
+/// `[-half, half]` around `offset`.
+fn horizontal_gap(offset: f64, half: f64) -> f64 {
+    let d = if offset < 0.0 { 0.0 - offset } else { offset }
+    if d <= half {
+        0.0
+    } else {
+        d - half
+    }
+}
+
+/// Distance from the origin (the player's feet) to a box spanning
+/// `[dy, dy + height]` vertically.
+fn vertical_gap(dy: f64, height: f64) -> f64 {
+    if dy > 0.0 {
+        dy
+    } else if dy + height < 0.0 {
+        0.0 - (dy + height)
+    } else {
+        0.0
+    }
+}
+
+/// Squared distance from the player's feet to the target box. Vanilla
+/// compares the same squared value, so no square root is needed.
+pub fn reach_distance_sq(target: EntityBox) -> f64 {
+    let half = target.width / 2.0
+    let gx = horizontal_gap(target.dx, half)
+    let gz = horizontal_gap(target.dz, half)
+    let gy = vertical_gap(target.dy, target.height)
+    gx * gx + gy * gy + gz * gz
+}
+
+pub fn in_reach(target: EntityBox) -> bool {
+    reach_distance_sq(target) <= INTERACT_REACH * INTERACT_REACH
+}
+
+/// True when the 4-tick client pacing has elapsed.
+pub fn interact_ready(s: InteractState, now_ms: u64) -> bool {
+    if !s.has_interacted {
+        return true
+    }
+    now_ms >= s.last_interact_ms + INTERACT_REPEAT_MS
+}
+
+/// One right-click on an entity. The outcome carries the interaction action
+/// only when the target is inside the vanilla reach and the pacing allows it;
+/// otherwise the caller should not send anything.
+pub fn interact(mut s: InteractState, target: EntityBox, hand: Hand, now_ms: u64) -> InteractOutcome {
+    let d2 = reach_distance_sq(target)
+    let near = d2 <= INTERACT_REACH * INTERACT_REACH
+    let allowed = near && interact_ready(s, now_ms)
+    if allowed {
+        s.has_interacted = true
+        s.last_interact_ms = now_ms
+    }
+    InteractOutcome {
+        allowed: allowed,
+        in_reach: near,
+        distance_sq: d2,
+        action: if allowed {
+            .Some(Action.InteractEntity { target: target.id, hand: hand })
+        } else {
+            .None
+        },
+    }
+}

@@ -1,0 +1,172 @@
+namespace combat
+
+/// Vanilla `FishingHook` picks the wait for a bite as `nextInt(100, 600)`
+/// ticks: 5 to 30 seconds before a fish is interested.
+/// Uncertain: vanilla then waits another `nextInt(20, 80)` ticks before the
+/// bite splash, and starts the wait at hook creation rather than at water
+/// contact; this module folds that into "any splash after the lure time".
+pub const FISH_WAIT_MIN_TICKS: u64 = 100u64
+pub const FISH_WAIT_MAX_TICKS: u64 = 600u64
+/// Lure subtracts 100 ticks per level from that wait.
+pub const FISH_LURE_TICKS_PER_LEVEL: u64 = 100u64
+
+/// How long a bite stays on the line after the splash. Vanilla starts a new
+/// fish approach after about 2 seconds; this package uses 40 ticks (2 s) as
+/// the reeling window. Uncertain: the exact vanilla retry timing was not
+/// measured against a server.
+pub const FISH_BITE_WINDOW_TICKS: u64 = 40u64
+pub const FISH_BITE_WINDOW_MS: u64 = FISH_BITE_WINDOW_TICKS * TICK_MS
+
+/// A hook further than 32 blocks from the player snaps the line: vanilla
+/// checks `player.distanceToSqr(hook) > 1024.0` (32 blocks squared).
+pub const FISH_MAX_DISTANCE: f64 = 32.0
+
+/// What one fishing step decided.
+@derive(Copy, Eq)
+pub enum FishingResult {
+    Nothing
+    Cast
+    Waiting
+    Biting
+    Caught
+    Missed
+    Escaped
+    LineBroken
+}
+
+/// The hook's life cycle, driven by the caller's observations:
+///   Idle -> Waiting (cast) -> in water (lure timer armed) -> Biting (splash)
+///   -> Idle (reel) or back to Waiting (the bite window ran out).
+@derive(Copy, Eq)
+pub enum FishingPhase {
+    Idle
+    Waiting
+    Biting
+}
+
+@derive(Copy)
+pub struct FishingState {
+    pub phase: FishingPhase = .Idle
+    pub cast_ms: u64 = 0u64
+    /// When a bite becomes possible; 0 until the hook is in water.
+    pub lure_at_ms: u64 = 0u64
+    /// When the splash arrived.
+    pub bite_ms: u64 = 0u64
+    pub in_water: bool = false
+    pub lure_level: u32 = 0u32
+    pub seed: u64 = 0u64
+}
+
+@derive(Copy)
+pub struct FishingOutcome {
+    pub phase: FishingPhase = .Idle
+    pub result: FishingResult = .Nothing
+    pub action: Option<Action> = .None
+}
+
+/// The deterministic wait in ticks for one lure roll. `seed` stands in for
+/// the vanilla RNG: the same seed always yields the same wait, which keeps
+/// the state machine testable. Lure clamps the wait at zero so a bite can
+/// come at once.
+pub fn pick_wait_ticks(seed: u64, lure_level: u32) -> u64 {
+    let span = FISH_WAIT_MAX_TICKS - FISH_WAIT_MIN_TICKS
+    let wait = FISH_WAIT_MIN_TICKS + seed % span
+    let discount = FISH_LURE_TICKS_PER_LEVEL * lure_level.to_u64()
+    if wait > discount {
+        wait - discount
+    } else {
+        0u64
+    }
+}
+
+fn outcome(s: FishingState, result: FishingResult, action: Option<Action>) -> FishingOutcome {
+    FishingOutcome { phase: s.phase, result: result, action: action }
+}
+
+/// Right-clicks the rod with no hook out. Ignored when a cast is already in
+/// progress: the caller should use `fish_reel` then (that is what vanilla's
+/// `use` does with a hook on the line).
+pub fn fish_cast(mut s: FishingState, now_ms: u64, lure_level: u32, seed: u64) -> FishingOutcome {
+    if s.phase != .Idle {
+        return outcome(s, .Nothing, .None)
+    }
+    s.phase = .Waiting
+    s.cast_ms = now_ms
+    s.lure_at_ms = 0u64
+    s.bite_ms = 0u64
+    s.in_water = false
+    s.lure_level = lure_level
+    s.seed = seed
+    outcome(s, .Cast, .Some(Action.CastFishingRod))
+}
+
+/// The hook touched water: arms the lure timer. Before this the hook is in
+/// flight and no bite can happen, which is how vanilla gates the wait.
+pub fn hook_lands_in_water(mut s: FishingState, now_ms: u64) -> FishingOutcome {
+    if s.phase != .Waiting || s.in_water {
+        return outcome(s, .Nothing, .None)
+    }
+    s.in_water = true
+    let wait_ticks = pick_wait_ticks(s.seed, s.lure_level)
+    s.lure_at_ms = now_ms + wait_ticks * TICK_MS
+    outcome(s, .Waiting, .None)
+}
+
+/// The splash signal is the only thing that turns Waiting into Biting: the
+/// module never decides a bite from a timer, it waits for the water spray the
+/// server sends when a fish reaches the hook.
+/// A splash before the lure timer has expired (or while the hook is not in
+/// water, or with no cast in progress) is ignored.
+pub fn on_splash(mut s: FishingState, now_ms: u64) -> FishingOutcome {
+    if s.phase != .Waiting || !s.in_water || now_ms < s.lure_at_ms {
+        return outcome(s, .Nothing, .None)
+    }
+    s.phase = .Biting
+    s.bite_ms = now_ms
+    outcome(s, .Biting, .None)
+}
+
+/// Periodic tick. Only the bite window needs it: a bite that is not reeled
+/// within 40 ticks escapes and the rod goes back to Waiting with a fresh
+/// lure timer (the seed is advanced so the next wait differs).
+pub fn fish_tick(mut s: FishingState, now_ms: u64) -> FishingOutcome {
+    if s.phase != .Biting {
+        return outcome(s, .Nothing, .None)
+    }
+    if now_ms <= s.bite_ms + FISH_BITE_WINDOW_MS {
+        return outcome(s, .Nothing, .None)
+    }
+    s.phase = .Waiting
+    s.seed = s.seed + 1u64
+    s.bite_ms = 0u64
+    s.lure_at_ms = now_ms + pick_wait_ticks(s.seed, s.lure_level) * TICK_MS
+    outcome(s, .Escaped, .None)
+}
+
+/// Right-clicks the rod with a hook out. `hook_distance` is the distance
+/// from the player to the hook in blocks.
+///   hook gone (Idle)      -> Nothing
+///   line too long (> 32)  -> LineBroken, the hook is gone, still reel
+///   bite inside the window -> Caught
+///   anything else         -> Missed (an early or late reel)
+pub fn fish_reel(mut s: FishingState, now_ms: u64, hook_distance: f64) -> FishingOutcome {
+    if s.phase == .Idle {
+        return outcome(s, .Nothing, .None)
+    }
+    if hook_distance > FISH_MAX_DISTANCE {
+        s.phase = .Idle
+        s.in_water = false
+        s.lure_at_ms = 0u64
+        return outcome(s, .LineBroken, .Some(Action.ReelFishingRod))
+    }
+    let caught = s.phase == .Biting && now_ms <= s.bite_ms + FISH_BITE_WINDOW_MS
+    s.phase = .Idle
+    s.in_water = false
+    s.lure_at_ms = 0u64
+    s.bite_ms = 0u64
+    if caught {
+        outcome(s, .Caught, .Some(Action.ReelFishingRod))
+    } else {
+        outcome(s, .Missed, .Some(Action.ReelFishingRod))
+    }
+}

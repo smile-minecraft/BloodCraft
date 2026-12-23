@@ -1,0 +1,142 @@
+namespace combat
+
+/// Vanilla `LivingEntity.isBlocking` requires the shield to have been up for
+/// at least 5 ticks before it blocks: `useDuration - remaining >= 5`.
+pub const SHIELD_BLOCK_DELAY_TICKS: u64 = 5u64
+pub const SHIELD_BLOCK_DELAY_MS: u64 = SHIELD_BLOCK_DELAY_TICKS * TICK_MS
+
+/// A shield hit by an axe holder is disabled for 5 seconds (100 ticks).
+pub const SHIELD_DISABLE_TICKS: u64 = 100u64
+pub const SHIELD_DISABLE_MS: u64 = SHIELD_DISABLE_TICKS * TICK_MS
+
+/// Vanilla `hurtCurrentlyUsedShield` only wears the shield when the blocked
+/// hit was at least 3.0 damage, and then costs `1 + floor(damage)` durability.
+pub const SHIELD_WEAR_MIN_DAMAGE: f64 = 3.0
+
+@derive(Copy)
+pub struct ShieldState {
+    /// True between the right-click that raises the shield and the release.
+    pub raised: bool = false
+    pub raised_ms: u64 = 0u64
+    /// Disabled shields cannot be raised (or block) until this instant.
+    pub disabled_until_ms: u64 = 0u64
+    pub hand: Hand = .Main
+}
+
+/// What the incoming hit sees. `from_x`/`from_z` is the horizontal vector from
+/// the defender to the attacker (or the projectile's position relative to the
+/// defender); `view_x`/`view_z` is the defender's horizontal look vector.
+/// Both may be unnormalised: only the sign of the dot product matters, the
+/// same way vanilla does `vec32.dot(vec31) < 0.0`.
+@derive(Copy)
+pub struct IncomingHit {
+    pub now_ms: u64 = 0u64
+    pub raw_damage: f64 = 0.0
+    pub from_x: f64 = 0.0
+    pub from_z: f64 = 0.0
+    pub view_x: f64 = 1.0
+    pub view_z: f64 = 0.0
+    /// Damage types in `bypasses_shield` (for example magic) ignore the shield.
+    pub bypasses_shield: bool = false
+    /// A projectile with pierce level above zero ignores the shield.
+    pub projectile_pierce_level: u32 = 0u32
+    /// The attacker is a living entity swinging an axe: the shield is disabled.
+    pub attacker_has_axe: bool = false
+    /// False for projectiles, which are blocked but do not knock the shooter.
+    pub melee: bool = true
+}
+
+@derive(Copy)
+pub struct ShieldDefense {
+    pub blocked: bool = false
+    pub damage_after: f64 = 0.0
+    pub durability_damage: u32 = 0u32
+    pub disable_ms: u64 = 0u64
+    pub knockback_attacker: bool = false
+}
+
+/// Right-clicks the shield (the caller must still check `shield_ready`).
+/// Returns the use action to send.
+pub fn shield_raise(mut s: ShieldState, hand: Hand, now_ms: u64) -> Action {
+    s.raised = true
+    s.raised_ms = now_ms
+    s.hand = hand
+    Action.UseItem { hand: hand }
+}
+
+/// Lets the use key go. Returns the release action to send.
+pub fn shield_lower(mut s: ShieldState) -> Action {
+    s.raised = false
+    Action.ReleaseUse { hand: s.hand }
+}
+
+/// True while the shield is disabled by an axe hit.
+pub fn shield_disabled(s: ShieldState, now_ms: u64) -> bool {
+    now_ms < s.disabled_until_ms
+}
+
+/// A disabled shield cannot be raised again (vanilla item cooldown blocks use).
+pub fn shield_ready(s: ShieldState, now_ms: u64) -> bool {
+    !shield_disabled(s, now_ms)
+}
+
+/// True while the shield is raised, past the 5-tick warmup and not disabled.
+pub fn shield_blocking(s: ShieldState, now_ms: u64) -> bool {
+    if !s.raised || shield_disabled(s, now_ms) {
+        return false
+    }
+    now_ms >= s.raised_ms + SHIELD_BLOCK_DELAY_MS
+}
+
+/// Vanilla blocks a hit coming from the front hemisphere only:
+/// `viewVector.dot(directionToAttacker) > 0` (strict, so a flat side hit with
+/// a zero dot product gets through).
+pub fn shield_facing_hit(hit: IncomingHit) -> bool {
+    hit.view_x * hit.from_x + hit.view_z * hit.from_z > 0.0
+}
+
+/// Resolves one incoming hit against the shield.
+///
+/// Vanilla hooks (1.20.1): a blocking shield zeroes an otherwise blockable
+/// hit, knocks a melee attacker back, wears `1 + floor(damage)` durability
+/// when the hit was at least 3.0, and an axe holder always disables the
+/// shield for 100 ticks (`disableShield(true)` adds 0.75 to the 0.25 base, so
+/// the roll cannot miss).
+/// Uncertain: the non-axe `disableShield(false)` roll (25 percent plus a
+/// block-efficiency bonus) is not modelled; `attacker_has_axe = false` never
+/// disables.
+pub fn shield_defend(mut s: ShieldState, hit: IncomingHit) -> ShieldDefense {
+    let blocking = shield_blocking(s, hit.now_ms)
+    let blocked = blocking
+        && !hit.bypasses_shield
+        && hit.projectile_pierce_level == 0u32
+        && shield_facing_hit(hit)
+    if !blocked {
+        return ShieldDefense {
+            blocked: false,
+            damage_after: hit.raw_damage,
+            durability_damage: 0u32,
+            disable_ms: 0u64,
+            knockback_attacker: false,
+        }
+    }
+    let wear = if hit.raw_damage >= SHIELD_WEAR_MIN_DAMAGE {
+        1u32 + hit.raw_damage.to_u64().to_u32()
+    } else {
+        0u32
+    }
+    let disable_ms = if hit.attacker_has_axe {
+        s.raised = false
+        s.disabled_until_ms = hit.now_ms + SHIELD_DISABLE_MS
+        SHIELD_DISABLE_MS
+    } else {
+        0u64
+    }
+    ShieldDefense {
+        blocked: true,
+        damage_after: 0.0,
+        durability_damage: wear,
+        disable_ms: disable_ms,
+        knockback_attacker: hit.melee,
+    }
+}

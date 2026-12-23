@@ -1,0 +1,55 @@
+namespace combat
+
+test "the combat state starts idle and keeps each timer separate" {
+    let s = new_state()
+    assert !s.attack.has_attacked
+    assert !s.shield.raised
+    assert !s.charge.active
+    assert !s.consume.active
+    assert !s.interact.has_interacted
+    assert s.fishing.phase == .Idle
+}
+
+test "tick finishes a meal and returns its release action" {
+    let s = new_state()
+    consume_begin(mut s.consume, .Food, .Main, 5u64, 0u64)
+    let none = tick(mut s, 1000u64)
+    assert none.is_none()
+    let done = tick(mut s, 1600u64)
+    assert done.is_some()
+    assert !s.consume.active
+    match done {
+        .Some(Action.ReleaseUse { hand }) => assert hand == .Main
+        _ => assert false
+    }
+}
+
+test "tick expires an unreeled bite on the full state" {
+    let s = new_state()
+    let cast = fish_cast(mut s.fishing, 0u64, 0u32, 0u64)
+    assert cast.result == .Cast
+    hook_lands_in_water(mut s.fishing, 0u64)
+    on_splash(mut s.fishing, 5000u64)
+    assert s.fishing.phase == .Biting
+    let none = tick(mut s, 7001u64)
+    assert none.is_none()
+    assert s.fishing.phase == .Waiting
+}
+
+test "the full state drives an attack and a shield without touching each other" {
+    let s = new_state()
+    let out = attack(mut s.attack, AttackContext { target: 77u64, now_ms: 500u64 })
+    assert out.allowed
+    assert s.attack.has_attacked
+    assert s.attack.last_attack_ms == 500u64
+    assert !s.shield.raised
+
+    shield_raise(mut s.shield, .Off, 500u64)
+    assert shield_blocking(s.shield, 750u64)
+    let hit = IncomingHit { now_ms: 800u64, raw_damage: 4.0, from_x: 1.0 }
+    let d = shield_defend(mut s.shield, hit)
+    assert d.blocked
+    assert d.durability_damage == 5u32
+    // The attack cooldown is unaffected by the shield work.
+    assert approx_eq(current_strength_scale(s.attack, 750u64), 1.0, 0.000001)
+}

@@ -1,0 +1,84 @@
+namespace combat
+
+/// Vanilla `Item.getUseDuration` for food and potions is 32 ticks (1.6 s).
+/// Every edible item, potion and milk bucket shares that number; the
+/// completion check is "used ticks >= duration".
+pub const CONSUME_TICKS: u64 = 32u64
+pub const CONSUME_MS: u64 = CONSUME_TICKS * TICK_MS
+
+@derive(Copy, Eq)
+pub enum Consumable {
+    Food
+    Potion
+}
+
+@derive(Copy)
+pub struct ConsumeState {
+    pub active: bool = false
+    pub kind: Consumable = .Food
+    pub hand: Hand = .Main
+    /// The item being used, carried through so the caller can match it.
+    pub item: u64 = 0u64
+    pub started_ms: u64 = 0u64
+}
+
+@derive(Copy)
+pub struct ConsumeOutcome {
+    pub completed: bool = false
+    pub elapsed_ms: u64 = 0u64
+    pub item: u64 = 0u64
+    pub action: Option<Action> = .None
+}
+
+/// Starts eating or drinking. Returns the use action to send.
+pub fn consume_begin(mut s: ConsumeState, kind: Consumable, hand: Hand, item: u64, now_ms: u64) -> Action {
+    s.active = true
+    s.kind = kind
+    s.hand = hand
+    s.item = item
+    s.started_ms = now_ms
+    Action.UseItem { hand: hand }
+}
+
+/// Drops the use: moving, taking a hit before the vanilla completion time.
+/// Returns the release action to send.
+pub fn consume_cancel(mut s: ConsumeState) -> Action {
+    s.active = false
+    Action.ReleaseUse { hand: s.hand }
+}
+
+pub fn consume_elapsed_ms(s: ConsumeState, now_ms: u64) -> u64 {
+    if !s.active || now_ms <= s.started_ms {
+        0u64
+    } else {
+        now_ms - s.started_ms
+    }
+}
+
+/// Advances the use. Once 32 ticks have passed the item is consumed: the
+/// state goes idle and the outcome carries the release action plus the item
+/// id. Before that it only reports progress.
+/// Uncertain: vanilla finishes on the tick the count reaches the duration,
+/// so a caller ticking at 50 ms boundaries sees completion at >= 1600 ms.
+pub fn consume_tick(mut s: ConsumeState, now_ms: u64) -> ConsumeOutcome {
+    if !s.active {
+        return ConsumeOutcome {}
+    }
+    let elapsed = consume_elapsed_ms(s, now_ms)
+    if elapsed >= CONSUME_MS {
+        s.active = false
+        ConsumeOutcome {
+            completed: true,
+            elapsed_ms: elapsed,
+            item: s.item,
+            action: .Some(Action.ReleaseUse { hand: s.hand }),
+        }
+    } else {
+        ConsumeOutcome {
+            completed: false,
+            elapsed_ms: elapsed,
+            item: s.item,
+            action: .None,
+        }
+    }
+}

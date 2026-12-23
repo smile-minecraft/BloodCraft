@@ -1,0 +1,30 @@
+namespace combat
+
+/// Every timer the combat module keeps, in one value. Each sub-state is an
+/// independent small state machine (attack cooldown, shield, charge, consume,
+/// entity interaction, fishing); the caller passes this one value around and
+/// feeds it the same `now_ms` clock the other modules use.
+/// Uncertain: a player has only one "use item" at a time in vanilla, so a
+/// caller must not start a charge and a meal at the same instant; this
+/// package keeps the timers separate and leaves that choice to the caller.
+@derive(Copy)
+pub struct CombatState {
+    pub attack: AttackState = AttackState {}
+    pub shield: ShieldState = ShieldState {}
+    pub charge: ChargeState = ChargeState {}
+    pub consume: ConsumeState = ConsumeState {}
+    pub interact: InteractState = InteractState {}
+    pub fishing: FishingState = FishingState {}
+}
+
+pub fn new_state() -> CombatState {
+    CombatState {}
+}
+
+/// Advances the timers that need a periodic call: the meal completion check
+/// and the fishing bite window. Returns the release action when a meal just
+/// finished; a fishing bite that expired is visible through the state.
+pub fn tick(mut s: CombatState, now_ms: u64) -> Option<Action> {
+    fish_tick(mut s.fishing, now_ms)
+    consume_tick(mut s.consume, now_ms).action
+}

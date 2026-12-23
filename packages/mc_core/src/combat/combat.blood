@@ -1,0 +1,39 @@
+namespace combat
+
+/// One Minecraft server tick, in milliseconds. The server runs 20 ticks per
+/// second, so a tick is 50 ms. Every vanilla duration in this package is
+/// written in ticks first and converted with this constant.
+pub const TICK_MS: u64 = 50u64
+
+/// Which hand holds the item an action applies to.
+@derive(Copy, Eq)
+pub enum Hand {
+    Main
+    Off
+}
+
+/// The action this module asks its caller to send. Framing and transport
+/// (mc_proto) are out of scope: this is the decision, not the packet.
+@derive(Copy)
+pub enum Action {
+    /// Swing at an entity. `damage_multiplier` is the vanilla attack strength
+    /// factor (0.2..1.0) and `critical` marks a falling critical hit.
+    Attack { target: u64, critical: bool, damage_multiplier: f64 }
+    /// Right-click while holding an item: start pulling a bow, load a
+    /// crossbow, raise a shield, start eating or drinking, ...
+    UseItem { hand: Hand }
+    /// Let the use key go: release a bow, throw a trident, finish a meal.
+    ReleaseUse { hand: Hand }
+    /// Use an item or the empty hand on an entity.
+    InteractEntity { target: u64, hand: Hand }
+    /// Right-click a fishing rod while no hook is out.
+    CastFishingRod
+    /// Right-click a fishing rod while a hook is out.
+    ReelFishingRod
+}
+
+/// Floating point comparison with a tolerance, for the timing formulas.
+pub fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= eps
+}

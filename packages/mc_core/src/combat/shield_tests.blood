@@ -1,0 +1,126 @@
+namespace combat
+
+// Vanilla basis: Minecraft Java 1.20.1 LivingEntity.isBlocking (5-tick
+// warm-up), Player.isDamageSourceBlocked (front hemisphere), Player.hurt and
+// hurtCurrentlyUsedShield (wear, knockback, axe disable). See shield.blood.
+
+test "a raised shield blocks only after five ticks" {
+    let s = ShieldState {}
+    assert !shield_blocking(s, 0u64)
+    let act = shield_raise(mut s, .Main, 0u64)
+    assert s.raised
+    assert s.raised_ms == 0u64
+    assert s.hand == .Main
+    match act {
+        .UseItem { hand } => assert hand == .Main
+        _ => assert false
+    }
+    assert !shield_blocking(s, 0u64)
+    assert !shield_blocking(s, 249u64)
+    assert shield_blocking(s, 250u64)
+    assert shield_ready(s, 250u64)
+    assert !shield_disabled(s, 250u64)
+}
+
+test "a frontal melee hit is blocked, wears the shield and knocks back" {
+    let s = ShieldState {}
+    shield_raise(mut s, .Main, 0u64)
+    let hit = IncomingHit { now_ms: 300u64, raw_damage: 4.0, from_x: 2.0, from_z: 0.0 }
+    let d = shield_defend(mut s, hit)
+    assert d.blocked
+    assert approx_eq(d.damage_after, 0.0, 0.000001)
+    assert d.durability_damage == 5u32
+    assert d.knockback_attacker
+    assert d.disable_ms == 0u64
+}
+
+test "a blocked hit under three damage does not wear the shield" {
+    let s = ShieldState {}
+    shield_raise(mut s, .Main, 0u64)
+    let hit = IncomingHit { now_ms: 300u64, raw_damage: 2.5, from_x: 1.0, from_z: 0.0 }
+    let d = shield_defend(mut s, hit)
+    assert d.blocked
+    assert d.durability_damage == 0u32
+    assert approx_eq(d.damage_after, 0.0, 0.000001)
+}
+
+test "a hit from behind or the flat side is not blocked" {
+    let s = ShieldState {}
+    shield_raise(mut s, .Main, 0u64)
+    let behind = shield_defend(mut s, IncomingHit { now_ms: 300u64, raw_damage: 4.0, from_x: -2.0, from_z: 0.0 })
+    assert !behind.blocked
+    assert approx_eq(behind.damage_after, 4.0, 0.000001)
+    assert behind.durability_damage == 0u32
+    assert !behind.knockback_attacker
+
+    let side = shield_defend(mut s, IncomingHit { now_ms: 300u64, raw_damage: 4.0, from_x: 0.0, from_z: 2.0 })
+    assert !side.blocked
+    assert approx_eq(side.damage_after, 4.0, 0.000001)
+
+    let front_diag = shield_defend(mut s, IncomingHit { now_ms: 300u64, raw_damage: 1.0, from_x: 1.0, from_z: 1.0 })
+    assert front_diag.blocked
+}
+
+test "damage that bypasses shields or pierces them gets through" {
+    let s = ShieldState {}
+    shield_raise(mut s, .Main, 0u64)
+    let magic = shield_defend(mut s, IncomingHit { now_ms: 300u64, raw_damage: 6.0, from_x: 1.0, bypasses_shield: true })
+    assert !magic.blocked
+    assert approx_eq(magic.damage_after, 6.0, 0.000001)
+
+    let pierced = shield_defend(mut s, IncomingHit { now_ms: 300u64, raw_damage: 6.0, from_x: 1.0, projectile_pierce_level: 1u32, melee: false })
+    assert !pierced.blocked
+    assert approx_eq(pierced.damage_after, 6.0, 0.000001)
+
+    let arrow = shield_defend(mut s, IncomingHit { now_ms: 300u64, raw_damage: 6.0, from_x: 1.0, melee: false })
+    assert arrow.blocked
+    assert !arrow.knockback_attacker
+    assert arrow.durability_damage == 7u32
+}
+
+test "an axe hit disables the shield for 100 ticks" {
+    let s = ShieldState {}
+    shield_raise(mut s, .Main, 0u64)
+    let axe = IncomingHit { now_ms: 300u64, raw_damage: 5.0, from_x: 1.0, attacker_has_axe: true }
+    let d = shield_defend(mut s, axe)
+    assert d.blocked
+    assert d.disable_ms == 5000u64
+    assert s.disabled_until_ms == 5300u64
+    assert !s.raised
+    assert !shield_blocking(s, 300u64)
+    assert shield_disabled(s, 5299u64)
+    assert !shield_disabled(s, 5300u64)
+    assert !shield_ready(s, 5299u64)
+    assert shield_ready(s, 5300u64)
+
+    // Raising again starts a fresh 5-tick warm-up.
+    shield_raise(mut s, .Main, 5300u64)
+    assert !shield_blocking(s, 5549u64)
+    assert shield_blocking(s, 5550u64)
+}
+
+test "a disabled shield does not block even if it was raised again" {
+    let s = ShieldState {}
+    shield_raise(mut s, .Main, 0u64)
+    let axe = IncomingHit { now_ms: 300u64, raw_damage: 5.0, from_x: 1.0, attacker_has_axe: true }
+    let first = shield_defend(mut s, axe)
+    assert first.blocked
+    shield_raise(mut s, .Main, 1000u64)
+    assert !shield_ready(s, 1000u64)
+    let second = shield_defend(mut s, IncomingHit { now_ms: 1000u64, raw_damage: 2.0, from_x: 1.0 })
+    assert !second.blocked
+    assert approx_eq(second.damage_after, 2.0, 0.000001)
+}
+
+test "lowering the shield ends blocking and sends the release action" {
+    let s = ShieldState {}
+    shield_raise(mut s, .Main, 0u64)
+    assert shield_blocking(s, 300u64)
+    let act = shield_lower(mut s)
+    assert !s.raised
+    assert !shield_blocking(s, 300u64)
+    match act {
+        .ReleaseUse { hand } => assert hand == .Main
+        _ => assert false
+    }
+}

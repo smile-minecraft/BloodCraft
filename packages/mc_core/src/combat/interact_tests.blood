@@ -1,0 +1,73 @@
+namespace combat
+
+// Vanilla basis: ServerPlayer.canInteractWithEntity(entity, 3.0) measures
+// AABB.distanceToSqr against an inflated box; the 4-tick pacing mirrors the
+// client's Minecraft.rightClickDelay. See interact.blood.
+
+test "interaction reach is an expanded box of three blocks" {
+    let near = EntityBox { id: 9u64, dx: 2.0, dy: 0.0, dz: 0.0 }
+    assert approx_eq(reach_distance_sq(near), 2.89, 0.0001)
+    assert in_reach(near)
+    let edge = EntityBox { id: 9u64, dx: 3.29, dy: 0.0, dz: 0.0 }
+    assert in_reach(edge)
+    let far = EntityBox { id: 9u64, dx: 3.31, dy: 0.0, dz: 0.0 }
+    assert approx_eq(reach_distance_sq(far), 9.0601, 0.0001)
+    assert !in_reach(far)
+    let diagonal = EntityBox { id: 9u64, dx: 2.0, dy: 0.0, dz: 2.0 }
+    assert approx_eq(reach_distance_sq(diagonal), 5.78, 0.0001)
+    assert in_reach(diagonal)
+}
+
+test "the reach box counts the target's height" {
+    let above = EntityBox { id: 1u64, dx: 0.0, dy: 5.0, dz: 0.0 }
+    assert !in_reach(above)
+    let low = EntityBox { id: 1u64, dx: 0.0, dy: 2.0, dz: 0.0 }
+    assert in_reach(low)
+    let below = EntityBox { id: 1u64, dx: 0.0, dy: -3.0, dz: 0.0 }
+    assert approx_eq(reach_distance_sq(below), 1.44, 0.0001)
+    assert in_reach(below)
+}
+
+test "an interaction is accepted, then paced for four ticks" {
+    let s = InteractState {}
+    let target = EntityBox { id: 9u64, dx: 2.0, dy: 0.0, dz: 0.0 }
+    let first = interact(mut s, target, .Main, 1000u64)
+    assert first.allowed
+    assert first.in_reach
+    match first.action {
+        .Some(Action.InteractEntity { target: id, hand }) => {
+            assert id == 9u64
+            assert hand == .Main
+        }
+        _ => assert false
+    }
+    assert s.has_interacted
+    assert s.last_interact_ms == 1000u64
+    assert !interact_ready(s, 1100u64)
+
+    let second = interact(mut s, target, .Main, 1199u64)
+    assert !second.allowed
+    assert second.in_reach
+    assert second.action.is_none()
+    assert s.last_interact_ms == 1000u64
+
+    let third = interact(mut s, target, .Main, 1200u64)
+    assert third.allowed
+    assert third.action.is_some()
+    assert s.last_interact_ms == 1200u64
+}
+
+test "an interaction outside the reach is rejected without using the pacing" {
+    let s = InteractState {}
+    let far = EntityBox { id: 5u64, dx: 4.0, dy: 0.0, dz: 0.0 }
+    let out = interact(mut s, far, .Main, 1000u64)
+    assert !out.allowed
+    assert !out.in_reach
+    assert out.action.is_none()
+    assert !s.has_interacted
+
+    let near = EntityBox { id: 5u64, dx: 1.0, dy: 0.0, dz: 0.0 }
+    let ok = interact(mut s, near, .Main, 1000u64)
+    assert ok.allowed
+    assert ok.action.is_some()
+}

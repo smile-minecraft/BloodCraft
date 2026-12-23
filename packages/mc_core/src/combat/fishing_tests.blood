@@ -1,0 +1,158 @@
+namespace combat
+
+// Vanilla basis: FishingHook (nextInt(100, 600) ticks to a bite, Lure -100
+// ticks per level, line snaps beyond 32 blocks). The splash signal is the
+// bite evidence; the 40-tick bite window is this package's approximation.
+// See fishing.blood.
+
+test "the wait is 5 to 30 seconds and Lure cuts 100 ticks per level" {
+    assert pick_wait_ticks(0u64, 0u32) == 100u64
+    assert pick_wait_ticks(499u64, 0u32) == 599u64
+    assert pick_wait_ticks(500u64, 0u32) == 100u64
+    assert pick_wait_ticks(0u64, 1u32) == 0u64
+    assert pick_wait_ticks(300u64, 1u32) == 300u64
+    assert pick_wait_ticks(0u64, 5u32) == 0u64
+}
+
+test "a cast from idle arms the hook and emits the cast action" {
+    let s = FishingState {}
+    let out = fish_cast(mut s, 1000u64, 0u32, 0u64)
+    assert out.result == .Cast
+    assert out.phase == .Waiting
+    assert s.phase == .Waiting
+    assert s.cast_ms == 1000u64
+    match out.action {
+        .Some(Action.CastFishingRod) => assert true
+        _ => assert false
+    }
+
+    // A second cast while a hook is out is ignored: vanilla reels instead.
+    let again = fish_cast(mut s, 1200u64, 0u32, 0u64)
+    assert again.result == .Nothing
+    assert again.action.is_none()
+    assert s.cast_ms == 1000u64
+}
+
+test "the lure timer starts only when the hook lands in water" {
+    let s = FishingState {}
+    fish_cast(mut s, 1000u64, 0u32, 0u64)
+    assert s.lure_at_ms == 0u64
+    let too_early = on_splash(mut s, 2000u64)
+    assert too_early.result == .Nothing
+    assert s.phase == .Waiting
+
+    let land = hook_lands_in_water(mut s, 1000u64)
+    assert land.result == .Waiting
+    assert s.in_water
+    assert s.lure_at_ms == 6000u64
+    let again = hook_lands_in_water(mut s, 1500u64)
+    assert again.result == .Nothing
+    assert s.lure_at_ms == 6000u64
+}
+
+test "only a splash at or after the lure time turns the hook into a bite" {
+    let s = FishingState {}
+    fish_cast(mut s, 1000u64, 0u32, 0u64)
+    hook_lands_in_water(mut s, 1000u64)
+    let early = on_splash(mut s, 5999u64)
+    assert early.result == .Nothing
+    assert s.phase == .Waiting
+
+    let bite = on_splash(mut s, 6000u64)
+    assert bite.result == .Biting
+    assert s.phase == .Biting
+    assert s.bite_ms == 6000u64
+    let second = on_splash(mut s, 6100u64)
+    assert second.result == .Nothing
+    assert s.phase == .Biting
+}
+
+test "reeling inside the bite window catches" {
+    let s = FishingState {}
+    fish_cast(mut s, 1000u64, 0u32, 0u64)
+    hook_lands_in_water(mut s, 1000u64)
+    on_splash(mut s, 6000u64)
+    let out = fish_reel(mut s, 7000u64, 10.0)
+    assert out.result == .Caught
+    assert out.phase == .Idle
+    assert s.phase == .Idle
+    assert !s.in_water
+    match out.action {
+        .Some(Action.ReelFishingRod) => assert true
+        _ => assert false
+    }
+}
+
+test "reeling at the very end of the bite window still catches" {
+    let s = FishingState {}
+    fish_cast(mut s, 1000u64, 0u32, 0u64)
+    hook_lands_in_water(mut s, 1000u64)
+    on_splash(mut s, 6000u64)
+    let out = fish_reel(mut s, 8000u64, 32.0)
+    assert out.result == .Caught
+}
+
+test "reeling before a splash or after the window misses" {
+    let s = FishingState {}
+    fish_cast(mut s, 0u64, 0u32, 0u64)
+    hook_lands_in_water(mut s, 0u64)
+    let early = fish_reel(mut s, 100u64, 5.0)
+    assert early.result == .Missed
+    assert s.phase == .Idle
+
+    fish_cast(mut s, 1000u64, 0u32, 0u64)
+    hook_lands_in_water(mut s, 1000u64)
+    on_splash(mut s, 6000u64)
+    let late = fish_reel(mut s, 8001u64, 5.0)
+    assert late.result == .Missed
+    assert s.phase == .Idle
+}
+
+test "an unreeled bite escapes and re-arms the lure timer" {
+    let s = FishingState {}
+    fish_cast(mut s, 1000u64, 0u32, 0u64)
+    hook_lands_in_water(mut s, 1000u64)
+    on_splash(mut s, 6000u64)
+
+    let not_yet = fish_tick(mut s, 8000u64)
+    assert not_yet.result == .Nothing
+    assert s.phase == .Biting
+
+    let escaped = fish_tick(mut s, 8001u64)
+    assert escaped.result == .Escaped
+    assert escaped.phase == .Waiting
+    assert s.phase == .Waiting
+    // Seed advanced to 1: wait 101 ticks = 5050 ms.
+    assert s.lure_at_ms == 13051u64
+    assert s.bite_ms == 0u64
+
+    let bite = on_splash(mut s, 13051u64)
+    assert bite.result == .Biting
+}
+
+test "a hook further than 32 blocks snaps the line" {
+    let s = FishingState {}
+    fish_cast(mut s, 0u64, 0u32, 0u64)
+    hook_lands_in_water(mut s, 0u64)
+    let out = fish_reel(mut s, 5000u64, 32.5)
+    assert out.result == .LineBroken
+    assert s.phase == .Idle
+    assert out.action.is_some()
+}
+
+test "reeling with no hook is a no-op" {
+    let s = FishingState {}
+    let out = fish_reel(mut s, 100u64, 0.0)
+    assert out.result == .Nothing
+    assert out.action.is_none()
+    assert s.phase == .Idle
+}
+
+test "Lure arms a bite the moment the hook lands" {
+    let s = FishingState {}
+    fish_cast(mut s, 1000u64, 1u32, 0u64)
+    hook_lands_in_water(mut s, 1000u64)
+    assert s.lure_at_ms == 1000u64
+    let bite = on_splash(mut s, 1000u64)
+    assert bite.result == .Biting
+}

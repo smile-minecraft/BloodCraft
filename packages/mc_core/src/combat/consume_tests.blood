@@ -1,0 +1,78 @@
+namespace combat
+
+// Vanilla basis: Item.getUseDuration is 32 ticks for food and potions.
+// See consume.blood.
+
+test "a meal takes 32 ticks and no longer" {
+    let s = ConsumeState {}
+    let start = consume_begin(mut s, .Food, .Main, 7u64, 1000u64)
+    assert s.active
+    assert s.item == 7u64
+    assert s.started_ms == 1000u64
+    match start {
+        .UseItem { hand } => assert hand == .Main
+        _ => assert false
+    }
+
+    let early = consume_tick(mut s, 2599u64)
+    assert !early.completed
+    assert s.active
+    assert early.elapsed_ms == 1599u64
+    assert early.action.is_none()
+
+    let done = consume_tick(mut s, 2600u64)
+    assert done.completed
+    assert done.item == 7u64
+    assert done.elapsed_ms == 1600u64
+    assert !s.active
+    match done.action {
+        .Some(Action.ReleaseUse { hand }) => assert hand == .Main
+        _ => assert false
+    }
+
+    let after = consume_tick(mut s, 3000u64)
+    assert !after.completed
+    assert after.action.is_none()
+}
+
+test "a potion is 32 ticks too" {
+    let s = ConsumeState {}
+    consume_begin(mut s, .Potion, .Off, 33u64, 0u64)
+    let early = consume_tick(mut s, 1599u64)
+    assert !early.completed
+    let done = consume_tick(mut s, 1600u64)
+    assert done.completed
+    assert done.item == 33u64
+    match done.action {
+        .Some(Action.ReleaseUse { hand }) => assert hand == .Off
+        _ => assert false
+    }
+}
+
+test "cancelling a meal stops the timer and sends the release" {
+    let s = ConsumeState {}
+    consume_begin(mut s, .Food, .Main, 7u64, 0u64)
+    let act = consume_cancel(mut s)
+    assert !s.active
+    match act {
+        .ReleaseUse { hand } => assert hand == .Main
+        _ => assert false
+    }
+    let after = consume_tick(mut s, 5000u64)
+    assert !after.completed
+    assert after.action.is_none()
+}
+
+test "two meals in a row restart the clock" {
+    let s = ConsumeState {}
+    consume_begin(mut s, .Food, .Main, 1u64, 0u64)
+    let done = consume_tick(mut s, 1600u64)
+    assert done.completed
+    consume_begin(mut s, .Food, .Main, 1u64, 2000u64)
+    assert s.active
+    let halfway = consume_tick(mut s, 3000u64)
+    assert !halfway.completed
+    assert halfway.elapsed_ms == 1000u64
+    let done2 = consume_tick(mut s, 3600u64)
+    assert done2.completed
+}
