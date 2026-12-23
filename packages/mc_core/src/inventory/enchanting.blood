@@ -1,0 +1,128 @@
+namespace inventory
+
+/// The enchanting table: the item slot, the lapis slot and the three offers
+/// the server would show. The offer table below is this model's own.
+pub struct Enchanting {
+    pub window: Window
+}
+
+/// One offer: the index the client clicks, what it costs in levels and the
+/// power the server would roll for it.
+@derive(Copy, Eq)
+pub struct EnchantOffer {
+    pub index: u32
+    pub level_cost: u32
+    pub lapis_cost: u32
+    pub power: u32
+}
+
+pub fn open_enchanting(state_id: u32) -> Enchanting {
+    Enchanting { window: open(WindowKind.Enchanting, state_id) }
+}
+
+pub fn enchanting_item_slot() -> EnchantSlot {
+    EnchantSlot(0u64)
+}
+
+pub fn enchanting_lapis_slot() -> EnchantSlot {
+    EnchantSlot(1u64)
+}
+
+pub fn enchanting_window_slot(slot: EnchantSlot) -> WindowSlot {
+    WindowSlot(slot)
+}
+
+/// The stack in one enchanting slot.
+pub fn enchanting_item(enchanting: Enchanting, slot: EnchantSlot) -> Item {
+    item_at(enchanting.window, enchanting_window_slot(slot))
+}
+
+/// The stack a player slot of this enchanting window holds.
+pub fn enchanting_player_item(enchanting: Enchanting, slot: PlayerSlot) -> Item {
+    player_item(enchanting.window, slot)
+}
+
+/// Puts an enchantable item into the item slot as one predicted click.
+pub fn place_item(mut enchanting: Enchanting, item: Item) -> bool {
+    if is_empty(item) || item.id == LAPIS_LAZULI {
+        return false
+    }
+    let existing = enchanting_item(enchanting, enchanting_item_slot())
+    if !is_empty(existing) && existing.id != item.id {
+        return false
+    }
+    place_stack(mut enchanting.window, enchanting_window_slot(enchanting_item_slot()), item)
+}
+
+/// Puts lapis lazuli into the lapis slot as one predicted click.
+pub fn place_lapis(mut enchanting: Enchanting, item: Item) -> bool {
+    if item.id != LAPIS_LAZULI {
+        return false
+    }
+    place_stack(mut enchanting.window, enchanting_window_slot(enchanting_lapis_slot()), item)
+}
+
+/// The three offers the server would send for this item and this much lapis.
+/// The power of an offer grows with the lapis on the table, and each offer
+/// costs one more lapis than the one before it.
+pub fn offers(enchanting: Enchanting) -> Vec<EnchantOffer> {
+    let list: Vec<EnchantOffer> = []
+    let item = enchanting_item(enchanting, enchanting_item_slot())
+    if is_empty(item) {
+        return list
+    }
+    let lapis = enchanting_item(enchanting, enchanting_lapis_slot())
+    let base = if is_ore(item.id) { 4u32 } else { 2u32 }
+    for i in 0..3u32 {
+        list.push(EnchantOffer {
+            index: i
+            level_cost: i + 1u32
+            lapis_cost: i + 1u32
+            power: base * (i + 1u32)
+        })
+    }
+    if lapis.count >= 3u32 {
+        list.push(EnchantOffer { index: 3u32, level_cost: 4u32, lapis_cost: 3u32, power: base * 4u32 })
+    }
+    list
+}
+
+/// Takes one offer: the item and the offer's lapis cost leave their slots, the
+/// enchanted item lands on the cursor and one predicted change is recorded.
+/// Refuses an unknown offer, a missing item, and a payer who cannot pay.
+pub fn take_offer(mut enchanting: Enchanting, index: u32, player_levels: u32) -> Option<Item> {
+    if !is_empty(enchanting.window.cursor) {
+        return Option.None
+    }
+    let list = offers(enchanting)
+    let chosen: Option<EnchantOffer> = Option.None
+    for i in 0..list.len() {
+        if list[i].index == index {
+            chosen = .Some(list[i])
+        }
+    }
+    if chosen is .None {
+        return Option.None
+    }
+    let offer = chosen ?? EnchantOffer { index: 0u32, level_cost: 0u32, lapis_cost: 0u32, power: 0u32 }
+    if offer.level_cost > player_levels {
+        return Option.None
+    }
+    let lapis = enchanting_item(enchanting, enchanting_lapis_slot())
+    if lapis.count < offer.lapis_cost {
+        return Option.None
+    }
+    let item = enchanting_item(enchanting, enchanting_item_slot())
+    let rest = lapis.count - offer.lapis_cost
+    let lapis_left = if rest == 0u32 { empty() } else { Item { id: LAPIS_LAZULI, count: rest } }
+    enchanting.window.slots.set(index_of(enchanting_window_slot(enchanting_lapis_slot())), lapis_left) ?? ()
+    enchanting.window.slots.set(index_of(enchanting_window_slot(enchanting_item_slot())), empty()) ?? ()
+    enchanting.window.cursor = Item { id: item.id, count: item.count }
+    predict_change(mut enchanting.window)
+    Option.Some(enchanting.window.cursor)
+}
+
+/// Applies the server snapshot to the enchanting window.
+pub fn sync_enchanting(mut enchanting: Enchanting, server_id: u32, slots: Vec<Item>) -> Sync {
+    apply_snapshot(mut enchanting.window, server_id, slots)
+}

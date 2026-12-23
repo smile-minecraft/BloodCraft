@@ -1,0 +1,109 @@
+namespace inventory
+
+/// Which block the storage window belongs to. All three expose the same slots,
+/// so one model covers the chest, the trapped chest and the barrel.
+@derive(Copy, Eq)
+pub enum StorageBlock {
+    Chest
+    TrappedChest
+    Barrel
+}
+
+/// A single block holds 27 slots, a double chest 54.
+@derive(Copy, Eq)
+pub enum ChestSize {
+    Single
+    Double
+}
+
+/// A storage window: the block carrying it, its size and the synced window.
+pub struct Chest {
+    pub block: StorageBlock
+    pub size: ChestSize
+    pub window: Window
+}
+
+pub fn kind_of(size: ChestSize) -> WindowKind {
+    match size {
+        .Single => WindowKind.ChestSingle
+        .Double => WindowKind.ChestDouble
+    }
+}
+
+/// Opens a storage window with the state id the server sent on open.
+pub fn open_storage(block: StorageBlock, size: ChestSize, state_id: u32) -> Chest {
+    Chest { block: block, size: size, window: open(kind_of(size), state_id) }
+}
+
+/// How many slots the container side of this window has.
+pub fn storage_len(chest: Chest) -> u64 {
+    container_len(kind_of(chest.size))
+}
+
+/// The stack in one storage slot; an empty stack past the container section.
+pub fn storage_item(chest: Chest, slot: ContainerSlot) -> Item {
+    if slot < storage_len(chest) {
+        item_at(chest.window, WindowSlot(slot))
+    } else {
+        empty()
+    }
+}
+
+/// The stack a player slot of this window holds.
+pub fn player_stack(chest: Chest, slot: PlayerSlot) -> Item {
+    player_item(chest.window, slot)
+}
+
+/// Puts a stack into a storage slot as a predicted left click: the predicted
+/// state id moves one ahead and the click waits for the server's answer.
+/// Refuses an empty stack, a slot outside the container section, a different
+/// item on top of a full stack, and a slot whose window section is take-only.
+/// A partial merge leaves the remainder on the cursor, as the real click does.
+pub fn deposit(mut chest: Chest, slot: ContainerSlot, item: Item) -> bool {
+    if is_empty(item) || slot >= storage_len(chest) {
+        return false
+    }
+    if room(storage_item(chest, slot), item) == 0u32 {
+        return false
+    }
+    chest.window.cursor = item
+    let target = WindowSlot(slot)
+    click(mut chest.window, target, Click.Left)
+}
+
+/// Takes the whole stack out of a storage slot into the cursor.
+pub fn withdraw_into_cursor(mut chest: Chest, slot: ContainerSlot) -> Item {
+    if slot >= storage_len(chest) {
+        return empty()
+    }
+    chest.window.cursor = empty()
+    let taken = storage_item(chest, slot)
+    let target = WindowSlot(slot)
+    if click(mut chest.window, target, Click.Left) {
+        taken
+    } else {
+        empty()
+    }
+}
+
+/// Shift-clicks a slot: storage slots move into the player section, player
+/// slots move into the storage section.
+pub fn quick_move(mut chest: Chest, slot: WindowSlot) -> bool {
+    click(mut chest.window, slot, Click.ShiftMove)
+}
+
+/// The number key swap of one window slot with a hotbar slot.
+pub fn swap_with_hotbar(mut chest: Chest, slot: WindowSlot, hotbar: HotbarSlot) -> bool {
+    click(mut chest.window, slot, Click.Number(hotbar))
+}
+
+/// Applies the server snapshot: confirmed when its state id is the prediction,
+/// otherwise the storage window is realigned on the server's contents.
+pub fn sync(mut chest: Chest, server_id: u32, slots: Vec<Item>) -> Sync {
+    apply_snapshot(mut chest.window, server_id, slots)
+}
+
+/// Whether the local view of the storage window is the server's view again.
+pub fn settled(chest: Chest) -> bool {
+    in_sync(chest.window)
+}

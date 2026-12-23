@@ -1,0 +1,79 @@
+namespace inventory
+
+test "a slot index outside its container cannot be built" {
+    assert window_slot(89u64) is .Some(_)
+    assert window_slot(90u64) is .None
+    assert player_slot(35u64) is .Some(_)
+    assert player_slot(36u64) is .None
+    assert hotbar_slot(8u64) is .Some(_)
+    assert hotbar_slot(9u64) is .None
+    assert container_slot(53u64) is .Some(_)
+    assert container_slot(54u64) is .None
+    assert crafting_slot(8u64) is .Some(_)
+    assert crafting_slot(9u64) is .None
+    assert furnace_slot(2u64) is .Some(_)
+    assert furnace_slot(3u64) is .None
+    assert brewing_slot(4u64) is .Some(_)
+    assert brewing_slot(5u64) is .None
+    assert anvil_slot(2u64) is .Some(_)
+    assert anvil_slot(3u64) is .None
+    assert enchant_slot(1u64) is .Some(_)
+    assert enchant_slot(2u64) is .None
+    assert cartography_slot(2u64) is .Some(_)
+    assert cartography_slot(3u64) is .None
+    assert trade_slot(2u64) is .Some(_)
+    assert trade_slot(3u64) is .None
+    assert index_of(result_slot()) == 0u64
+}
+
+test "every window kind reports its own geometry" {
+    assert total_len(WindowKind.Player) == 36u64
+    assert total_len(WindowKind.ChestSingle) == 63u64
+    assert total_len(WindowKind.ChestDouble) == 90u64
+    assert total_len(WindowKind.Crafting) == 46u64
+    assert total_len(WindowKind.Furnace) == 39u64
+    assert total_len(WindowKind.BrewingStand) == 41u64
+    assert total_len(WindowKind.Anvil) == 39u64
+    assert total_len(WindowKind.Enchanting) == 38u64
+    assert total_len(WindowKind.Cartography) == 39u64
+    assert total_len(WindowKind.Villager) == 39u64
+    assert player_base(WindowKind.Player) == 0u64
+    assert player_base(WindowKind.ChestSingle) == 27u64
+    assert hotbar_base(WindowKind.ChestSingle) == 54u64
+    assert hotbar_base(WindowKind.Player) == 27u64
+}
+
+test "container and player sections split a window without overlap" {
+    let kind = WindowKind.Furnace
+    assert is_container_index(kind, WindowSlot(0u64))
+    assert is_container_index(kind, WindowSlot(2u64))
+    assert !is_container_index(kind, WindowSlot(3u64))
+    assert is_player_index(kind, WindowSlot(3u64))
+    assert is_player_index(kind, WindowSlot(38u64))
+    assert !is_player_index(kind, WindowSlot(39u64))
+    assert is_container_index(WindowKind.Player, WindowSlot(0u64)) == false
+    assert is_player_index(WindowKind.Player, WindowSlot(0u64))
+}
+
+test "a player slot and a window slot round trip" {
+    let kind = WindowKind.ChestDouble
+    let index = to_window_slot(kind, PlayerSlot(0u64)) ?? WindowSlot(0u64)
+    assert index_of(index) == 54u64
+    let back = to_player_slot(kind, index) ?? PlayerSlot(0u64)
+    assert player_index(back) == 0u64
+    assert to_window_slot(kind, PlayerSlot(35u64)) is .Some(_)
+    assert to_player_slot(kind, WindowSlot(53u64)) is .None
+    assert container_window_slot(kind, ContainerSlot(53u64)) is .Some(_)
+    let hotbar = hotbar_window_slot(kind, HotbarSlot(8u64))
+    assert index_of(hotbar) == 89u64
+    let player = to_player_slot(kind, hotbar) ?? PlayerSlot(0u64)
+    assert player_index(player) == 35u64
+}
+
+test "only the kinds with a container section accept one" {
+    assert container_window_slot(WindowKind.ChestSingle, ContainerSlot(26u64)) is .Some(_)
+    assert container_window_slot(WindowKind.ChestSingle, ContainerSlot(27u64)) is .None
+    assert container_window_slot(WindowKind.Furnace, ContainerSlot(2u64)) is .Some(_)
+    assert container_window_slot(WindowKind.Furnace, ContainerSlot(3u64)) is .None
+    assert container_window_slot(WindowKind.Player, ContainerSlot(0u64)) is .None
+}

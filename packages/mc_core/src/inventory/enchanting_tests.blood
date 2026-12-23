@@ -1,0 +1,97 @@
+namespace inventory
+
+fn enchant_snapshot(item: Item, slot: WindowSlot) -> Vec<Item> {
+    let base = empty_snapshot(WindowKind.Enchanting)
+    snapshot_with(move base, slot, item)
+}
+
+test "an enchanting window holds the item, the lapis and the player section" {
+    let table = open_enchanting(4u32)
+    assert slot_count(table.window) == 38u64
+    assert player_base(WindowKind.Enchanting) == 2u64
+    assert enchanting_window_slot(enchanting_item_slot()) == WindowSlot(0u64)
+    assert enchanting_window_slot(enchanting_lapis_slot()) == WindowSlot(1u64)
+    assert enchant_slot(2u64) is .None
+    assert in_sync(table.window)
+}
+
+test "the item slot takes no lapis and the lapis slot takes nothing else" {
+    let table = open_enchanting(0u32)
+    assert !place_item(mut table, must_stack(LAPIS_LAZULI, 1u32))
+    assert !place_lapis(mut table, must_stack(DIAMOND, 1u32))
+    assert place_item(mut table, must_stack(DIAMOND, 1u32))
+    assert place_lapis(mut table, must_stack(LAPIS_LAZULI, 4u32))
+    assert enchanting_item(table, enchanting_item_slot()) == must_stack(DIAMOND, 1u32)
+    assert enchanting_item(table, enchanting_lapis_slot()) == must_stack(LAPIS_LAZULI, 4u32)
+    assert table.window.predicted_id == 2u32
+    assert !place_item(mut table, must_stack(IRON_INGOT, 1u32))
+    assert table.window.predicted_id == 2u32
+}
+
+test "the table shows three offers and a fourth for a full lapis stack" {
+    let table = open_enchanting(0u32)
+    assert offers(table).len() == 0u64
+    assert place_item(mut table, must_stack(DIAMOND, 1u32))
+    let list = offers(table)
+    assert list.len() == 3u64
+    assert list[0u64].level_cost == 1u32
+    assert list[2u64].level_cost == 3u32
+    assert list[2u64].power > list[0u64].power
+    assert place_lapis(mut table, must_stack(LAPIS_LAZULI, 3u32))
+    assert offers(table).len() == 4u64
+    assert offers(table)[3u64].lapis_cost == 3u32
+}
+
+test "an offer needs the levels and the lapis it costs" {
+    let table = open_enchanting(6u32)
+    assert place_item(mut table, must_stack(DIAMOND, 1u32))
+    assert place_lapis(mut table, must_stack(LAPIS_LAZULI, 2u32))
+    assert take_offer(mut table, 2u32, 3u32) is .None
+    assert take_offer(mut table, 9u32, 30u32) is .None
+    assert table.window.predicted_id == 8u32
+    let enchanted = take_offer(mut table, 1u32, 3u32) ?? empty()
+    assert enchanted == must_stack(DIAMOND, 1u32)
+    assert table.window.cursor == must_stack(DIAMOND, 1u32)
+    assert is_empty(enchanting_item(table, enchanting_item_slot()))
+    assert is_empty(enchanting_item(table, enchanting_lapis_slot()))
+    assert table.window.predicted_id == 9u32
+}
+
+test "an offer is refused when the lapis does not cover its cost" {
+    let table = open_enchanting(0u32)
+    assert place_item(mut table, must_stack(DIAMOND, 1u32))
+    assert place_lapis(mut table, must_stack(LAPIS_LAZULI, 1u32))
+    assert take_offer(mut table, 2u32, 30u32) is .None
+    assert enchanting_item(table, enchanting_item_slot()) == must_stack(DIAMOND, 1u32)
+    let taken = take_offer(mut table, 0u32, 1u32) ?? empty()
+    assert taken == must_stack(DIAMOND, 1u32)
+    assert is_empty(enchanting_item(table, enchanting_lapis_slot()))
+}
+
+test "a mismatched enchanting snapshot realigns the window on the server" {
+    let table = open_enchanting(15u32)
+    assert place_item(mut table, must_stack(DIAMOND, 1u32))
+    assert place_lapis(mut table, must_stack(LAPIS_LAZULI, 3u32))
+    let server = enchant_snapshot(must_stack(LAPIS_LAZULI, 1u32), WindowSlot(1u64))
+    let report = sync_enchanting(mut table, 14u32, server)
+    assert report.outcome == Outcome.Resynced
+    assert table.window.state_id == 14u32
+    assert table.window.predicted_id == 14u32
+    assert table.window.resyncs == 1u64
+    assert in_sync(table.window)
+    assert is_empty(enchanting_item(table, enchanting_item_slot()))
+    assert enchanting_item(table, enchanting_lapis_slot()) == must_stack(LAPIS_LAZULI, 1u32)
+    assert offers(table).len() == 0u64
+}
+test "an enchanting snapshot matching the prediction confirms it" {
+    let table = open_enchanting(1u32)
+    assert place_item(mut table, must_stack(DIAMOND, 1u32))
+    assert place_lapis(mut table, must_stack(LAPIS_LAZULI, 2u32))
+    let report = sync_enchanting(mut table, 3u32, enchant_snapshot(must_stack(LAPIS_LAZULI, 2u32), WindowSlot(1u64)))
+    assert report.outcome == Outcome.Confirmed
+    assert report.dropped_pending == 2u64
+    assert table.window.resyncs == 0u64
+    assert in_sync(table.window)
+    assert is_empty(enchanting_item(table, enchanting_item_slot()))
+    assert enchanting_item(table, enchanting_lapis_slot()) == must_stack(LAPIS_LAZULI, 2u32)
+}

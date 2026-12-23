@@ -1,0 +1,201 @@
+namespace inventory
+
+/// Slot indices are refinement types: a value outside its container's geometry
+/// cannot be built, so no click can name a slot the window does not have.
+/// The upper bounds below are the widest window each domain can address; the
+/// per-window check is `WindowKind` plus `to_window_slot`.
+pub const PLAYER_SLOTS: u64 = 36u64
+pub const HOTBAR_SLOTS: u64 = 9u64
+pub const MAIN_SLOTS: u64 = 27u64
+pub const CONTAINER_SLOTS: u64 = 54u64
+pub const WINDOW_SLOTS: u64 = 90u64
+pub const SINGLE_CHEST_SLOTS: u64 = 27u64
+pub const CRAFTING_GRID_SLOTS: u64 = 9u64
+pub const FURNACE_SLOTS: u64 = 3u64
+pub const BREWING_SLOTS: u64 = 5u64
+pub const ANVIL_SLOTS: u64 = 3u64
+pub const ENCHANTING_SLOTS: u64 = 2u64
+pub const CARTOGRAPHY_SLOTS: u64 = 3u64
+pub const VILLAGER_SLOTS: u64 = 3u64
+
+/// A slot index inside a container window, player section included.
+pub type WindowSlot = u64 where self < 90u64
+
+/// A slot index inside the player's own 36 slots (27 main + 9 hotbar).
+pub type PlayerSlot = u64 where self < 36u64
+
+/// A slot index inside the hotbar alone.
+pub type HotbarSlot = u64 where self < 9u64
+
+/// The widest container section any single window has (a double chest).
+pub type ContainerSlot = u64 where self < 54u64
+
+/// A slot in the crafting grid.
+pub type CraftingSlot = u64 where self < 9u64
+
+/// The crafting result slot is the only slot the grid window can hold there.
+pub type ResultSlot = u64 where self == 0u64
+
+/// Input, fuel, output.
+pub type FurnaceSlot = u64 where self < 3u64
+
+/// Three potion slots, the ingredient slot and the fuel slot.
+pub type BrewingSlot = u64 where self < 5u64
+
+/// Two inputs and the result.
+pub type AnvilSlot = u64 where self < 3u64
+
+/// The item slot and the lapis slot.
+pub type EnchantSlot = u64 where self < 2u64
+
+/// Two inputs and the result.
+pub type CartographySlot = u64 where self < 3u64
+
+/// Two payment slots and the trade result.
+pub type TradeSlot = u64 where self < 3u64
+
+pub fn window_slot(raw: u64) -> Option<WindowSlot> {
+    WindowSlot.check(raw)
+}
+
+pub fn player_slot(raw: u64) -> Option<PlayerSlot> {
+    PlayerSlot.check(raw)
+}
+
+pub fn hotbar_slot(raw: u64) -> Option<HotbarSlot> {
+    HotbarSlot.check(raw)
+}
+
+pub fn container_slot(raw: u64) -> Option<ContainerSlot> {
+    ContainerSlot.check(raw)
+}
+
+pub fn crafting_slot(raw: u64) -> Option<CraftingSlot> {
+    CraftingSlot.check(raw)
+}
+
+pub fn result_slot() -> ResultSlot {
+    ResultSlot(0u64)
+}
+
+pub fn furnace_slot(raw: u64) -> Option<FurnaceSlot> {
+    FurnaceSlot.check(raw)
+}
+
+pub fn brewing_slot(raw: u64) -> Option<BrewingSlot> {
+    BrewingSlot.check(raw)
+}
+
+pub fn anvil_slot(raw: u64) -> Option<AnvilSlot> {
+    AnvilSlot.check(raw)
+}
+
+pub fn enchant_slot(raw: u64) -> Option<EnchantSlot> {
+    EnchantSlot.check(raw)
+}
+
+pub fn cartography_slot(raw: u64) -> Option<CartographySlot> {
+    CartographySlot.check(raw)
+}
+
+pub fn trade_slot(raw: u64) -> Option<TradeSlot> {
+    TradeSlot.check(raw)
+}
+
+/// The plain index behind any refined slot.
+pub fn index_of(slot: WindowSlot) -> u64 {
+    slot
+}
+
+/// The plain index behind a player slot.
+pub fn player_index(slot: PlayerSlot) -> u64 {
+    slot
+}
+
+/// Every window the model opens. The geometry of each one lives here, so the
+/// container modules never hardcode slot counts.
+@derive(Copy, Eq)
+pub enum WindowKind {
+    Player
+    ChestSingle
+    ChestDouble
+    Crafting
+    Furnace
+    BrewingStand
+    Anvil
+    Enchanting
+    Cartography
+    Villager
+}
+
+/// How many slots the container side occupies; the player section follows it.
+pub fn container_len(kind: WindowKind) -> u64 {
+    match kind {
+        .Player => 0u64
+        .ChestSingle => SINGLE_CHEST_SLOTS
+        .ChestDouble => CONTAINER_SLOTS
+        .Crafting => 10u64
+        .Furnace => FURNACE_SLOTS
+        .BrewingStand => BREWING_SLOTS
+        .Anvil => ANVIL_SLOTS
+        .Enchanting => ENCHANTING_SLOTS
+        .Cartography => CARTOGRAPHY_SLOTS
+        .Villager => VILLAGER_SLOTS
+    }
+}
+
+/// Every slot the window exposes: container section plus the player's 36.
+pub fn total_len(kind: WindowKind) -> u64 {
+    container_len(kind) + PLAYER_SLOTS
+}
+
+/// The window index where the player's main inventory starts.
+pub fn player_base(kind: WindowKind) -> u64 {
+    container_len(kind)
+}
+
+/// The window index where the hotbar starts.
+pub fn hotbar_base(kind: WindowKind) -> u64 {
+    container_len(kind) + MAIN_SLOTS
+}
+
+pub fn is_container_index(kind: WindowKind, slot: WindowSlot) -> bool {
+    slot < container_len(kind)
+}
+
+pub fn is_player_index(kind: WindowKind, slot: WindowSlot) -> bool {
+    slot >= container_len(kind) && slot < total_len(kind)
+}
+
+/// The player slot behind a window slot, when the window has one there.
+pub fn to_player_slot(kind: WindowKind, slot: WindowSlot) -> Option<PlayerSlot> {
+    if is_player_index(kind, slot) {
+        PlayerSlot.check(slot - container_len(kind))
+    } else {
+        Option.None
+    }
+}
+
+/// The window slot of a container slot: the container section starts at 0 in
+/// every window, so this is the identity over a value the type already bound.
+pub fn container_window_slot(kind: WindowKind, slot: ContainerSlot) -> Option<WindowSlot> {
+    if slot < container_len(kind) {
+        Option.Some(WindowSlot(slot))
+    } else {
+        Option.None
+    }
+}
+
+/// The window slot a player slot lands on in this window.
+pub fn to_window_slot(kind: WindowKind, slot: PlayerSlot) -> Option<WindowSlot> {
+    if slot < total_len(kind) {
+        WindowSlot.check(container_len(kind) + slot)
+    } else {
+        Option.None
+    }
+}
+
+/// The window slot of one hotbar slot in this window.
+pub fn hotbar_window_slot(kind: WindowKind, slot: HotbarSlot) -> WindowSlot {
+    WindowSlot(hotbar_base(kind) + slot)
+}

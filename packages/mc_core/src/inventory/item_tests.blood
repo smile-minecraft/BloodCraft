@@ -1,0 +1,73 @@
+namespace inventory
+
+test "a stack cannot be built empty, over the cap or of the empty id" {
+    assert stack(COAL, 64u32) is .Some(_)
+    assert stack(COAL, 0u32) is .None
+    assert stack(COAL, 65u32) is .None
+    assert stack(EMPTY_ID, 1u32) is .None
+    let pile = stack(IRON_INGOT, 12u32) ?? empty()
+    assert pile.id == IRON_INGOT
+    assert pile.count == 12u32
+}
+
+test "an empty stack is the empty id or a zero count" {
+    assert is_empty(empty())
+    assert is_empty(Item { id: COAL, count: 0u32 })
+    assert !is_empty(must_stack(COAL, 1u32))
+}
+
+test "room reports how much of another stack fits" {
+    assert room(empty(), must_stack(COAL, 10u32)) == 64u32
+    assert room(must_stack(COAL, 60u32), must_stack(COAL, 10u32)) == 4u32
+    assert room(must_stack(COAL, 64u32), must_stack(COAL, 1u32)) == 0u32
+    assert room(must_stack(COAL, 1u32), must_stack(IRON_INGOT, 1u32)) == 0u32
+    assert room(must_stack(COAL, 1u32), empty()) == 0u32
+}
+
+test "move_into merges what fits and reports the rest" {
+    let parts = move_into(must_stack(COAL, 60u32), must_stack(COAL, 10u32))
+    assert parts.0 == must_stack(COAL, 64u32)
+    assert parts.1 == must_stack(COAL, 6u32)
+    let fresh = move_into(empty(), must_stack(COAL, 10u32))
+    assert fresh.0 == must_stack(COAL, 10u32)
+    assert is_empty(fresh.1)
+    let blocked = move_into(must_stack(COAL, 64u32), must_stack(COAL, 10u32))
+    assert blocked.0 == must_stack(COAL, 64u32)
+    assert blocked.1 == must_stack(COAL, 10u32)
+}
+
+test "a right click takes half a stack rounded up" {
+    assert half(empty()) == 0u32
+    assert half(must_stack(COAL, 1u32)) == 1u32
+    assert half(must_stack(COAL, 2u32)) == 1u32
+    assert half(must_stack(COAL, 63u32)) == 32u32
+    assert half(must_stack(COAL, 64u32)) == 32u32
+}
+
+test "split takes n out of a stack and leaves the rest" {
+    let parts = split(must_stack(COAL, 10u32), 4u32)
+    assert parts.0 == must_stack(COAL, 4u32)
+    assert parts.1 == must_stack(COAL, 6u32)
+    let all = split(must_stack(COAL, 10u32), 99u32)
+    assert all.0 == must_stack(COAL, 10u32)
+    assert is_empty(all.1)
+    let none = split(must_stack(COAL, 10u32), 0u32)
+    assert is_empty(none.0)
+    assert none.1 == must_stack(COAL, 10u32)
+}
+
+test "the fuel and smelt tables answer for the ids they know" {
+    assert fuel_ticks(COAL) == 1600u32
+    assert fuel_ticks(CHARCOAL) == 1600u32
+    assert fuel_ticks(STICK) == 100u32
+    assert fuel_ticks(DIAMOND) == 0u32
+    assert smelt_result(IRON_ORE) is .Some(_)
+    assert smelt_result(DIAMOND) is .None
+    let ingot = smelt_result(GOLD_ORE) ?? 0u32
+    assert ingot == GOLD_INGOT
+    assert is_ore(IRON_ORE)
+    assert is_ore(DIAMOND)
+    assert !is_ore(RAW_BEEF)
+    assert is_food(RAW_BEEF)
+    assert !is_food(IRON_ORE)
+}

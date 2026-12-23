@@ -1,0 +1,118 @@
+namespace inventory
+
+/// The cartography table: the map slot, the extra slot (paper or a compass)
+/// and the result the two combine into. The combine table is this model's own.
+pub struct Cartography {
+    pub window: Window
+}
+
+pub fn open_cartography(state_id: u32) -> Cartography {
+    Cartography { window: open(WindowKind.Cartography, state_id) }
+}
+
+pub fn cartography_map_slot() -> CartographySlot {
+    CartographySlot(0u64)
+}
+
+pub fn cartography_extra_slot() -> CartographySlot {
+    CartographySlot(1u64)
+}
+
+pub fn cartography_result_slot() -> CartographySlot {
+    CartographySlot(2u64)
+}
+
+pub fn cartography_window_slot(slot: CartographySlot) -> WindowSlot {
+    WindowSlot(slot)
+}
+
+/// The stack in one cartography slot.
+pub fn cartography_item(table: Cartography, slot: CartographySlot) -> Item {
+    item_at(table.window, cartography_window_slot(slot))
+}
+
+/// The stack a player slot of this cartography window holds.
+pub fn cartography_player_item(table: Cartography, slot: PlayerSlot) -> Item {
+    player_item(table.window, slot)
+}
+
+/// Puts a map or a filled map into the map slot as one predicted click.
+pub fn place_map(mut table: Cartography, item: Item) -> bool {
+    if item.id != MAP && item.id != FILLED_MAP {
+        return false
+    }
+    place_stack(mut table.window, cartography_window_slot(cartography_map_slot()), item)
+}
+
+/// Puts paper or a compass into the extra slot as one predicted click.
+pub fn place_extra(mut table: Cartography, item: Item) -> bool {
+    if item.id != PAPER && item.id != COMPASS {
+        return false
+    }
+    place_stack(mut table.window, cartography_window_slot(cartography_extra_slot()), item)
+}
+
+/// What the two inputs combine into: paper fills or zooms a map, a compass
+/// turns a map into a locator map.
+pub fn cartography_combine(map: Item, extra: Item) -> Option<Item> {
+    if is_empty(map) || is_empty(extra) {
+        return Option.None
+    }
+    if (map.id == MAP || map.id == FILLED_MAP) && extra.id == PAPER {
+        Option.Some(Item { id: FILLED_MAP, count: 1u32 })
+    } else if (map.id == MAP || map.id == FILLED_MAP) && extra.id == COMPASS {
+        Option.Some(Item { id: FILLED_MAP, count: 1u32 })
+    } else {
+        Option.None
+    }
+}
+
+/// What the table will show as its result, read from the two inputs without
+/// touching the window state.
+pub fn cartography_preview(table: Cartography) -> Option<Item> {
+    let product = cartography_combine(
+        cartography_item(table, cartography_map_slot())
+        cartography_item(table, cartography_extra_slot())
+    )
+    if product is .Some(stack) {
+        Option.Some(stack)
+    } else {
+        Option.None
+    }
+}
+
+/// Takes the combined map: one of each input leaves the table, the product
+/// moves to the cursor and one predicted change is recorded.
+pub fn take_cartography_result(mut table: Cartography) -> Option<Item> {
+    if !is_empty(table.window.cursor) {
+        return Option.None
+    }
+    let preview = cartography_preview(table)
+    if preview is .None {
+        return Option.None
+    }
+    let product = preview ?? empty()
+    let map = cartography_item(table, cartography_map_slot())
+    let extra = cartography_item(table, cartography_extra_slot())
+    let map_left = item_minus_one(map)
+    let extra_left = item_minus_one(extra)
+    table.window.slots.set(index_of(cartography_window_slot(cartography_map_slot())), map_left) ?? ()
+    table.window.slots.set(index_of(cartography_window_slot(cartography_extra_slot())), extra_left) ?? ()
+    table.window.cursor = product
+    predict_change(mut table.window)
+    Option.Some(product)
+}
+
+/// One stack less: an empty stack when the last unit leaves.
+fn item_minus_one(item: Item) -> Item {
+    if item.count <= 1u32 {
+        empty()
+    } else {
+        Item { id: item.id, count: item.count - 1u32 }
+    }
+}
+
+/// Applies the server snapshot to the cartography window.
+pub fn sync_cartography(mut table: Cartography, server_id: u32, slots: Vec<Item>) -> Sync {
+    apply_snapshot(mut table.window, server_id, slots)
+}

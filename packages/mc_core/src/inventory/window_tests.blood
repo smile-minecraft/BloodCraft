@@ -1,0 +1,189 @@
+namespace inventory
+
+test "a window opens with every slot empty and in sync" {
+    let window = open(WindowKind.Player, 12u32)
+    assert slot_count(window) == 36u64
+    assert filled_slots(window) == 0u64
+    assert window.state_id == 12u32
+    assert window.predicted_id == 12u32
+    assert window.pending == 0u64
+    assert window.resyncs == 0u64
+    assert is_empty(window.cursor)
+    assert in_sync(window)
+}
+
+test "a left click picks up, places, merges and swaps" {
+    let window = open(WindowKind.Player, 0u32)
+    let coal = must_stack(COAL, 10u32)
+    assert place_stack(mut window, WindowSlot(0u64), coal)
+    assert item_at(window, WindowSlot(0u64)) == coal
+    assert is_empty(window.cursor)
+    assert window.predicted_id == 1u32
+    assert click(mut window, WindowSlot(0u64), Click.Left)
+    assert window.cursor == coal
+    assert is_empty(item_at(window, WindowSlot(0u64)))
+    assert click(mut window, WindowSlot(0u64), Click.Left)
+    assert item_at(window, WindowSlot(0u64)) == coal
+    assert is_empty(window.cursor)
+    window.cursor = must_stack(COAL, 60u32)
+    assert click(mut window, WindowSlot(0u64), Click.Left)
+    assert item_at(window, WindowSlot(0u64)) == must_stack(COAL, 64u32)
+    assert window.cursor == must_stack(COAL, 6u32)
+    window.cursor = must_stack(IRON_INGOT, 5u32)
+    assert click(mut window, WindowSlot(0u64), Click.Left)
+    assert item_at(window, WindowSlot(0u64)) == must_stack(IRON_INGOT, 5u32)
+    assert window.cursor == must_stack(COAL, 64u32)
+    assert window.predicted_id == 5u32
+    assert window.pending == 5u64
+}
+
+test "a right click takes half a stack and places one item" {
+    let window = open(WindowKind.Player, 0u32)
+    window.slots.set(0u64, must_stack(COAL, 10u32)) ?? ()
+    assert click(mut window, WindowSlot(0u64), Click.Right)
+    assert window.cursor == must_stack(COAL, 5u32)
+    assert item_at(window, WindowSlot(0u64)) == must_stack(COAL, 5u32)
+    assert click(mut window, WindowSlot(1u64), Click.Right)
+    assert item_at(window, WindowSlot(1u64)) == must_stack(COAL, 1u32)
+    assert window.cursor == must_stack(COAL, 4u32)
+    assert window.predicted_id == 2u32
+    window.cursor = must_stack(IRON_INGOT, 2u32)
+    assert !click(mut window, WindowSlot(0u64), Click.Right)
+    assert item_at(window, WindowSlot(0u64)) == must_stack(COAL, 5u32)
+    assert window.predicted_id == 2u32
+}
+
+test "a click that would move nothing is refused and predicts nothing" {
+    let window = open(WindowKind.Player, 4u32)
+    assert !click(mut window, WindowSlot(0u64), Click.Left)
+    assert !click(mut window, WindowSlot(0u64), Click.Right)
+    assert !click(mut window, WindowSlot(0u64), Click.ShiftMove)
+    assert window.predicted_id == 4u32
+    assert window.pending == 0u64
+    assert in_sync(window)
+}
+
+test "a take-only slot refuses a placement but gives up its stack" {
+    let window = open(WindowKind.Crafting, 0u32)
+    window.cursor = must_stack(COAL, 10u32)
+    assert !click(mut window, WindowSlot(0u64), Click.Left)
+    assert !click(mut window, WindowSlot(0u64), Click.Right)
+    assert window.cursor == must_stack(COAL, 10u32)
+    assert window.predicted_id == 0u32
+    window.cursor = empty()
+    window.slots.set(0u64, must_stack(STICK, 4u32)) ?? ()
+    assert click(mut window, WindowSlot(0u64), Click.Left)
+    assert window.cursor == must_stack(STICK, 4u32)
+    assert is_empty(item_at(window, WindowSlot(0u64)))
+}
+
+test "a shift click moves a stack into the other section" {
+    let window = open(WindowKind.Furnace, 0u32)
+    assert place_stack(mut window, WindowSlot(0u64), must_stack(IRON_ORE, 3u32))
+    assert click(mut window, WindowSlot(0u64), Click.ShiftMove)
+    assert is_empty(item_at(window, WindowSlot(0u64)))
+    assert item_at(window, WindowSlot(3u64)) == must_stack(IRON_ORE, 3u32)
+    assert click(mut window, WindowSlot(3u64), Click.ShiftMove)
+    assert item_at(window, WindowSlot(0u64)) == must_stack(IRON_ORE, 3u32)
+    assert is_empty(item_at(window, WindowSlot(3u64)))
+}
+
+test "a shift click refuses a player section that has no room" {
+    let window = open(WindowKind.Furnace, 0u32)
+    for i in 3u64..39u64 {
+        window.slots.set(i, must_stack(COAL, 64u32)) ?? ()
+    }
+    assert item_at(window, WindowSlot(0u64)) == empty()
+    window.slots.set(0u64, must_stack(IRON_ORE, 3u32)) ?? ()
+    assert !click(mut window, WindowSlot(0u64), Click.ShiftMove)
+    assert item_at(window, WindowSlot(0u64)) == must_stack(IRON_ORE, 3u32)
+    let own = open(WindowKind.Player, 0u32)
+    assert !click(mut own, WindowSlot(0u64), Click.ShiftMove)
+}
+
+test "the number key swaps a slot with a hotbar slot and refuses itself" {
+    let window = open(WindowKind.Player, 0u32)
+    window.slots.set(0u64, must_stack(COAL, 7u32)) ?? ()
+    assert click(mut window, WindowSlot(0u64), Click.Number(HotbarSlot(0u64)))
+    assert is_empty(item_at(window, WindowSlot(0u64)))
+    assert item_at(window, WindowSlot(27u64)) == must_stack(COAL, 7u32)
+    assert window.predicted_id == 1u32
+    assert !click(mut window, WindowSlot(27u64), Click.Number(HotbarSlot(0u64)))
+    assert window.predicted_id == 1u32
+    window.cursor = must_stack(IRON_INGOT, 1u32)
+    assert click(mut window, WindowSlot(27u64), Click.Number(HotbarSlot(1u64)))
+    assert item_at(window, WindowSlot(28u64)) == must_stack(COAL, 7u32)
+    assert item_at(window, WindowSlot(27u64)) == empty()
+}
+
+test "a server snapshot confirms a matching prediction and realigns a drift" {
+    let window = open(WindowKind.Player, 5u32)
+    assert place_stack(mut window, WindowSlot(0u64), must_stack(COAL, 10u32))
+    assert window.predicted_id == 6u32
+    assert !in_sync(window)
+    let confirmed = apply_snapshot(mut window, 6u32, snapshot_with(empty_snapshot(WindowKind.Player), WindowSlot(0u64), must_stack(COAL, 10u32)))
+    assert confirmed.outcome == Outcome.Confirmed
+    assert confirmed.dropped_pending == 1u64
+    assert window.state_id == 6u32
+    assert window.pending == 0u64
+    assert window.resyncs == 0u64
+    assert in_sync(window)
+    assert click(mut window, WindowSlot(0u64), Click.Left)
+    assert click(mut window, WindowSlot(1u64), Click.Left)
+    assert window.predicted_id == 8u32
+    assert window.pending == 2u64
+    let server = snapshot_with(empty_snapshot(WindowKind.Player), WindowSlot(5u64), must_stack(WHEAT, 3u32))
+    let realigned = apply_snapshot(mut window, 44u32, server)
+    assert realigned.outcome == Outcome.Resynced
+    assert realigned.from_id == 8u32
+    assert realigned.to_id == 44u32
+    assert realigned.dropped_pending == 2u64
+    assert window.state_id == 44u32
+    assert window.predicted_id == 44u32
+    assert window.pending == 0u64
+    assert window.resyncs == 1u64
+    assert in_sync(window)
+    assert is_empty(item_at(window, WindowSlot(0u64)))
+    assert item_at(window, WindowSlot(5u64)) == must_stack(WHEAT, 3u32)
+}
+
+test "a snapshot that does not fit the window is refused and adopts nothing" {
+    let window = open(WindowKind.Player, 7u32)
+    assert place_stack(mut window, WindowSlot(0u64), must_stack(COAL, 10u32))
+    let short: Vec<Item> = []
+    for i in 0..30u64 {
+        short.push(must_stack(WHEAT, 1u32))
+    }
+    let report = apply_snapshot(mut window, 8u32, short)
+    assert report.outcome == Outcome.Refused
+    assert report.from_id == 8u32
+    assert report.dropped_pending == 0u64
+    assert window.state_id == 7u32
+    assert window.predicted_id == 8u32
+    assert window.pending == 1u64
+    assert window.resyncs == 0u64
+    assert item_at(window, WindowSlot(0u64)) == must_stack(COAL, 10u32)
+}
+
+test "a recorded change predicts one state id step of its own" {
+    let window = open(WindowKind.Player, 0u32)
+    window.slots.set(0u64, must_stack(COAL, 1u32)) ?? ()
+    assert predict_change(mut window)
+    assert window.predicted_id == 1u32
+    assert window.pending == 1u64
+    assert window.state_id == 0u32
+    assert !in_sync(window)
+}
+
+test "a slot outside the window reads as empty and is counted as nothing" {
+    let window = open(WindowKind.Player, 0u32)
+    window.slots.set(0u64, must_stack(COAL, 1u32)) ?? ()
+    window.slots.set(35u64, must_stack(WHEAT, 2u32)) ?? ()
+    assert filled_slots(window) == 2u64
+    assert is_empty(item_at(window, WindowSlot(40u64)))
+    assert !place_stack(mut window, WindowSlot(40u64), must_stack(COAL, 1u32))
+    assert !click(mut window, WindowSlot(40u64), Click.Left)
+    assert window.predicted_id == 0u32
+    assert player_item(window, PlayerSlot(0u64)) == must_stack(COAL, 1u32)
+    assert player_item(window, PlayerSlot(35u64)) == must_stack(WHEAT, 2u32)
+}

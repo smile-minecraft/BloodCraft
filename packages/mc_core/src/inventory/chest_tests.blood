@@ -1,0 +1,167 @@
+namespace inventory
+
+/// A server snapshot of `len` empty slots with `slot` set to `item`.
+fn chest_snapshot(len: u64, slot: u64, item: Item) -> Vec<Item> {
+    let slots: Vec<Item> = []
+    for i in 0..len {
+        slots.push(empty())
+    }
+    slots.set(slot, item) ?? ()
+    slots
+}
+
+test "a chest opens with its own slots empty and the server state id" {
+    let chest = open_storage(StorageBlock.Chest, ChestSize.Single, 7u32)
+    assert storage_len(chest) == 27u64
+    assert slot_count(chest.window) == 63u64
+    assert chest.window.state_id == 7u32
+    assert chest.window.predicted_id == 7u32
+    assert settled(chest)
+    assert is_empty(storage_item(chest, ContainerSlot(0u64)))
+    assert is_empty(storage_item(chest, ContainerSlot(26u64)))
+    assert is_empty(player_stack(chest, PlayerSlot(0u64)))
+}
+
+test "a deposit predicts the slot and moves the predicted state id" {
+    let chest = open_storage(StorageBlock.Chest, ChestSize.Single, 7u32)
+    let coal = must_stack(COAL, 64u32)
+    assert deposit(mut chest, ContainerSlot(3u64), coal)
+    assert storage_item(chest, ContainerSlot(3u64)) == coal
+    assert chest.window.predicted_id == 8u32
+    assert chest.window.state_id == 7u32
+    assert chest.window.pending == 1u64
+    assert !settled(chest)
+    assert is_empty(chest.window.cursor)
+}
+
+test "a snapshot matching the prediction settles the window" {
+    let chest = open_storage(StorageBlock.Chest, ChestSize.Single, 7u32)
+    let coal = must_stack(COAL, 64u32)
+    assert deposit(mut chest, ContainerSlot(3u64), coal)
+    let report = sync(mut chest, 8u32, chest_snapshot(63u64, 3u64, coal))
+    assert report.outcome == Outcome.Confirmed
+    assert report.from_id == 8u32
+    assert report.to_id == 8u32
+    assert report.dropped_pending == 1u64
+    assert settled(chest)
+    assert chest.window.resyncs == 0u64
+    assert storage_item(chest, ContainerSlot(3u64)) == coal
+}
+
+test "a mismatched snapshot realigns the storage on the server contents" {
+    let chest = open_storage(StorageBlock.Chest, ChestSize.Single, 7u32)
+    assert deposit(mut chest, ContainerSlot(3u64), must_stack(COAL, 64u32))
+    assert deposit(mut chest, ContainerSlot(4u64), must_stack(IRON_INGOT, 12u32))
+    assert chest.window.predicted_id == 9u32
+    let server = chest_snapshot(63u64, 4u64, must_stack(IRON_INGOT, 5u32))
+    let report = sync(mut chest, 21u32, server)
+    assert report.outcome == Outcome.Resynced
+    assert report.from_id == 9u32
+    assert report.to_id == 21u32
+    assert report.dropped_pending == 2u64
+    assert chest.window.state_id == 21u32
+    assert chest.window.predicted_id == 21u32
+    assert chest.window.pending == 0u64
+    assert chest.window.resyncs == 1u64
+    assert settled(chest)
+    assert is_empty(storage_item(chest, ContainerSlot(3u64)))
+    assert storage_item(chest, ContainerSlot(4u64)) == must_stack(IRON_INGOT, 5u32)
+}
+
+test "the barrel and the trapped chest share the chest geometry" {
+    let barrel = open_storage(StorageBlock.Barrel, ChestSize.Single, 1u32)
+    assert storage_len(barrel) == 27u64
+    assert slot_count(barrel.window) == 63u64
+    assert deposit(mut barrel, ContainerSlot(26u64), must_stack(WHEAT, 9u32))
+    assert storage_item(barrel, ContainerSlot(26u64)) == must_stack(WHEAT, 9u32)
+    let trapped = open_storage(StorageBlock.TrappedChest, ChestSize.Single, 1u32)
+    assert storage_len(trapped) == 27u64
+    assert kind_of(trapped.size) == WindowKind.ChestSingle
+}
+
+test "a double chest addresses 54 storage slots and 36 player slots" {
+    let chest = open_storage(StorageBlock.Chest, ChestSize.Double, 0u32)
+    assert storage_len(chest) == 54u64
+    assert slot_count(chest.window) == 90u64
+    assert deposit(mut chest, ContainerSlot(53u64), must_stack(DIAMOND, 3u32))
+    assert storage_item(chest, ContainerSlot(53u64)) == must_stack(DIAMOND, 3u32)
+    assert chest.window.pending == 1u64
+    assert container_slot(54u64) is .None
+    assert container_slot(53u64) is .Some(_)
+    let kind = kind_of(chest.size)
+    let first_player = to_player_slot(kind, WindowSlot(54u64)) ?? PlayerSlot(0u64)
+    assert player_index(first_player) == 0u64
+    assert to_player_slot(kind, WindowSlot(53u64)) is .None
+    assert container_window_slot(kind, ContainerSlot(53u64)) is .Some(_)
+    assert to_window_slot(kind, PlayerSlot(0u64)) is .Some(_)
+}
+
+test "a storage slot past the single chest section is refused" {
+    let chest = open_storage(StorageBlock.Chest, ChestSize.Single, 0u32)
+    assert !deposit(mut chest, ContainerSlot(27u64), must_stack(COAL, 1u32))
+    assert article_is_empty(chest)
+    assert chest.window.pending == 0u64
+    assert chest.window.predicted_id == 0u32
+}
+
+fn article_is_empty(chest: Chest) -> bool {
+    is_empty(storage_item(chest, ContainerSlot(27u64)))
+}
+
+test "a snapshot of the wrong length is refused and leaves the prediction alone" {
+    let chest = open_storage(StorageBlock.Chest, ChestSize.Single, 7u32)
+    let coal = must_stack(COAL, 64u32)
+    assert deposit(mut chest, ContainerSlot(3u64), coal)
+    let short: Vec<Item> = []
+    for i in 0..62u64 {
+        short.push(empty())
+    }
+    let report = sync(mut chest, 8u32, short)
+    assert report.outcome == Outcome.Refused
+    assert report.dropped_pending == 0u64
+    assert storage_item(chest, ContainerSlot(3u64)) == coal
+    assert chest.window.predicted_id == 8u32
+    assert chest.window.pending == 1u64
+    assert chest.window.resyncs == 0u64
+}
+
+test "shift-click moves a stack between the storage and the player section" {
+    let chest = open_storage(StorageBlock.Chest, ChestSize.Single, 3u32)
+    let coal = must_stack(COAL, 10u32)
+    assert deposit(mut chest, ContainerSlot(2u64), coal)
+    assert quick_move(mut chest, WindowSlot(2u64))
+    assert is_empty(storage_item(chest, ContainerSlot(2u64)))
+    assert player_stack(chest, PlayerSlot(0u64)) == coal
+    assert quick_move(mut chest, WindowSlot(27u64))
+    assert is_empty(player_stack(chest, PlayerSlot(0u64)))
+    assert storage_item(chest, ContainerSlot(0u64)) == coal
+}
+
+test "the number key swaps a storage slot with a hotbar slot" {
+    let chest = open_storage(StorageBlock.Chest, ChestSize.Single, 0u32)
+    let coal = must_stack(COAL, 4u32)
+    assert deposit(mut chest, ContainerSlot(1u64), coal)
+    assert swap_with_hotbar(mut chest, WindowSlot(1u64), HotbarSlot(0u64))
+    assert is_empty(storage_item(chest, ContainerSlot(1u64)))
+    assert player_stack(chest, PlayerSlot(27u64)) == coal
+}
+
+test "a withdrawal takes a stack into the cursor and leaves the slot empty" {
+    let chest = open_storage(StorageBlock.Chest, ChestSize.Single, 0u32)
+    let coal = must_stack(COAL, 30u32)
+    assert deposit(mut chest, ContainerSlot(5u64), coal)
+    let taken = withdraw_into_cursor(mut chest, ContainerSlot(5u64))
+    assert taken == coal
+    assert chest.window.cursor == coal
+    assert is_empty(storage_item(chest, ContainerSlot(5u64)))
+    assert chest.window.pending == 2u64
+}
+
+test "a different item on a full stack is refused" {
+    let chest = open_storage(StorageBlock.Chest, ChestSize.Single, 0u32)
+    assert deposit(mut chest, ContainerSlot(0u64), must_stack(COAL, 64u32))
+    assert !deposit(mut chest, ContainerSlot(0u64), must_stack(IRON_INGOT, 1u32))
+    assert chest.window.pending == 1u64
+    assert chest.window.predicted_id == 1u32
+    assert storage_item(chest, ContainerSlot(0u64)) == must_stack(COAL, 64u32)
+}

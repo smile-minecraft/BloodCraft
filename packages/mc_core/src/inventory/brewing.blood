@@ -1,0 +1,143 @@
+namespace inventory
+
+/// The brewing stand: three bottle slots, then the ingredient slot and the
+/// fuel slot, then the player's 36 slots. The brewing table below is this
+/// model's own, not a copy of the game's recipe data.
+pub struct BrewingStand {
+    pub window: Window
+}
+
+pub fn open_brewing(state_id: u32) -> BrewingStand {
+    BrewingStand { window: open(WindowKind.BrewingStand, state_id) }
+}
+
+pub fn brewing_ingredient_slot() -> BrewingSlot {
+    BrewingSlot(3u64)
+}
+
+pub fn brewing_fuel_slot() -> BrewingSlot {
+    BrewingSlot(4u64)
+}
+
+/// Whether a brewing slot is one of the three bottle slots.
+pub fn is_bottle_slot(slot: BrewingSlot) -> bool {
+    slot < 3u64
+}
+
+pub fn brewing_window_slot(slot: BrewingSlot) -> WindowSlot {
+    WindowSlot(slot)
+}
+
+/// The stack in one brewing slot.
+pub fn brewing_item(stand: BrewingStand, slot: BrewingSlot) -> Item {
+    item_at(stand.window, brewing_window_slot(slot))
+}
+
+/// The stack a player slot of this brewing window holds.
+pub fn brewing_player_item(stand: BrewingStand, slot: PlayerSlot) -> Item {
+    player_item(stand.window, slot)
+}
+
+/// Whether the item is a bottle this model can brew with.
+pub fn is_bottle(item: Item) -> bool {
+    item.id == POTION_AWKWARD || item.id == POTION_HEALING || item.id == POTION_SWIFTNESS
+}
+
+/// Whether the item goes into the ingredient slot.
+pub fn accepts_ingredient(item: Item) -> bool {
+    !is_empty(item)
+        && (item.id == NETHER_WART || item.id == GLOWSTONE_DUST
+            || item.id == REDSTONE || item.id == GUNPOWDER || item.id == SUGAR)
+}
+
+/// Only blaze powder burns under a brewing stand.
+pub fn accepts_brewing_fuel(item: Item) -> bool {
+    item.id == BLAZE_POWDER
+}
+
+/// What a bottle becomes with this ingredient, or None when nothing happens.
+pub fn brew_result(bottle: Item, ingredient: Item) -> Option<u32> {
+    if is_empty(bottle) || is_empty(ingredient) {
+        return Option.None
+    }
+    if bottle.id == POTION_AWKWARD && ingredient.id == SUGAR {
+        Option.Some(POTION_SWIFTNESS)
+    } else if bottle.id == POTION_AWKWARD && ingredient.id == GLOWSTONE_DUST {
+        Option.Some(POTION_HEALING)
+    } else if bottle.id == POTION_AWKWARD && ingredient.id == NETHER_WART {
+        Option.Some(POTION_AWKWARD)
+    } else if bottle.id == POTION_SWIFTNESS && ingredient.id == REDSTONE {
+        Option.Some(POTION_SWIFTNESS)
+    } else if bottle.id == POTION_SWIFTNESS && ingredient.id == GUNPOWDER {
+        Option.Some(POTION_SWIFTNESS)
+    } else {
+        Option.None
+    }
+}
+
+/// Puts a bottle into one of the three bottle slots as one predicted click.
+pub fn load_bottle(mut stand: BrewingStand, slot: BrewingSlot, item: Item) -> bool {
+    if !is_bottle_slot(slot) || !is_bottle(item) {
+        return false
+    }
+    let existing = brewing_item(stand, slot)
+    if !is_empty(existing) && existing.id != item.id {
+        return false
+    }
+    place_stack(mut stand.window, brewing_window_slot(slot), item)
+}
+
+/// Puts an ingredient into the ingredient slot as one predicted click.
+pub fn load_ingredient(mut stand: BrewingStand, item: Item) -> bool {
+    if !accepts_ingredient(item) {
+        return false
+    }
+    let existing = brewing_item(stand, brewing_ingredient_slot())
+    if !is_empty(existing) && existing.id != item.id {
+        return false
+    }
+    place_stack(mut stand.window, brewing_window_slot(brewing_ingredient_slot()), item)
+}
+
+/// Puts blaze powder into the fuel slot as one predicted click.
+pub fn load_brewing_fuel(mut stand: BrewingStand, item: Item) -> bool {
+    if !accepts_brewing_fuel(item) {
+        return false
+    }
+    place_stack(mut stand.window, brewing_window_slot(brewing_fuel_slot()), item)
+}
+
+/// Takes a bottle back into the cursor.
+pub fn take_bottle(mut stand: BrewingStand, slot: BrewingSlot) -> Item {
+    if !is_bottle_slot(slot) {
+        return empty()
+    }
+    let taken = brewing_item(stand, slot)
+    stand.window.cursor = empty()
+    if click(mut stand.window, brewing_window_slot(slot), Click.Left) {
+        taken
+    } else {
+        empty()
+    }
+}
+
+/// What a bottle slot will become with the ingredient that is loaded, read
+/// without touching the window state.
+pub fn brew_preview(stand: BrewingStand, slot: BrewingSlot) -> Option<Item> {
+    if !is_bottle_slot(slot) {
+        return Option.None
+    }
+    let bottle = brewing_item(stand, slot)
+    let ingredient = brewing_item(stand, brewing_ingredient_slot())
+    let product = brew_result(bottle, ingredient)
+    if product is .Some(id) {
+        Option.Some(Item { id: id, count: bottle.count })
+    } else {
+        Option.None
+    }
+}
+
+/// Applies the server snapshot to the brewing window.
+pub fn sync_brewing(mut stand: BrewingStand, server_id: u32, slots: Vec<Item>) -> Sync {
+    apply_snapshot(mut stand.window, server_id, slots)
+}

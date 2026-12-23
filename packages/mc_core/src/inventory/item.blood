@@ -1,0 +1,174 @@
+namespace inventory
+
+/// The largest stack any slot holds.
+pub const MAX_STACK: u32 = 64u32
+
+/// The id that marks an empty slot. A real item id starts at 101 below.
+pub const EMPTY_ID: u32 = 0u32
+
+/// A stack of one item kind, as the inventory model carries it.
+/// Packet encoding is not part of this module: the model only needs an id and
+/// a count, so nothing here knows a wire format.
+@derive(Copy, Eq)
+pub struct Item {
+    pub id: u32
+    pub count: u32
+}
+
+/// Item ids this module's container rules care about. The numbers are this
+/// model's own registry; a later protocol layer maps them to network ids.
+pub const IRON_ORE: u32 = 101u32
+pub const IRON_INGOT: u32 = 102u32
+pub const GOLD_ORE: u32 = 103u32
+pub const GOLD_INGOT: u32 = 104u32
+pub const DIAMOND: u32 = 105u32
+pub const COAL: u32 = 201u32
+pub const CHARCOAL: u32 = 202u32
+pub const OAK_LOG: u32 = 301u32
+pub const OAK_PLANKS: u32 = 302u32
+pub const STICK: u32 = 303u32
+pub const RAW_BEEF: u32 = 401u32
+pub const COOKED_BEEF: u32 = 402u32
+pub const BREAD: u32 = 403u32
+pub const WHEAT: u32 = 404u32
+pub const SUGAR: u32 = 405u32
+pub const BLAZE_POWDER: u32 = 501u32
+pub const NETHER_WART: u32 = 502u32
+pub const POTION_AWKWARD: u32 = 503u32
+pub const POTION_HEALING: u32 = 504u32
+pub const POTION_SWIFTNESS: u32 = 505u32
+pub const GUNPOWDER: u32 = 506u32
+pub const GLOWSTONE_DUST: u32 = 507u32
+pub const REDSTONE: u32 = 508u32
+pub const BOOK: u32 = 601u32
+pub const PAPER: u32 = 602u32
+pub const MAP: u32 = 603u32
+pub const FILLED_MAP: u32 = 604u32
+pub const COMPASS: u32 = 605u32
+pub const EMERALD: u32 = 701u32
+pub const LAPIS_LAZULI: u32 = 702u32
+
+/// An empty slot.
+pub fn empty() -> Item {
+    Item { id: EMPTY_ID, count: 0u32 }
+}
+
+/// One stack of an item id, refused when the count is out of range.
+pub fn stack(id: u32, count: u32) -> Option<Item> {
+    if id == EMPTY_ID || count == 0u32 || count > MAX_STACK {
+        Option.None
+    } else {
+        Option.Some(Item { id: id, count: count })
+    }
+}
+
+/// One stack of an item id, trapping on a count no slot can hold.
+pub fn must_stack(id: u32, count: u32) -> Item {
+    Item { id: id, count: count }
+}
+
+pub fn is_empty(item: Item) -> bool {
+    item.id == EMPTY_ID || item.count == 0u32
+}
+
+/// Two stacks hold the same item kind (two empty stacks match too).
+pub fn same_kind(a: Item, b: Item) -> bool {
+    a.id == b.id
+}
+
+/// How many of incoming fit on top of existing without exceeding MAX_STACK.
+pub fn room(existing: Item, incoming: Item) -> u32 {
+    if is_empty(incoming) {
+        0u32
+    } else if is_empty(existing) {
+        MAX_STACK
+    } else if existing.id != incoming.id {
+        0u32
+    } else if existing.count >= MAX_STACK {
+        0u32
+    } else {
+        MAX_STACK - existing.count
+    }
+}
+
+/// The stack left after moving as much as room allows; the moved part is
+/// reported separately so a caller never has to redo the arithmetic.
+pub fn move_into(existing: Item, incoming: Item) -> (Item, Item) {
+    let fits = room(existing, incoming)
+    let moved = if incoming.count < fits { incoming.count } else { fits }
+    let left = incoming.count - moved
+    let target = if moved == 0u32 {
+        existing
+    } else if is_empty(existing) {
+        Item { id: incoming.id, count: moved }
+    } else {
+        Item { id: existing.id, count: existing.count + moved }
+    }
+    let rest = if left == 0u32 {
+        empty()
+    } else {
+        Item { id: incoming.id, count: left }
+    }
+    (target, rest)
+}
+
+/// Half of a stack, rounded up, as a right-click picks it up.
+pub fn half(item: Item) -> u32 {
+    if is_empty(item) {
+        0u32
+    } else if item.count <= 1u32 {
+        item.count
+    } else {
+        (item.count + 1u32) / 2u32
+    }
+}
+
+/// Splits n out of a stack: (taken, rest).
+pub fn split(item: Item, n: u32) -> (Item, Item) {
+    let take = if n > item.count { item.count } else { n }
+    if is_empty(item) || take == 0u32 {
+        (empty(), item)
+    } else {
+        (Item { id: item.id, count: take }, Item { id: item.id, count: item.count - take })
+    }
+}
+
+/// Whether an item id is an ore a blast furnace accepts.
+pub fn is_ore(id: u32) -> bool {
+    id == IRON_ORE || id == GOLD_ORE || id == DIAMOND
+}
+
+/// Whether an item id is food a smoker accepts.
+pub fn is_food(id: u32) -> bool {
+    id == RAW_BEEF || id == COOKED_BEEF || id == BREAD || id == WHEAT
+}
+
+/// Ticks of burn one item of this id gives as furnace fuel.
+pub fn fuel_ticks(id: u32) -> u32 {
+    if id == COAL || id == CHARCOAL {
+        1600u32
+    } else if id == BLAZE_POWDER {
+        2400u32
+    } else if id == OAK_LOG || id == OAK_PLANKS {
+        300u32
+    } else if id == STICK {
+        100u32
+    } else {
+        0u32
+    }
+}
+
+/// The item one ore or food turns into, or None when it does not smelt.
+pub fn smelt_result(id: u32) -> Option<u32> {
+    if id == IRON_ORE {
+        Option.Some(IRON_INGOT)
+    } else if id == GOLD_ORE {
+        Option.Some(GOLD_INGOT)
+    } else if id == RAW_BEEF {
+        Option.Some(COOKED_BEEF)
+    } else if id == OAK_LOG {
+        Option.Some(CHARCOAL)
+    } else {
+        Option.None
+    }
+}

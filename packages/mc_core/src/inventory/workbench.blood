@@ -1,0 +1,248 @@
+namespace inventory
+
+/// The crafting table: the 3x3 grid placed by hand plus the recipe book.
+///
+/// The grid sits at window slots 1..9 with the result at 0, so the player
+/// section starts at 10. Recipes are matched as ingredient multisets (the
+/// model carries no shaped layout), and every ingredient id appears once in a
+/// recipe.
+pub struct Recipe {
+    pub id: u32
+    pub product: Item
+    pub ingredients: Vec<Item>
+}
+
+/// One recipe: its book id, the stack it produces and the stacks it eats.
+pub fn recipe(id: u32, product: Item, move ingredients: Vec<Item>) -> Recipe {
+    Recipe { id: id, product: product, ingredients: ingredients }
+}
+
+/// The recipes a player knows. Only the ids and stacks matter to the model.
+pub struct RecipeBook {
+    pub recipes: Vec<Recipe>
+}
+
+pub fn book(move recipes: Vec<Recipe>) -> RecipeBook {
+    RecipeBook { recipes: recipes }
+}
+
+/// The index in the book of a recipe id, or None when the id is unknown.
+pub fn find_recipe(book: RecipeBook, id: u32) -> Option<u64> {
+    let found: Option<u64> = Option.None
+    for i in 0..book.recipes.len() {
+        if book.recipes[i].id == id {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// A crafting table window: the grid, the result and the player section.
+pub struct Workbench {
+    pub window: Window
+}
+
+pub fn open_workbench(state_id: u32) -> Workbench {
+    Workbench { window: open(WindowKind.Crafting, state_id) }
+}
+
+/// The window slot behind a crafting grid slot.
+pub fn grid_window_slot(slot: CraftingSlot) -> WindowSlot {
+    WindowSlot(slot + 1u64)
+}
+
+/// The stack a grid slot holds.
+pub fn grid_item(workbench: Workbench, slot: CraftingSlot) -> Item {
+    item_at(workbench.window, grid_window_slot(slot))
+}
+
+/// The stack the result slot shows.
+pub fn result_item(workbench: Workbench) -> Item {
+    item_at(workbench.window, WindowSlot(0u64))
+}
+
+/// The stack a player slot of this crafting window holds.
+pub fn inventory_item(workbench: Workbench, slot: PlayerSlot) -> Item {
+    player_item(workbench.window, slot)
+}
+
+/// Places a stack on the grid by hand as one predicted click. Refuses an empty
+/// stack and a grid slot that already holds another item or no longer fits it.
+pub fn place_in_grid(mut workbench: Workbench, slot: CraftingSlot, item: Item) -> bool {
+    if is_empty(item) {
+        return false
+    }
+    let existing = grid_item(workbench, slot)
+    if !is_empty(existing) && (existing.id != item.id || room(existing, item) == 0u32) {
+        return false
+    }
+    place_stack(mut workbench.window, grid_window_slot(slot), item)
+}
+
+/// Takes one grid stack back into the cursor.
+pub fn take_from_grid(mut workbench: Workbench, slot: CraftingSlot) -> Item {
+    workbench.window.cursor = empty()
+    let taken = grid_item(workbench, slot)
+    if click(mut workbench.window, grid_window_slot(slot), Click.Left) {
+        taken
+    } else {
+        empty()
+    }
+}
+
+/// Whether a recipe lists this item id at all.
+fn uses(recipe: Recipe, id: u32) -> bool {
+    let found = false
+    for i in 0..recipe.ingredients.len() {
+        if recipe.ingredients[i].id == id {
+            found = true
+        }
+    }
+    found
+}
+
+/// Whether the grid holds every ingredient the recipe needs, unjudged about
+/// anything else on the grid.
+fn grid_supplies(workbench: Workbench, recipe: Recipe) -> bool {
+    let ok = true
+    for i in 0..recipe.ingredients.len() {
+        let ingredient = recipe.ingredients[i]
+        if count_item(workbench.window, 1u64, 10u64, ingredient.id) < ingredient.count {
+            ok = false
+        }
+    }
+    ok
+}
+
+/// Whether the grid holds exactly what the recipe needs and nothing else.
+pub fn grid_matches(workbench: Workbench, recipe: Recipe) -> bool {
+    let matched = grid_supplies(workbench, recipe)
+    for i in 0..recipe.ingredients.len() {
+        let ingredient = recipe.ingredients[i]
+        if count_item(workbench.window, 1u64, 10u64, ingredient.id) != ingredient.count {
+            matched = false
+        }
+    }
+    for slot in 1u64..10u64 {
+        let stack = workbench.window.slots[slot]
+        if !is_empty(stack) && !uses(recipe, stack.id) {
+            matched = false
+        }
+    }
+    matched
+}
+
+/// The book index of the recipe the hand-placed grid matches, or None.
+pub fn matched_recipe(workbench: Workbench, book: RecipeBook) -> Option<u64> {
+    let found: Option<u64> = Option.None
+    for i in 0..book.recipes.len() {
+        if found is .None && grid_matches(workbench, book.recipes[i]) {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// The book id of the recipe the hand-placed grid matches, or None.
+pub fn grid_recipe(workbench: Workbench, book: RecipeBook) -> Option<u32> {
+    let index = matched_recipe(workbench, book)
+    if index is .Some(i) {
+        Option.Some(book.recipes[i].id)
+    } else {
+        Option.None
+    }
+}
+
+/// Takes the result the grid matches: the ingredients leave the grid, the
+/// product moves to the cursor and one predicted change is recorded. Refuses
+/// an unmatched grid, an unknown recipe and a cursor that still holds a stack.
+pub fn take_craft_result(mut workbench: Workbench, book: RecipeBook) -> Option<Item> {
+    if !is_empty(workbench.window.cursor) {
+        return Option.None
+    }
+    let index = matched_recipe(workbench, book)
+    if index is .None {
+        return Option.None
+    }
+    let recipe = book.recipes[index ?? 0u64]
+    for i in 0..recipe.ingredients.len() {
+        let ingredient = recipe.ingredients[i]
+        let eaten = consume_item(mut workbench.window, 1u64, 10u64, ingredient.id, ingredient.count)
+        if eaten != ingredient.count {
+            return Option.None
+        }
+    }
+    workbench.window.cursor = recipe.product
+    predict_change(mut workbench.window)
+    Option.Some(recipe.product)
+}
+
+/// Whether the player section holds everything a recipe needs.
+pub fn inventory_supplies(workbench: Workbench, recipe: Recipe) -> bool {
+    let base = player_base(WindowKind.Crafting)
+    let total = total_len(WindowKind.Crafting)
+    let ok = true
+    for i in 0..recipe.ingredients.len() {
+        let ingredient = recipe.ingredients[i]
+        if count_item(workbench.window, base, total, ingredient.id) < ingredient.count {
+            ok = false
+        }
+    }
+    ok
+}
+
+/// The ids of the recipes the player section can supply right now.
+pub fn craftable_ids(workbench: Workbench, book: RecipeBook) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for i in 0..book.recipes.len() {
+        let candidate = book.recipes[i]
+        if inventory_supplies(workbench, candidate) {
+            ids.push(candidate.id)
+        }
+    }
+    ids
+}
+
+/// Crafts one recipe out of the recipe book: the ingredients leave the player
+/// section, the product lands on the cursor and one predicted change is
+/// recorded, exactly as the single click on the recipe slot would do.
+pub fn craft_from_book(mut workbench: Workbench, book: RecipeBook, id: u32) -> Option<Item> {
+    if !is_empty(workbench.window.cursor) {
+        return Option.None
+    }
+    let index = find_recipe(book, id)
+    if index is .None {
+        return Option.None
+    }
+    let recipe = book.recipes[index ?? 0u64]
+    if !inventory_supplies(workbench, recipe) {
+        return Option.None
+    }
+    let base = player_base(WindowKind.Crafting)
+    let total = total_len(WindowKind.Crafting)
+    for i in 0..recipe.ingredients.len() {
+        let ingredient = recipe.ingredients[i]
+        let eaten = consume_item(mut workbench.window, base, total, ingredient.id, ingredient.count)
+        if eaten != ingredient.count {
+            return Option.None
+        }
+    }
+    workbench.window.cursor = recipe.product
+    predict_change(mut workbench.window)
+    Option.Some(recipe.product)
+}
+
+/// Puts a stack into a player slot as one predicted click, the way the client
+/// moves a stack into its own inventory while the table is open.
+pub fn put_in_inventory(mut workbench: Workbench, slot: PlayerSlot, item: Item) -> bool {
+    let index = to_window_slot(WindowKind.Crafting, slot)
+    if index is .None {
+        return false
+    }
+    place_stack(mut workbench.window, index ?? WindowSlot(0u64), item)
+}
+
+/// Applies the server snapshot to the crafting window.
+pub fn sync_workbench(mut workbench: Workbench, server_id: u32, slots: Vec<Item>) -> Sync {
+    apply_snapshot(mut workbench.window, server_id, slots)
+}

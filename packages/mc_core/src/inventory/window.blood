@@ -1,0 +1,365 @@
+namespace inventory
+
+/// What one click asks the window to do. The cursor, the stack the client
+/// carries between slots, lives on the window itself.
+@derive(Copy, Eq)
+pub enum Click {
+    Left
+    Right
+    ShiftMove
+    Number(HotbarSlot)
+}
+
+/// How a server snapshot met the local prediction.
+@derive(Copy, Eq)
+pub enum Outcome {
+    /// The snapshot carried the state id the client predicted.
+    Confirmed
+    /// The snapshot carried a different id: the client adopted it whole.
+    Resynced
+    /// The snapshot could not describe this window, so nothing was adopted.
+    Refused
+}
+
+/// The report of one reconciliation.
+@derive(Copy, Eq)
+pub struct Sync {
+    pub outcome: Outcome
+    pub from_id: u32
+    pub to_id: u32
+    pub dropped_pending: u64
+}
+
+/// One open container window: the local prediction plus the server's state id.
+///
+/// `state_id` is the id the client last adopted from the server; `predicted_id`
+/// is where the client believes the server is after the clicks it has sent but
+/// not yet seen confirmed (`pending`). A snapshot whose id equals the
+/// prediction confirms it; any other id means the prediction drifted and the
+/// server snapshot replaces the local view.
+pub struct Window {
+    pub kind: WindowKind
+    pub state_id: u32
+    pub predicted_id: u32
+    pub slots: Vec<Item>
+    pub cursor: Item
+    pub pending: u64
+    pub resyncs: u64
+}
+
+/// Opens a window with every slot empty and the server's opening state id.
+pub fn open(kind: WindowKind, state_id: u32) -> Window {
+    let slots: Vec<Item> = []
+    for i in 0..total_len(kind) {
+        slots.push(empty())
+    }
+    Window {
+        kind: kind
+        state_id: state_id
+        predicted_id: state_id
+        slots: slots
+        cursor: empty()
+        pending: 0u64
+        resyncs: 0u64
+    }
+}
+
+/// How many slots this window has.
+pub fn slot_count(window: Window) -> u64 {
+    window.slots.len()
+}
+
+/// The stack in a slot; an empty stack when the window has no such slot.
+pub fn item_at(window: Window, slot: WindowSlot) -> Item {
+    let i = index_of(slot)
+    if i < window.slots.len() {
+        window.slots[i]
+    } else {
+        empty()
+    }
+}
+
+/// The stack in a player slot of this window.
+pub fn player_item(window: Window, slot: PlayerSlot) -> Item {
+    let index = to_window_slot(window.kind, slot)
+    if index is .Some(slot_index) {
+        item_at(window, slot_index)
+    } else {
+        empty()
+    }
+}
+
+/// Whether a click may put an item into this slot. A result slot is take-only
+/// in every window that has one, so the prediction refuses what the server
+/// would refuse instead of inventing an item that never appears.
+pub fn accepts_place(kind: WindowKind, slot: WindowSlot) -> bool {
+    let i = index_of(slot)
+    match kind {
+        .Player => true
+        .ChestSingle => true
+        .ChestDouble => true
+        .Crafting => i != 0u64
+        .Furnace => i != 2u64
+        .BrewingStand => true
+        .Anvil => i != 2u64
+        .Enchanting => true
+        .Cartography => i != 2u64
+        .Villager => i != 2u64
+    }
+}
+
+/// The first slot in the range that can take `incoming`, merging into a stack
+/// of the same item first. Returns the slot the shift-move lands on.
+fn shift_target(window: Window, from: u64, to: u64, incoming: Item) -> Option<u64> {
+    let i = from
+    while i < to {
+        if accepts_place(window.kind, WindowSlot(i)) {
+            let existing = window.slots[i]
+            if room(existing, incoming) > 0u32 {
+                return Option.Some(i)
+            }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+/// Moves the whole stack of slot `i` into the other section of the window,
+/// merging where it can. Reports whether anything moved.
+fn shift_move(mut window: Window, i: u64) -> bool {
+    let existing = window.slots[i]
+    if is_empty(existing) {
+        return false
+    }
+    let base = player_base(window.kind)
+    let total = total_len(window.kind)
+    let (from, to) = if i < base {
+        (base, total)
+    } else if base == 0u64 {
+        return false
+    } else {
+        (0u64, base)
+    }
+    if shift_target(window, from, to, existing) is .Some(target) {
+        let merged = move_into(window.slots[target], existing)
+        window.slots.set(target, merged.0) ?? ()
+        window.slots.set(i, merged.1) ?? ()
+        true
+    } else {
+        false
+    }
+}
+
+/// Applies one click as a local prediction. The predicted state id moves one
+/// ahead, the slots change the way the server will change them, and the click
+/// waits for confirmation. Returns false when the window's rules refuse the
+/// click; the prediction is then left untouched.
+pub fn click(mut window: Window, slot: WindowSlot, how: Click) -> bool {
+    let i = index_of(slot)
+    if i >= window.slots.len() {
+        return false
+    }
+    let existing = window.slots[i]
+    let cursor = window.cursor
+    let placed = match how {
+        .Left => left_click(mut window, i, existing, cursor)
+        .Right => right_click(mut window, i, existing, cursor)
+        .ShiftMove => shift_move(mut window, i)
+        .Number(hotbar) => number_click(mut window, i, existing, hotbar)
+    }
+    if !placed {
+        return false
+    }
+    window.predicted_id += 1u32
+    window.pending += 1u64
+    true
+}
+
+fn left_click(mut window: Window, i: u64, existing: Item, cursor: Item) -> bool {
+    if is_empty(cursor) {
+        if is_empty(existing) {
+            return false
+        }
+        window.cursor = existing
+        window.slots.set(i, empty()) ?? ()
+    } else if is_empty(existing) {
+        if !accepts_place(window.kind, WindowSlot(i)) {
+            return false
+        }
+        window.slots.set(i, cursor) ?? ()
+        window.cursor = empty()
+    } else if existing.id == cursor.id && existing.count < MAX_STACK {
+        let merged = move_into(existing, cursor)
+        window.slots.set(i, merged.0) ?? ()
+        window.cursor = merged.1
+    } else {
+        if !accepts_place(window.kind, WindowSlot(i)) {
+            return false
+        }
+        window.slots.set(i, cursor) ?? ()
+        window.cursor = existing
+    }
+    true
+}
+
+fn right_click(mut window: Window, i: u64, existing: Item, cursor: Item) -> bool {
+    if is_empty(cursor) {
+        if is_empty(existing) {
+            return false
+        }
+        let parts = split(existing, half(existing))
+        window.cursor = parts.0
+        window.slots.set(i, parts.1) ?? ()
+    } else {
+        if !accepts_place(window.kind, WindowSlot(i)) {
+            return false
+        }
+        if is_empty(existing) {
+            window.slots.set(i, Item { id: cursor.id, count: 1u32 }) ?? ()
+        } else if existing.id == cursor.id && existing.count < MAX_STACK {
+            window.slots.set(i, Item { id: existing.id, count: existing.count + 1u32 }) ?? ()
+        } else {
+            return false
+        }
+        window.cursor = if cursor.count <= 1u32 {
+            empty()
+        } else {
+            Item { id: cursor.id, count: cursor.count - 1u32 }
+        }
+    }
+    true
+}
+
+fn number_click(mut window: Window, i: u64, existing: Item, hotbar: HotbarSlot) -> bool {
+    let target = index_of(hotbar_window_slot(window.kind, hotbar))
+    if target == i || target >= window.slots.len() {
+        return false
+    }
+    let other = window.slots[target]
+    if !is_empty(other) && !accepts_place(window.kind, WindowSlot(i)) {
+        return false
+    }
+    window.slots.set(target, existing) ?? ()
+    window.slots.set(i, other) ?? ()
+    true
+}
+
+/// Applies one server snapshot. The snapshot is authoritative:
+///   - its state id equals the prediction: confirmed, contents adopted;
+///   - its state id is anything else: the prediction drifted, so the local
+///     view is replaced by the snapshot and the ids are realigned on it;
+///   - its length is not this window's: refused, the window keeps its state.
+/// The pending clicks are dropped in both adopted cases: the snapshot already
+/// carries their effect, or the server never applied them.
+pub fn apply_snapshot(mut window: Window, server_id: u32, slots: Vec<Item>) -> Sync {
+    let from_id = window.predicted_id
+    if slots.len() != total_len(window.kind) {
+        return Sync {
+            outcome: Outcome.Refused
+            from_id: from_id
+            to_id: server_id
+            dropped_pending: 0u64
+        }
+    }
+    let confirmed = server_id == from_id
+    let dropped = window.pending
+    window.slots = slots.clone()
+    window.state_id = server_id
+    window.predicted_id = server_id
+    window.pending = 0u64
+    if confirmed {
+        Sync { outcome: Outcome.Confirmed, from_id: from_id, to_id: server_id, dropped_pending: dropped }
+    } else {
+        window.resyncs += 1u64
+        Sync { outcome: Outcome.Resynced, from_id: from_id, to_id: server_id, dropped_pending: dropped }
+    }
+}
+
+/// How much of one item id a slot range holds, from inclusive, to exclusive.
+pub fn count_item(window: Window, from: u64, to: u64, id: u32) -> u32 {
+    let n = 0u32
+    for i in from..to {
+        let stack = window.slots[i]
+        if !is_empty(stack) && stack.id == id {
+            n += stack.count
+        }
+    }
+    n
+}
+
+/// Removes `count` of one item id from a slot range, first slot first, and
+/// reports how much it actually took. The caller records the predicted change
+/// once for the whole operation, the way the server counts one state id step
+/// for one click.
+pub fn consume_item(mut window: Window, from: u64, to: u64, id: u32, count: u32) -> u32 {
+    let left = count
+    for i in from..to {
+        if left > 0u32 {
+            let stack = window.slots[i]
+            if !is_empty(stack) && stack.id == id {
+                let taken = if stack.count < left { stack.count } else { left }
+                let rest = stack.count - taken
+                let replacement = if rest == 0u32 { empty() } else { Item { id: id, count: rest } }
+                window.slots.set(i, replacement) ?? ()
+                left -= taken
+            }
+        }
+    }
+    count - left
+}
+
+/// A snapshot of this window's length with every slot empty: the shape the
+/// server sends when it clears a window.
+pub fn empty_snapshot(kind: WindowKind) -> Vec<Item> {
+    let slots: Vec<Item> = []
+    for i in 0..total_len(kind) {
+        slots.push(empty())
+    }
+    slots
+}
+
+/// The same snapshot with one slot filled, for building a server answer.
+pub fn snapshot_with(move slots: Vec<Item>, slot: WindowSlot, item: Item) -> Vec<Item> {
+    slots.set(index_of(slot), item) ?? ()
+    slots
+}
+
+/// Puts a whole stack into one slot as a single predicted left click: the
+/// stack goes on the cursor and the click moves as much as the slot takes,
+/// leaving any remainder on the cursor. Refuses an empty stack and a slot the
+/// window's rules refuse to be filled.
+pub fn place_stack(mut window: Window, slot: WindowSlot, item: Item) -> bool {
+    if is_empty(item) {
+        return false
+    }
+    window.cursor = item
+    click(mut window, slot, Click.Left)
+}
+
+/// Records one client-initiated change that the caller applied to the slots
+/// itself: the predicted state id moves one ahead and the change waits for
+/// the server's answer, exactly as a click's prediction does. Every mutating
+/// operation this module offers calls it exactly once per change the server
+/// will see as one state id step.
+pub fn predict_change(mut window: Window) -> bool {
+    window.predicted_id += 1u32
+    window.pending += 1u64
+    true
+}
+
+/// Whether the local view is the server's view again: the ids agree and no
+/// click is still waiting for an answer.
+pub fn in_sync(window: Window) -> bool {
+    window.state_id == window.predicted_id && window.pending == 0u64
+}
+
+/// How many slots hold something.
+pub fn filled_slots(window: Window) -> u64 {
+    let n = 0u64
+    for i in 0..window.slots.len() {
+        if !is_empty(window.slots[i]) {
+            n += 1u64
+        }
+    }
+    n
+}

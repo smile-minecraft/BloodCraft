@@ -1,0 +1,119 @@
+namespace inventory
+
+/// The anvil: two input slots and the result the server would offer. Repair is
+/// modelled as one level per unit of material; renaming and its own cost table
+/// are not part of this model.
+pub struct Anvil {
+    pub window: Window
+}
+
+/// What the anvil shows as its result and what it charges for it.
+@derive(Copy, Eq)
+pub struct AnvilResult {
+    pub product: Item
+    pub cost: u32
+}
+
+pub fn open_anvil(state_id: u32) -> Anvil {
+    Anvil { window: open(WindowKind.Anvil, state_id) }
+}
+
+pub fn anvil_left_slot() -> AnvilSlot {
+    AnvilSlot(0u64)
+}
+
+pub fn anvil_right_slot() -> AnvilSlot {
+    AnvilSlot(1u64)
+}
+
+pub fn anvil_result_slot() -> AnvilSlot {
+    AnvilSlot(2u64)
+}
+
+pub fn anvil_window_slot(slot: AnvilSlot) -> WindowSlot {
+    WindowSlot(slot)
+}
+
+/// The stack in one anvil slot.
+pub fn anvil_item(anvil: Anvil, slot: AnvilSlot) -> Item {
+    item_at(anvil.window, anvil_window_slot(slot))
+}
+
+/// The stack a player slot of this anvil window holds.
+pub fn anvil_player_item(anvil: Anvil, slot: PlayerSlot) -> Item {
+    player_item(anvil.window, slot)
+}
+
+/// Puts a stack into the left input as one predicted click.
+pub fn place_anvil_left(mut anvil: Anvil, item: Item) -> bool {
+    if is_empty(item) {
+        return false
+    }
+    let existing = anvil_item(anvil, anvil_left_slot())
+    if !is_empty(existing) && existing.id != item.id {
+        return false
+    }
+    place_stack(mut anvil.window, anvil_window_slot(anvil_left_slot()), item)
+}
+
+/// Puts the material stack into the right input as one predicted click.
+pub fn place_anvil_right(mut anvil: Anvil, item: Item) -> bool {
+    if is_empty(item) {
+        return false
+    }
+    let existing = anvil_item(anvil, anvil_right_slot())
+    if !is_empty(existing) && existing.id != item.id {
+        return false
+    }
+    place_stack(mut anvil.window, anvil_window_slot(anvil_right_slot()), item)
+}
+
+/// What the two inputs repair into, and for how many levels. Two stacks of the
+/// same item combine; one level is charged per unit of material.
+pub fn combine(target: Item, material: Item) -> Option<AnvilResult> {
+    if is_empty(target) || is_empty(material) || target.id != material.id {
+        return Option.None
+    }
+    Option.Some(AnvilResult {
+        product: Item { id: target.id, count: 1u32 }
+        cost: material.count
+    })
+}
+
+/// What the anvil will offer, read from the two inputs without touching the
+/// window state.
+pub fn anvil_preview(anvil: Anvil) -> Option<AnvilResult> {
+    let result = combine(anvil_item(anvil, anvil_left_slot()), anvil_item(anvil, anvil_right_slot()))
+    if result is .Some(offer) {
+        Option.Some(offer)
+    } else {
+        Option.None
+    }
+}
+
+/// Takes the repaired stack: the material leaves the right input, the product
+/// moves to the cursor and one predicted change is recorded. Refuses an empty
+/// offer, a cursor that still holds a stack and a level cost the player cannot
+/// pay.
+pub fn take_anvil_result(mut anvil: Anvil, player_levels: u32) -> Option<AnvilResult> {
+    if !is_empty(anvil.window.cursor) {
+        return Option.None
+    }
+    let preview = anvil_preview(anvil)
+    if preview is .None {
+        return Option.None
+    }
+    let offer = preview ?? AnvilResult { product: empty(), cost: 0u32 }
+    if offer.cost > player_levels {
+        return Option.None
+    }
+    anvil.window.slots.set(index_of(anvil_window_slot(anvil_right_slot())), empty()) ?? ()
+    anvil.window.cursor = offer.product
+    predict_change(mut anvil.window)
+    Option.Some(offer)
+}
+
+/// Applies the server snapshot to the anvil window.
+pub fn sync_anvil(mut anvil: Anvil, server_id: u32, slots: Vec<Item>) -> Sync {
+    apply_snapshot(mut anvil.window, server_id, slots)
+}

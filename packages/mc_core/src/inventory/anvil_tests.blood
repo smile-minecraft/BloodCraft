@@ -1,0 +1,85 @@
+namespace inventory
+
+fn anvil_snapshot(item: Item, slot: WindowSlot) -> Vec<Item> {
+    let base = empty_snapshot(WindowKind.Anvil)
+    snapshot_with(move base, slot, item)
+}
+
+test "an anvil window holds two inputs, the result and the player section" {
+    let anvil = open_anvil(5u32)
+    assert slot_count(anvil.window) == 39u64
+    assert player_base(WindowKind.Anvil) == 3u64
+    assert anvil_window_slot(anvil_left_slot()) == WindowSlot(0u64)
+    assert anvil_window_slot(anvil_right_slot()) == WindowSlot(1u64)
+    assert anvil_window_slot(anvil_result_slot()) == WindowSlot(2u64)
+    assert !accepts_place(WindowKind.Anvil, WindowSlot(2u64))
+    assert anvil_slot(3u64) is .None
+    assert in_sync(anvil.window)
+}
+
+test "two stacks of one item combine and the material sets the cost" {
+    let anvil = open_anvil(0u32)
+    assert place_anvil_left(mut anvil, must_stack(DIAMOND, 1u32))
+    assert place_anvil_right(mut anvil, must_stack(DIAMOND, 3u32))
+    let offer = anvil_preview(anvil) ?? AnvilResult { product: empty(), cost: 0u32 }
+    assert offer.product == must_stack(DIAMOND, 1u32)
+    assert offer.cost == 3u32
+    assert anvil.window.predicted_id == 2u32
+}
+
+test "the anvil offers nothing for two different items" {
+    let anvil = open_anvil(0u32)
+    assert place_anvil_left(mut anvil, must_stack(DIAMOND, 1u32))
+    assert place_anvil_right(mut anvil, must_stack(IRON_INGOT, 1u32))
+    assert anvil_preview(anvil) is .None
+    assert take_anvil_result(mut anvil, 9u32) is .None
+    assert !place_anvil_left(mut anvil, must_stack(IRON_INGOT, 1u32))
+    assert !place_anvil_left(mut anvil, empty())
+    assert anvil.window.predicted_id == 2u32
+    assert anvil_item(anvil, anvil_left_slot()) == must_stack(DIAMOND, 1u32)
+}
+
+test "taking the result needs the levels the offer costs" {
+    let anvil = open_anvil(3u32)
+    assert place_anvil_left(mut anvil, must_stack(DIAMOND, 1u32))
+    assert place_anvil_right(mut anvil, must_stack(DIAMOND, 4u32))
+    assert take_anvil_result(mut anvil, 3u32) is .None
+    assert anvil.window.predicted_id == 5u32
+    assert is_empty(anvil.window.cursor)
+    let taken = take_anvil_result(mut anvil, 4u32) ?? AnvilResult { product: empty(), cost: 0u32 }
+    assert taken.product == must_stack(DIAMOND, 1u32)
+    assert anvil.window.cursor == must_stack(DIAMOND, 1u32)
+    assert is_empty(anvil_item(anvil, anvil_right_slot()))
+    assert anvil.window.predicted_id == 6u32
+    assert take_anvil_result(mut anvil, 9u32) is .None
+}
+
+test "a mismatched anvil snapshot realigns both inputs on the server" {
+    let anvil = open_anvil(8u32)
+    assert place_anvil_left(mut anvil, must_stack(DIAMOND, 1u32))
+    assert place_anvil_right(mut anvil, must_stack(DIAMOND, 2u32))
+    let server = anvil_snapshot(must_stack(IRON_INGOT, 1u32), WindowSlot(0u64))
+    let report = sync_anvil(mut anvil, 30u32, server)
+    assert report.outcome == Outcome.Resynced
+    assert report.dropped_pending == 2u64
+    assert anvil.window.state_id == 30u32
+    assert anvil.window.predicted_id == 30u32
+    assert anvil.window.resyncs == 1u64
+    assert in_sync(anvil.window)
+    assert anvil_item(anvil, anvil_left_slot()) == must_stack(IRON_INGOT, 1u32)
+    assert is_empty(anvil_item(anvil, anvil_right_slot()))
+    assert anvil_preview(anvil) is .None
+}
+test "an anvil snapshot matching the prediction confirms it" {
+    let anvil = open_anvil(2u32)
+    assert place_anvil_left(mut anvil, must_stack(DIAMOND, 1u32))
+    assert place_anvil_right(mut anvil, must_stack(DIAMOND, 2u32))
+    assert anvil.window.predicted_id == 4u32
+    let report = sync_anvil(mut anvil, 4u32, anvil_snapshot(must_stack(DIAMOND, 1u32), WindowSlot(0u64)))
+    assert report.outcome == Outcome.Confirmed
+    assert report.dropped_pending == 2u64
+    assert anvil.window.resyncs == 0u64
+    assert in_sync(anvil.window)
+    assert is_empty(anvil_item(anvil, anvil_right_slot()))
+    assert anvil_preview(anvil) is .None
+}

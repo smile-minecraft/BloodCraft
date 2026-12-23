@@ -1,0 +1,196 @@
+namespace inventory
+
+/// One villager offer: what it pays and what it gives, and how much of its
+/// stock is left.
+@derive(Copy, Eq)
+pub struct Trade {
+    pub id: u32
+    pub buy_a: Item
+    pub buy_b: Item
+    pub sell: Item
+    pub max_uses: u32
+    pub uses: u32
+}
+
+/// An offer with one payment stack and a fresh stock.
+pub fn trade(id: u32, buy_a: Item, sell: Item, max_uses: u32) -> Trade {
+    Trade { id: id, buy_a: buy_a, buy_b: empty(), sell: sell, max_uses: max_uses, uses: 0u32 }
+}
+
+/// An offer with two payment stacks and a fresh stock.
+pub fn trade_with_both(id: u32, buy_a: Item, buy_b: Item, sell: Item, max_uses: u32) -> Trade {
+    Trade { id: id, buy_a: buy_a, buy_b: buy_b, sell: sell, max_uses: max_uses, uses: 0u32 }
+}
+
+/// An empty offer: what an unknown index answers with, never a real trade.
+pub fn no_trade() -> Trade {
+    Trade { id: 0u32, buy_a: empty(), buy_b: empty(), sell: empty(), max_uses: 0u32, uses: 0u32 }
+}
+
+/// The trading window: two payment slots, the result, and the offers on show.
+pub struct Villager {
+    pub window: Window
+    pub trades: Vec<Trade>
+}
+
+pub fn open_villager(state_id: u32, move trades: Vec<Trade>) -> Villager {
+    Villager { window: open(WindowKind.Villager, state_id), trades: trades }
+}
+
+pub fn villager_payment_a() -> TradeSlot {
+    TradeSlot(0u64)
+}
+
+pub fn villager_payment_b() -> TradeSlot {
+    TradeSlot(1u64)
+}
+
+pub fn villager_result_slot() -> TradeSlot {
+    TradeSlot(2u64)
+}
+
+pub fn trade_window_slot(slot: TradeSlot) -> WindowSlot {
+    WindowSlot(slot)
+}
+
+/// The stack in one trading slot.
+pub fn trade_item(villager: Villager, slot: TradeSlot) -> Item {
+    item_at(villager.window, trade_window_slot(slot))
+}
+
+/// The stack a player slot of this trading window holds.
+pub fn villager_player_item(villager: Villager, slot: PlayerSlot) -> Item {
+    player_item(villager.window, slot)
+}
+
+/// How many offers the villager shows.
+pub fn offer_count(villager: Villager) -> u64 {
+    villager.trades.len()
+}
+
+/// The offer at one index, or None when the villager does not show it.
+pub fn trade_at(villager: Villager, index: u64) -> Option<Trade> {
+    if index < villager.trades.len() {
+        Option.Some(villager.trades[index])
+    } else {
+        Option.None
+    }
+}
+
+/// Whether the offer has been used up.
+pub fn out_of_stock(trade: Trade) -> bool {
+    trade.uses >= trade.max_uses
+}
+
+/// The stacks the offer asks for, in the order the payment slots hold them.
+pub fn payments_for(trade: Trade) -> Vec<Item> {
+    let list: Vec<Item> = []
+    if !is_empty(trade.buy_a) {
+        list.push(trade.buy_a)
+    }
+    if !is_empty(trade.buy_b) {
+        list.push(trade.buy_b)
+    }
+    list
+}
+
+/// The client's auto-fill for one offer: the payment stacks leave the player
+/// section, land in the two payment slots and one predicted change is
+/// recorded. Refuses an unknown index, an out-of-stock offer and a player
+/// section that cannot pay.
+pub fn fill_payment(mut villager: Villager, index: u64) -> bool {
+    let chosen = trade_at(villager, index)
+    if chosen is .None {
+        return false
+    }
+    let offer = chosen ?? no_trade()
+    if out_of_stock(offer) {
+        return false
+    }
+    let base = player_base(WindowKind.Villager)
+    let total = total_len(WindowKind.Villager)
+    let wanted = payments_for(offer)
+    for i in 0..wanted.len() {
+        let payment = wanted[i]
+        if count_item(villager.window, base, total, payment.id) < payment.count {
+            return false
+        }
+    }
+    for i in 0..wanted.len() {
+        let payment = wanted[i]
+        let taken = consume_item(mut villager.window, base, total, payment.id, payment.count)
+        if taken != payment.count {
+            return false
+        }
+        villager.window.slots.set(i, payment) ?? ()
+    }
+    predict_change(mut villager.window)
+    true
+}
+
+/// Runs one trade: the payment slots empty, the offer's stock drops by one,
+/// the product lands on the cursor and one predicted change is recorded.
+/// Refuses an unknown index, an out-of-stock offer, payment slots that do not
+/// hold what the offer asks for, and a cursor that still holds a stack.
+pub fn execute_trade(mut villager: Villager, index: u64) -> Option<Item> {
+    if !is_empty(villager.window.cursor) {
+        return Option.None
+    }
+    let chosen = trade_at(villager, index)
+    if chosen is .None {
+        return Option.None
+    }
+    let offer = chosen ?? no_trade()
+    if out_of_stock(offer) {
+        return Option.None
+    }
+    let wanted = payments_for(offer)
+    for i in 0..wanted.len() {
+        let payment = wanted[i]
+        if trade_item(villager, TradeSlot(i)) != payment {
+            return Option.None
+        }
+    }
+    for i in 0..wanted.len() {
+        villager.window.slots.set(i, empty()) ?? ()
+    }
+    let used = Trade {
+        id: offer.id
+        buy_a: offer.buy_a
+        buy_b: offer.buy_b
+        sell: offer.sell
+        max_uses: offer.max_uses
+        uses: offer.uses + 1u32
+    }
+    villager.trades.set(index, used) ?? ()
+    villager.window.cursor = offer.sell
+    predict_change(mut villager.window)
+    Option.Some(offer.sell)
+}
+
+/// The villager restocked: every offer is fresh again. No state id step is
+/// recorded here: a restock is the server's own doing and arrives with its
+/// snapshot, which realigns the window if the client had guessed otherwise.
+pub fn restock(mut villager: Villager) -> u64 {
+    let refreshed = 0u64
+    for i in 0..villager.trades.len() {
+        let trade = villager.trades[i]
+        if trade.uses > 0u32 {
+            villager.trades.set(i, Trade {
+                id: trade.id
+                buy_a: trade.buy_a
+                buy_b: trade.buy_b
+                sell: trade.sell
+                max_uses: trade.max_uses
+                uses: 0u32
+            }) ?? ()
+            refreshed += 1u64
+        }
+    }
+    refreshed
+}
+
+/// Applies the server snapshot to the trading window.
+pub fn sync_villager(mut villager: Villager, server_id: u32, slots: Vec<Item>) -> Sync {
+    apply_snapshot(mut villager.window, server_id, slots)
+}

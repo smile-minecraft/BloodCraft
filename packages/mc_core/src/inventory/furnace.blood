@@ -1,0 +1,124 @@
+namespace inventory
+
+/// Which block the smelting window belongs to. The three differ only in what
+/// they accept: the furnace takes ores and food, the blast furnace ores, the
+/// smoker food. Smelting time and burn ticks are not part of this model; only
+/// the slots, their rules and the State ID sync are.
+@derive(Copy, Eq)
+pub enum FurnaceKind {
+    Furnace
+    BlastFurnace
+    Smoker
+}
+
+/// A smelting window: input, fuel, output, then the player's 36 slots.
+pub struct Furnace {
+    pub kind: FurnaceKind
+    pub window: Window
+}
+
+pub fn open_furnace(kind: FurnaceKind, state_id: u32) -> Furnace {
+    Furnace { kind: kind, window: open(WindowKind.Furnace, state_id) }
+}
+
+pub fn input_slot() -> FurnaceSlot {
+    FurnaceSlot(0u64)
+}
+
+pub fn fuel_slot() -> FurnaceSlot {
+    FurnaceSlot(1u64)
+}
+
+pub fn output_slot() -> FurnaceSlot {
+    FurnaceSlot(2u64)
+}
+
+/// The window slot behind a furnace slot.
+pub fn furnace_window_slot(slot: FurnaceSlot) -> WindowSlot {
+    WindowSlot(slot)
+}
+
+/// The stack in one of the three furnace slots.
+pub fn furnace_item(furnace: Furnace, slot: FurnaceSlot) -> Item {
+    item_at(furnace.window, furnace_window_slot(slot))
+}
+
+/// The stack a player slot of this furnace window holds.
+pub fn furnace_player_item(furnace: Furnace, slot: PlayerSlot) -> Item {
+    player_item(furnace.window, slot)
+}
+
+/// Whether this kind of block accepts the item as smelting input at all.
+pub fn accepts_input(furnace: Furnace, item: Item) -> bool {
+    if is_empty(item) || smelt_result(item.id) is .None {
+        return false
+    }
+    match furnace.kind {
+        .Furnace => true
+        .BlastFurnace => is_ore(item.id)
+        .Smoker => is_food(item.id)
+    }
+}
+
+/// Whether the item burns as fuel.
+pub fn accepts_fuel(furnace: Furnace, item: Item) -> bool {
+    !is_empty(item) && fuel_ticks(item.id) > 0u32
+}
+
+/// Puts a stack into the input slot as one predicted click. Refuses an item
+/// this kind of block cannot smelt and a slot that already holds something
+/// else.
+pub fn load_input(mut furnace: Furnace, item: Item) -> bool {
+    if !accepts_input(furnace, item) {
+        return false
+    }
+    let existing = furnace_item(furnace, input_slot())
+    if !is_empty(existing) && existing.id != item.id {
+        return false
+    }
+    place_stack(mut furnace.window, furnace_window_slot(input_slot()), item)
+}
+
+/// Puts a stack into the fuel slot as one predicted click.
+pub fn load_fuel(mut furnace: Furnace, item: Item) -> bool {
+    if !accepts_fuel(furnace, item) {
+        return false
+    }
+    let existing = furnace_item(furnace, fuel_slot())
+    if !is_empty(existing) && existing.id != item.id {
+        return false
+    }
+    place_stack(mut furnace.window, furnace_window_slot(fuel_slot()), item)
+}
+
+/// Takes the output stack into the cursor. The output slot is take-only, so
+/// this is the only way its contents move on the client's side.
+pub fn take_output(mut furnace: Furnace) -> Item {
+    let taken = furnace_item(furnace, output_slot())
+    furnace.window.cursor = empty()
+    if click(mut furnace.window, furnace_window_slot(output_slot()), Click.Left) {
+        taken
+    } else {
+        empty()
+    }
+}
+
+/// What the output will become once the server finishes the smelt, read from
+/// the input slot without touching the window state.
+pub fn smelt_preview(furnace: Furnace) -> Option<Item> {
+    let input = furnace_item(furnace, input_slot())
+    if !accepts_input(furnace, input) {
+        return Option.None
+    }
+    let product = smelt_result(input.id)
+    if product is .Some(id) {
+        Option.Some(Item { id: id, count: 1u32 })
+    } else {
+        Option.None
+    }
+}
+
+/// Applies the server snapshot to the smelting window.
+pub fn sync_furnace(mut furnace: Furnace, server_id: u32, slots: Vec<Item>) -> Sync {
+    apply_snapshot(mut furnace.window, server_id, slots)
+}
