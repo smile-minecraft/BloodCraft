@@ -1,0 +1,423 @@
+namespace mc_cli
+
+// ── diff-test observations and comparison ───────────────────────────────────
+//
+// Both servers replay the same scenario and answer one snapshot per step. A
+// snapshot is what a step changed on that server: where the bot stands, the
+// blocks it reports, its inventory and the particles it emitted. Nothing here
+// talks to a real server: the session behind the observations is the
+// ServerSession service, and until a protocol backend exists the production
+// layer answers "not implemented" instead of inventing a snapshot.
+
+/// One block as a server reports it after a step; block id 0 is air.
+@derive(Copy)
+pub struct BlockSample {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub block: u16,
+}
+
+/// One inventory slot; item 0 with count 0 is an empty slot.
+@derive(Copy)
+pub struct ItemStack {
+    pub slot: u8,
+    pub item: u16,
+    pub count: u16,
+}
+
+/// The summary of one particle kind a server emitted after a step: how many
+/// particles of the kind and where the first one appeared.
+@derive(Copy)
+pub struct ParticleSummary {
+    pub kind: u16,
+    pub count: u32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// What one server reported after one scenario step.
+pub struct Snapshot {
+    /// Bot position and view angles.
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub blocks: std.Vec<BlockSample>,
+    pub inventory: std.Vec<ItemStack>,
+    pub particles: std.Vec<ParticleSummary>,
+}
+
+/// The status words a recording carries.
+pub const RECORD_OK: str = "ok"
+pub const RECORD_NOT_IMPLEMENTED: str = "not_implemented"
+pub const RECORD_FAILED: str = "failed"
+
+/// What one server answered for a whole scenario: the snapshots in step order,
+/// or the status and message explaining why there are none.
+pub struct Recording {
+    pub status: str,
+    pub message: str,
+    pub snapshots: std.Vec<Snapshot>,
+}
+
+/// The connection to one server, abstracted so the comparison core can be
+/// driven by an in-memory backend now and a protocol session later. The
+/// production layer (ServerSession.Missing) reports that no protocol session
+/// exists yet; it never answers a fabricated snapshot.
+pub service ServerSession {
+    fn record(host: str, steps: [ScenarioStep]) -> Recording
+}
+
+/// The production layer while no protocol session backend is implemented.
+pub layer ServerSession.Missing: ServerSession {
+    fn record(host: str, steps: [ScenarioStep]) -> Recording {
+        let snapshots: std.Vec<Snapshot> = []
+        Recording { status: RECORD_NOT_IMPLEMENTED, message: DIFF_TEST_MISSING, snapshots: snapshots }
+    }
+}
+
+/// Difference kinds a report can carry.
+pub const DIFF_POSITION: str = "position"
+pub const DIFF_BLOCK: str = "block"
+pub const DIFF_INVENTORY: str = "inventory"
+pub const DIFF_PARTICLE: str = "particle"
+pub const DIFF_SNAPSHOT: str = "snapshot"
+
+/// How far apart a coordinate or angle may be before it counts as different.
+pub const POSITION_TOLERANCE: f64 = 0.0001f64
+
+/// How far apart a particle position may be before it counts as different.
+pub const PARTICLE_TOLERANCE: f64 = 0.001f64
+
+/// One difference between server A and server B, reported with the step it
+/// was seen at and both values as text so a report reads the same in JSON.
+@derive(std.Json)
+pub struct Difference {
+    pub step: u64,
+    pub action: str,
+    pub kind: str,
+    pub subject: str,
+    pub field: str,
+    pub server_a: str,
+    pub server_b: str,
+}
+
+/// Every difference between two recordings, grouped counts included.
+pub struct Comparison {
+    pub differences: std.Vec<Difference>,
+    pub position_differences: u64,
+    pub block_differences: u64,
+    pub inventory_differences: u64,
+    pub particle_differences: u64,
+    pub snapshot_differences: u64,
+}
+
+/// A snapshot that observed nothing; the starting point for a step a server
+/// did not answer.
+pub fn empty_snapshot() -> Snapshot {
+    let blocks: std.Vec<BlockSample> = []
+    let inventory: std.Vec<ItemStack> = []
+    let particles: std.Vec<ParticleSummary> = []
+    Snapshot {
+        x: 0.0f64,
+        y: 0.0f64,
+        z: 0.0f64,
+        yaw: 0.0f64,
+        pitch: 0.0f64,
+        blocks: blocks,
+        inventory: inventory,
+        particles: particles,
+    }
+}
+
+/// A comparison with no differences, used when the run never reached compare.
+pub fn empty_comparison() -> Comparison {
+    let differences: std.Vec<Difference> = []
+    Comparison {
+        differences: differences,
+        position_differences: 0u64,
+        block_differences: 0u64,
+        inventory_differences: 0u64,
+        particle_differences: 0u64,
+        snapshot_differences: 0u64,
+    }
+}
+
+/// Compares two recordings step by step against the scenario that produced
+/// them. Every step pairs the snapshot from server A with the one from server
+/// B; a step either side did not answer is reported as a snapshot difference.
+pub fn compare_recordings(
+    steps: [ScenarioStep],
+    a: std.Vec<Snapshot>,
+    b: std.Vec<Snapshot>,
+) -> Comparison {
+    let differences: std.Vec<Difference> = []
+    let total = std.num.max(std.num.max(steps.len(), a.len()), b.len())
+    let i = 0u64
+    while i < total {
+        let step_no = i + 1u64
+        let action = if i < steps.len() { steps[i].action.clone() } else { "beyond-scenario" }
+        let in_a = i < a.len()
+        let in_b = i < b.len()
+        if in_a && in_b {
+            let left = a.get(i) ?? empty_snapshot()
+            let right = b.get(i) ?? empty_snapshot()
+            compare_step(mut differences, step_no, action.clone(), left, right)
+        } else {
+            let left = if in_a { "present" } else { "missing" }
+            let right = if in_b { "present" } else { "missing" }
+            push_difference(
+                mut differences, step_no, action.clone(), DIFF_SNAPSHOT,
+                "step ${step_no}", "snapshot", left, right,
+            )
+        }
+        i = i + 1u64
+    }
+    Comparison {
+        position_differences: count_kind(differences, DIFF_POSITION),
+        block_differences: count_kind(differences, DIFF_BLOCK),
+        inventory_differences: count_kind(differences, DIFF_INVENTORY),
+        particle_differences: count_kind(differences, DIFF_PARTICLE),
+        snapshot_differences: count_kind(differences, DIFF_SNAPSHOT),
+        differences: differences,
+    }
+}
+
+priv fn count_kind(differences: std.Vec<Difference>, kind: str) -> u64 {
+    let total = 0u64
+    for item in differences {
+        if item.kind == kind {
+            total = total + 1u64
+        }
+    }
+    total
+}
+
+priv fn compare_step(
+    mut out: std.Vec<Difference>,
+    step: u64,
+    action: str,
+    a: Snapshot,
+    b: Snapshot,
+) {
+    compare_positions(mut out, step, action, a, b)
+    compare_blocks(mut out, step, action, a, b)
+    compare_inventory(mut out, step, action, a, b)
+    compare_particles(mut out, step, action, a, b)
+}
+
+priv fn distance_between(a: f64, b: f64) -> f64 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn number_text(value: f64) -> str {
+    std.text.fmt_f64_fixed(value, 4u64)
+}
+
+priv fn push_difference(
+    mut out: std.Vec<Difference>,
+    step: u64,
+    action: str,
+    kind: str,
+    subject: str,
+    field: str,
+    server_a: str,
+    server_b: str,
+) {
+    out.push(Difference {
+        step: step,
+        action: action.clone(),
+        kind: kind.clone(),
+        subject: subject.clone(),
+        field: field.clone(),
+        server_a: server_a.clone(),
+        server_b: server_b.clone(),
+    })
+}
+
+priv fn compare_axis(
+    mut out: std.Vec<Difference>,
+    step: u64,
+    action: str,
+    field: str,
+    server_a: f64,
+    server_b: f64,
+) {
+    if distance_between(server_a, server_b) > POSITION_TOLERANCE {
+        push_difference(
+            mut out, step, action, DIFF_POSITION, "player", field,
+            number_text(server_a), number_text(server_b),
+        )
+    }
+}
+
+priv fn compare_positions(
+    mut out: std.Vec<Difference>,
+    step: u64,
+    action: str,
+    a: Snapshot,
+    b: Snapshot,
+) {
+    compare_axis(mut out, step, action, "x", a.x, b.x)
+    compare_axis(mut out, step, action, "y", a.y, b.y)
+    compare_axis(mut out, step, action, "z", a.z, b.z)
+    compare_axis(mut out, step, action, "yaw", a.yaw, b.yaw)
+    compare_axis(mut out, step, action, "pitch", a.pitch, b.pitch)
+}
+
+priv fn find_block(blocks: std.Vec<BlockSample>, x: i32, y: i32, z: i32) -> Option<u16> {
+    let found: Option<u16> = Option.None
+    for sample in blocks {
+        if sample.x == x && sample.y == y && sample.z == z {
+            found = Option.Some(sample.block)
+        }
+    }
+    found
+}
+
+/// Compares the block maps of both snapshots. A coordinate only one server
+/// reports is compared against air, so a block that appeared on one side and
+/// not the other is named with its id on the side that has it.
+priv fn compare_blocks(
+    mut out: std.Vec<Difference>,
+    step: u64,
+    action: str,
+    a: Snapshot,
+    b: Snapshot,
+) {
+    for sample in a.blocks {
+        let other = find_block(b.blocks, sample.x, sample.y, sample.z) ?? 0u16
+        if other != sample.block {
+            let subject = "${sample.x},${sample.y},${sample.z}"
+            push_difference(
+                mut out, step, action, DIFF_BLOCK, subject, "block",
+                "${sample.block}", "${other}",
+            )
+        }
+    }
+    for sample in b.blocks {
+        let known = find_block(a.blocks, sample.x, sample.y, sample.z)
+        if known is .None {
+            if sample.block != 0u16 {
+                let subject = "${sample.x},${sample.y},${sample.z}"
+                push_difference(
+                    mut out, step, action, DIFF_BLOCK, subject, "block",
+                    "0", "${sample.block}",
+                )
+            }
+        }
+    }
+}
+
+priv fn find_stack(stacks: std.Vec<ItemStack>, slot: u8) -> Option<ItemStack> {
+    let found: Option<ItemStack> = Option.None
+    for stack in stacks {
+        if stack.slot == slot {
+            found = Option.Some(stack)
+        }
+    }
+    found
+}
+
+/// Compares inventory slots by slot number; a slot only one server reports is
+/// compared against an empty slot.
+priv fn compare_inventory(
+    mut out: std.Vec<Difference>,
+    step: u64,
+    action: str,
+    a: Snapshot,
+    b: Snapshot,
+) {
+    for stack in a.inventory {
+        let other = find_stack(b.inventory, stack.slot) ?? ItemStack {
+            slot: stack.slot, item: 0u16, count: 0u16,
+        }
+        if other.item != stack.item || other.count != stack.count {
+            push_difference(
+                mut out, step, action, DIFF_INVENTORY, "slot ${stack.slot}", "stack",
+                "${stack.item}x${stack.count}", "${other.item}x${other.count}",
+            )
+        }
+    }
+    for stack in b.inventory {
+        let known = find_stack(a.inventory, stack.slot)
+        if known is .None {
+            if stack.item != 0u16 || stack.count != 0u16 {
+                push_difference(
+                    mut out, step, action, DIFF_INVENTORY, "slot ${stack.slot}", "stack",
+                    "0x0", "${stack.item}x${stack.count}",
+                )
+            }
+        }
+    }
+}
+
+priv fn find_particle(
+    particles: std.Vec<ParticleSummary>,
+    kind: u16,
+) -> Option<ParticleSummary> {
+    let found: Option<ParticleSummary> = Option.None
+    for particle in particles {
+        if particle.kind == kind {
+            found = Option.Some(particle)
+        }
+    }
+    found
+}
+
+priv fn compare_particle_axis(
+    mut out: std.Vec<Difference>,
+    step: u64,
+    action: str,
+    subject: str,
+    field: str,
+    server_a: f64,
+    server_b: f64,
+) {
+    if distance_between(server_a, server_b) > PARTICLE_TOLERANCE {
+        push_difference(
+            mut out, step, action, DIFF_PARTICLE, subject, field,
+            number_text(server_a), number_text(server_b),
+        )
+    }
+}
+
+/// Compares particle summaries by kind: how many of the kind each server
+/// emitted and where the first one of the kind appeared.
+priv fn compare_particles(
+    mut out: std.Vec<Difference>,
+    step: u64,
+    action: str,
+    a: Snapshot,
+    b: Snapshot,
+) {
+    for particle in a.particles {
+        let other = find_particle(b.particles, particle.kind) ?? ParticleSummary {
+            kind: particle.kind, count: 0u32, x: 0.0f64, y: 0.0f64, z: 0.0f64,
+        }
+        let subject = "kind ${particle.kind}"
+        if other.count != particle.count {
+            push_difference(
+                mut out, step, action, DIFF_PARTICLE, subject, "count",
+                "${particle.count}", "${other.count}",
+            )
+        }
+        compare_particle_axis(mut out, step, action, subject, "x", particle.x, other.x)
+        compare_particle_axis(mut out, step, action, subject, "y", particle.y, other.y)
+        compare_particle_axis(mut out, step, action, subject, "z", particle.z, other.z)
+    }
+    for particle in b.particles {
+        let known = find_particle(a.particles, particle.kind)
+        if known is .None {
+            if particle.count != 0u32 {
+                push_difference(
+                    mut out, step, action, DIFF_PARTICLE, "kind ${particle.kind}", "count",
+                    "0", "${particle.count}",
+                )
+            }
+        }
+    }
+}

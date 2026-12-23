@@ -5,7 +5,7 @@ test "the reported version matches the package version" {
 }
 
 test "help lists every command and exits clean" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["--help"]
         let outcome = run(args)
         assert outcome.code == EXIT_OK
@@ -20,7 +20,7 @@ test "help lists every command and exits clean" {
 }
 
 test "a bare invocation refuses instead of guessing" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = []
         let outcome = run(args)
         assert outcome.code == EXIT_USAGE
@@ -29,7 +29,7 @@ test "a bare invocation refuses instead of guessing" {
 }
 
 test "an unknown command is refused with JSON when asked" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["nope", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_USAGE
@@ -43,7 +43,7 @@ test "an unknown command is refused with JSON when asked" {
 }
 
 test "connect reports the session backend as missing" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["connect", "--host", "example.com", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -62,7 +62,7 @@ test "connect reports the session backend as missing" {
 }
 
 test "connect echoes every flag it was handed" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = [
             "connect", "--host", "mc.example.org", "--port", "1234", "--user", "bot7",
             "--auth", "microsoft", "--shm", "--json",
@@ -79,7 +79,7 @@ test "connect echoes every flag it was handed" {
 }
 
 test "connect refuses a missing host" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["connect", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_USAGE
@@ -91,7 +91,7 @@ test "connect refuses a missing host" {
 }
 
 test "connect refuses an auth mode it cannot use" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["connect", "--host", "h", "--auth", "mojang", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_USAGE
@@ -101,7 +101,7 @@ test "connect refuses an auth mode it cannot use" {
 }
 
 test "connect refuses an empty host and a zero port" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let empty_host: std.Vec<str> = ["connect", "--host", ""]
         assert run(empty_host).code == EXIT_USAGE
         let zero_port: std.Vec<str> = ["connect", "--host", "h", "--port", "0"]
@@ -110,7 +110,7 @@ test "connect refuses an empty host and a zero port" {
 }
 
 test "connect explains itself in text mode too" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["connect", "--host", "example.com"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -121,7 +121,7 @@ test "connect explains itself in text mode too" {
 }
 
 test "daemon honours --max-bots and shuts its fleet down" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["daemon", "--max-bots", "3", "--socket", "/tmp/x.sock", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -138,7 +138,7 @@ test "daemon honours --max-bots and shuts its fleet down" {
 }
 
 test "daemon defaults to one bot and the default socket" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["daemon", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -152,7 +152,7 @@ test "daemon defaults to one bot and the default socket" {
 }
 
 test "daemon refuses a fleet of zero bots or an empty socket" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let zero: std.Vec<str> = ["daemon", "--max-bots", "0"]
         assert run(zero).code == EXIT_USAGE
         let empty_socket: std.Vec<str> = ["daemon", "--socket", ""]
@@ -205,7 +205,7 @@ test "a service refuses to start without a session backend" {
 }
 
 test "mcp reports the transport backend as missing" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["mcp", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -218,7 +218,7 @@ test "mcp reports the transport backend as missing" {
 }
 
 test "mcp echoes an sse transport and its port" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["mcp", "--transport", "sse", "--port", "9000", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -229,7 +229,7 @@ test "mcp echoes an sse transport and its port" {
 }
 
 test "mcp refuses a transport it does not have and a zero port" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let bogus: std.Vec<str> = ["mcp", "--transport", "websocket"]
         let refused = run(bogus)
         assert refused.code == EXIT_USAGE
@@ -240,7 +240,7 @@ test "mcp refuses a transport it does not have and a zero port" {
 }
 
 test "replay reports the trace backend as missing" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["replay", "--trace", "scratch/trace.jsonl", "--verify-hash", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -252,7 +252,7 @@ test "replay reports the trace backend as missing" {
 }
 
 test "replay refuses a missing or empty trace" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let missing: std.Vec<str> = ["replay"]
         assert run(missing).code == EXIT_USAGE
         let empty: std.Vec<str> = ["replay", "--trace", ""]
@@ -261,23 +261,34 @@ test "replay refuses a missing or empty trace" {
 }
 
 test "diff-test reports the server diff backend as missing" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+        std.sys.Fs.write(
+            "/join.scenario",
+            std.bytes.of_str("version 1\nname join\nstep join user=bot1\n"),
+        )?
         let args: std.Vec<str> = [
             "diff-test", "--server-a", "a.example", "--server-b", "b.example",
-            "--scenario", "join", "--json",
+            "--scenario", "/join.scenario", "--json",
         ]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
         let report = std.json.decode<DiffTestReport>(outcome.text)?
+        assert report.ok == false
+        assert report.status == STATUS_NOT_IMPLEMENTED
+        assert report.exit_code == EXIT_NOT_IMPLEMENTED
         assert report.server_a == "a.example"
         assert report.server_b == "b.example"
-        assert report.scenario == "join"
+        assert report.scenario == "/join.scenario"
+        assert report.scenario_version == SCENARIO_VERSION
+        assert report.scenario_name == "join"
+        assert report.steps == 1u64
+        assert report.differences == 0u64
         assert report.message == DIFF_TEST_MISSING
     }
 }
 
 test "diff-test refuses a missing server or scenario" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let no_scenario: std.Vec<str> = ["diff-test", "--server-a", "a", "--server-b", "b"]
         assert run(no_scenario).code == EXIT_USAGE
         let empty_scenario: std.Vec<str> = [
@@ -288,7 +299,7 @@ test "diff-test refuses a missing server or scenario" {
 }
 
 test "the built-in scene answers blocks on negative coordinates" {
-    provide { SelftestScene } {
+    provide { SelftestScene, ServerSession.Missing } {
         assert mc_render.World.block(-1i32, 0i32, 5i32) != 0u16
         assert mc_render.World.light(-1i32, 0i32, 5i32) > 0u8
         assert mc_render.World.block(-3i32, -1i32, 0i32) != 0u16
@@ -300,7 +311,7 @@ test "the built-in scene answers blocks on negative coordinates" {
 }
 
 test "render-selftest writes a PNG that fills every channel" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["render-selftest", "--out", "/selftest.png", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_OK
@@ -330,7 +341,7 @@ test "render-selftest writes a PNG that fills every channel" {
 }
 
 test "render-selftest reports a refused write as exit code 1" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["render-selftest", "--out", "/missing/selftest.png", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_FAILED
@@ -345,7 +356,7 @@ test "render-selftest reports a refused write as exit code 1" {
 }
 
 test "render-selftest prints one text line with the size and the counts" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["render-selftest", "--out", "/plain.png"]
         let outcome = run(args)
         assert outcome.code == EXIT_OK
@@ -358,7 +369,7 @@ test "render-selftest prints one text line with the size and the counts" {
 }
 
 test "render-selftest prints a failed text line when the write is refused" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let args: std.Vec<str> = ["render-selftest", "--out", "/missing/plain.png"]
         let outcome = run(args)
         assert outcome.code == EXIT_FAILED
@@ -368,7 +379,7 @@ test "render-selftest prints a failed text line when the write is refused" {
 }
 
 test "render-selftest refuses a missing or empty output path" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let missing: std.Vec<str> = ["render-selftest"]
         assert run(missing).code == EXIT_USAGE
         let empty: std.Vec<str> = ["render-selftest", "--out", ""]
@@ -377,7 +388,7 @@ test "render-selftest refuses a missing or empty output path" {
 }
 
 test "text mode prints one line per command and never claims success" {
-    provide { SelftestScene, std.sys.MemFs } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
         let cases: std.Vec<str> = ["daemon", "mcp", "diff-test", "render-selftest"]
         for name in cases {
             let args: std.Vec<str> = [name.clone()]
@@ -396,4 +407,446 @@ test "the frame self-check refuses an unsigned or all-empty image" {
     assert !image_is_complete(blank, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64)
     let short: [u8] = [137u8, 80u8, 78u8]
     assert !image_is_complete(short, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64)
+}
+
+// ── diff-test scenario, comparison and fake server sessions ────────────────
+
+/// A fake connection pair: the server named a_host answers with recording a,
+/// every other host answers with recording b. Both recordings are cloned per
+/// call, so one test can run the comparison more than once.
+priv layer FakeSessions(a_host: str, a: Recording, b: Recording): ServerSession {
+    fn record(host: str, steps: [ScenarioStep]) -> Recording {
+        if host == a_host {
+            Recording {
+                status: a.status.clone(),
+                message: a.message.clone(),
+                snapshots: a.snapshots.clone(),
+            }
+        } else {
+            Recording {
+                status: b.status.clone(),
+                message: b.message.clone(),
+                snapshots: b.snapshots.clone(),
+            }
+        }
+    }
+}
+
+priv fn block_sample(x: i32, y: i32, z: i32, block: u16) -> BlockSample {
+    BlockSample { x: x, y: y, z: z, block: block }
+}
+
+priv fn stack_sample(slot: u8, item: u16, count: u16) -> ItemStack {
+    ItemStack { slot: slot, item: item, count: count }
+}
+
+priv fn particle_sample(kind: u16, count: u32, x: f64, y: f64, z: f64) -> ParticleSummary {
+    ParticleSummary { kind: kind, count: count, x: x, y: y, z: z }
+}
+
+priv fn snapshot_of(
+    x: f64,
+    y: f64,
+    z: f64,
+    move blocks: std.Vec<BlockSample>,
+    move inventory: std.Vec<ItemStack>,
+    move particles: std.Vec<ParticleSummary>,
+) -> Snapshot {
+    Snapshot {
+        x: x,
+        y: y,
+        z: z,
+        yaw: 0.0f64,
+        pitch: 0.0f64,
+        blocks: blocks,
+        inventory: inventory,
+        particles: particles,
+    }
+}
+
+priv fn bare_snapshot(x: f64, y: f64, z: f64) -> Snapshot {
+    let blocks: std.Vec<BlockSample> = []
+    let inventory: std.Vec<ItemStack> = []
+    let particles: std.Vec<ParticleSummary> = []
+    snapshot_of(x, y, z, move blocks, move inventory, move particles)
+}
+
+/// One snapshot that reports one block, one inventory stack and one particle
+/// kind; its values are parameters so two recordings can agree or be made to
+/// differ one field at a time.
+priv fn recording_of(block: u16, particle: u32, item: u16, bx: f64) -> Recording {
+    let blocks: std.Vec<BlockSample> = [block_sample(1i32, 64i32, 2i32, block)]
+    let inventory: std.Vec<ItemStack> = [stack_sample(4u8, 1u16, item)]
+    let particles: std.Vec<ParticleSummary> = [
+        particle_sample(7u16, particle, 0.5f64, 64.0f64, 2.5f64),
+    ]
+    let snapshots: std.Vec<Snapshot> = [
+        snapshot_of(bx, 64.0f64, 0.5f64, move blocks, move inventory, move particles),
+    ]
+    Recording { status: RECORD_OK, message: "", snapshots: snapshots }
+}
+
+priv fn difference_of_kind(details: std.Vec<Difference>, kind: str) -> Difference {
+    let found = Difference {
+        step: 0u64,
+        action: "",
+        kind: "",
+        subject: "",
+        field: "",
+        server_a: "",
+        server_b: "",
+    }
+    for item in details {
+        if item.kind == kind {
+            found = Difference {
+                step: item.step,
+                action: item.action.clone(),
+                kind: item.kind.clone(),
+                subject: item.subject.clone(),
+                field: item.field.clone(),
+                server_a: item.server_a.clone(),
+                server_b: item.server_b.clone(),
+            }
+        }
+    }
+    found
+}
+
+test "the scenario parser reads a versioned step list" {
+    let text = "# a walk\nversion 1\nname join-walk\nstep join user=bot1\nstep move x=0.5 y=64.0 z=8.5\nstep look yaw=90.0 pitch=-15.5\nstep break x=1 y=64 z=2\nstep place x=2 y=64 z=2 block=5\nstep wait ticks=20\nstep observe\n"
+    let scenario = parse_scenario(text)?
+    assert scenario.version == SCENARIO_VERSION
+    assert scenario.name == "join-walk"
+    assert scenario.steps.len() == 7u64
+    let join = scenario.steps[0]
+    assert join.index == 1u64
+    assert join.action == ACTION_JOIN
+    assert join.user == "bot1"
+    let move_step = scenario.steps[1]
+    assert move_step.index == 2u64
+    assert move_step.action == ACTION_MOVE
+    assert move_step.x == 0.5f64
+    assert move_step.y == 64.0f64
+    assert move_step.z == 8.5f64
+    let look = scenario.steps[2]
+    assert look.action == ACTION_LOOK
+    assert look.yaw == 90.0f64
+    assert look.pitch == -15.5f64
+    let broken = scenario.steps[3]
+    assert broken.action == ACTION_BREAK
+    assert broken.block_x == 1i32
+    assert broken.block_y == 64i32
+    assert broken.block_z == 2i32
+    let placed = scenario.steps[4]
+    assert placed.action == ACTION_PLACE
+    assert placed.block_x == 2i32
+    assert placed.block_z == 2i32
+    assert placed.block == 5u16
+    let waited = scenario.steps[5]
+    assert waited.action == ACTION_WAIT
+    assert waited.ticks == 20u64
+    let observed = scenario.steps[6]
+    assert observed.action == ACTION_OBSERVE
+    assert observed.index == 7u64
+}
+
+test "the scenario parser refuses a missing or unsupported version" {
+    let missing = try {
+        parse_scenario("step observe\n")?
+        ""
+    } catch {
+        ScenarioError { message } => { message }
+    }
+    assert missing.contains("version")
+    let future = try {
+        parse_scenario("version 2\nstep observe\n")?
+        ""
+    } catch {
+        ScenarioError { message } => { message }
+    }
+    assert future.contains("unsupported scenario version 2")
+}
+
+test "the scenario parser names the line of an unknown action" {
+    let message = try {
+        parse_scenario("version 1\nname bad\nstep teleport x=1\n")?
+        ""
+    } catch {
+        ScenarioError { message } => { message }
+    }
+    assert message == "line 3: unknown action 'teleport'"
+}
+
+test "the scenario parser refuses duplicate, unknown and missing arguments" {
+    let duplicate = try {
+        parse_scenario("version 1\nstep move x=1 x=2 y=3 z=4\n")?
+        ""
+    } catch {
+        ScenarioError { message } => { message }
+    }
+    assert duplicate.contains("duplicate argument 'x'")
+    let unknown = try {
+        parse_scenario("version 1\nstep move x=1 y=2 z=3 speed=4\n")?
+        ""
+    } catch {
+        ScenarioError { message } => { message }
+    }
+    assert unknown.contains("move does not take 'speed'")
+    let missing = try {
+        parse_scenario("version 1\nstep move x=1 y=2\n")?
+        ""
+    } catch {
+        ScenarioError { message } => { message }
+    }
+    assert missing == "line 2: move needs 'z'"
+}
+
+test "the scenario parser refuses values an action cannot use" {
+    let bad_ticks = try {
+        parse_scenario("version 1\nstep wait ticks=soon\n")?
+        ""
+    } catch {
+        ScenarioError { message } => { message }
+    }
+    assert bad_ticks.contains("whole number")
+    let pitch = try {
+        parse_scenario("version 1\nstep look yaw=0 pitch=95\n")?
+        ""
+    } catch {
+        ScenarioError { message } => { message }
+    }
+    assert pitch.contains("between -90 and 90")
+    let air = try {
+        parse_scenario("version 1\nstep place x=0 y=0 z=0 block=0\n")?
+        ""
+    } catch {
+        ScenarioError { message } => { message }
+    }
+    assert air.contains("block id from 1 to 65535")
+    let malformed = try {
+        parse_scenario("version 1\nstep join bot1\n")?
+        ""
+    } catch {
+        ScenarioError { message } => { message }
+    }
+    assert malformed.contains("not key=value")
+    let empty = try {
+        parse_scenario("version 1\nname empty\n")?
+        ""
+    } catch {
+        ScenarioError { message } => { message }
+    }
+    assert empty.contains("no steps")
+}
+
+test "diff-test reports a scenario file it cannot read as a failed run" {
+    provide { std.sys.MemFs, ServerSession.Missing } {
+        let args: std.Vec<str> = [
+            "--server-a", "a.example", "--server-b", "b.example",
+            "--scenario", "/missing.scenario", "--json",
+        ]
+        let outcome = run_diff_test(args)
+        assert outcome.code == EXIT_FAILED
+        let report = std.json.decode<DiffTestReport>(outcome.text)?
+        assert report.ok == false
+        assert report.status == STATUS_FAILED
+        assert report.exit_code == EXIT_FAILED
+        assert report.scenario == "/missing.scenario"
+        assert report.message.contains("cannot read scenario")
+        assert report.steps == 0u64
+        assert report.differences == 0u64
+        assert report.details.len() == 0u64
+    }
+}
+
+test "diff-test refuses an invalid scenario as a usage error" {
+    provide { std.sys.MemFs, ServerSession.Missing } {
+        std.sys.Fs.write(
+            "/bad.scenario",
+            std.bytes.of_str("version 1\nstep move x=1 y=2\n"),
+        )?
+        let args: std.Vec<str> = [
+            "--server-a", "a.example", "--server-b", "b.example",
+            "--scenario", "/bad.scenario", "--json",
+        ]
+        let outcome = run_diff_test(args)
+        assert outcome.code == EXIT_USAGE
+        let refusal = std.json.decode<Refusal>(outcome.text)?
+        assert refusal.ok == false
+        assert refusal.command == "diff-test"
+        assert refusal.status == STATUS_USAGE
+        assert refusal.exit_code == EXIT_USAGE
+        assert refusal.message.contains("move needs 'z'")
+    }
+}
+
+test "diff-test reports no differences when both fake servers agree" {
+    let same_a = recording_of(5u16, 3u32, 64u16, 0.5f64)
+    let same_b = recording_of(5u16, 3u32, 64u16, 0.5f64)
+    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", same_a, same_b) } {
+        std.sys.Fs.write(
+            "/agree.scenario",
+            std.bytes.of_str("version 1\nname agree\nstep break x=1 y=64 z=2\n"),
+        )?
+        let args: std.Vec<str> = [
+            "--server-a", "a.example", "--server-b", "b.example",
+            "--scenario", "/agree.scenario", "--json",
+        ]
+        let outcome = run_diff_test(args)
+        assert outcome.code == EXIT_OK
+        let report = std.json.decode<DiffTestReport>(outcome.text)?
+        assert report.ok == true
+        assert report.status == STATUS_OK
+        assert report.exit_code == EXIT_OK
+        assert report.server_a == "a.example"
+        assert report.server_b == "b.example"
+        assert report.scenario == "/agree.scenario"
+        assert report.scenario_version == SCENARIO_VERSION
+        assert report.scenario_name == "agree"
+        assert report.steps == 1u64
+        assert report.differences == 0u64
+        assert report.position_differences == 0u64
+        assert report.block_differences == 0u64
+        assert report.inventory_differences == 0u64
+        assert report.particle_differences == 0u64
+        assert report.snapshot_differences == 0u64
+        assert report.details.len() == 0u64
+        let text_args: std.Vec<str> = [
+            "--server-a", "a.example", "--server-b", "b.example",
+            "--scenario", "/agree.scenario",
+        ]
+        let text_outcome = run_diff_test(text_args)
+        assert text_outcome.code == EXIT_OK
+        assert text_outcome.text.contains("diff-test: ok")
+        assert text_outcome.text.contains("differences=0")
+    }
+}
+
+test "diff-test points at the block, inventory and particle that differ" {
+    let left = recording_of(5u16, 3u32, 64u16, 0.5f64)
+    let right = recording_of(3u16, 4u32, 61u16, 0.5f64)
+    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", left, right) } {
+        std.sys.Fs.write(
+            "/delta.scenario",
+            std.bytes.of_str("version 1\nname delta\nstep break x=1 y=64 z=2\n"),
+        )?
+        let args: std.Vec<str> = [
+            "--server-a", "a.example", "--server-b", "b.example",
+            "--scenario", "/delta.scenario", "--json",
+        ]
+        let outcome = run_diff_test(args)
+        assert outcome.code == EXIT_FAILED
+        let report = std.json.decode<DiffTestReport>(outcome.text)?
+        assert report.ok == false
+        assert report.status == STATUS_FAILED
+        assert report.exit_code == EXIT_FAILED
+        assert report.message.contains("difference")
+        assert report.steps == 1u64
+        assert report.differences == 3u64
+        assert report.position_differences == 0u64
+        assert report.block_differences == 1u64
+        assert report.inventory_differences == 1u64
+        assert report.particle_differences == 1u64
+        assert report.snapshot_differences == 0u64
+        assert report.details.len() == 3u64
+        let block = difference_of_kind(report.details, DIFF_BLOCK)
+        assert block.step == 1u64
+        assert block.action == ACTION_BREAK
+        assert block.subject == "1,64,2"
+        assert block.field == "block"
+        assert block.server_a == "5"
+        assert block.server_b == "3"
+        let stack = difference_of_kind(report.details, DIFF_INVENTORY)
+        assert stack.subject == "slot 4"
+        assert stack.field == "stack"
+        assert stack.server_a == "1x64"
+        assert stack.server_b == "1x61"
+        let particle = difference_of_kind(report.details, DIFF_PARTICLE)
+        assert particle.subject == "kind 7"
+        assert particle.field == "count"
+        assert particle.server_a == "3"
+        assert particle.server_b == "4"
+        let text_args: std.Vec<str> = [
+            "--server-a", "a.example", "--server-b", "b.example",
+            "--scenario", "/delta.scenario",
+        ]
+        let text_outcome = run_diff_test(text_args)
+        assert text_outcome.code == EXIT_FAILED
+        assert text_outcome.text.contains("diff-test: failed")
+        assert text_outcome.text.contains("differences=3")
+        assert text_outcome.text.contains("step 1 (break) block 1,64,2 block: a=5 b=3")
+        assert text_outcome.text.contains("step 1 (break) particle kind 7 count: a=3 b=4")
+    }
+}
+
+test "diff-test reports a position difference at the step it happened" {
+    let snapshots_a: std.Vec<Snapshot> = [
+        bare_snapshot(0.5f64, 64.0f64, 0.5f64),
+        bare_snapshot(1.5f64, 64.0f64, 0.5f64),
+    ]
+    let snapshots_b: std.Vec<Snapshot> = [
+        bare_snapshot(0.5f64, 64.0f64, 0.5f64),
+        bare_snapshot(2.0f64, 64.0f64, 0.5f64),
+    ]
+    let left = Recording { status: RECORD_OK, message: "", snapshots: snapshots_a }
+    let right = Recording { status: RECORD_OK, message: "", snapshots: snapshots_b }
+    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", left, right) } {
+        std.sys.Fs.write(
+            "/walk.scenario",
+            std.bytes.of_str("version 1\nname walk\nstep move x=0.5 y=64 z=0.5\nstep move x=1.5 y=64 z=0.5\n"),
+        )?
+        let args: std.Vec<str> = [
+            "--server-a", "a.example", "--server-b", "b.example",
+            "--scenario", "/walk.scenario", "--json",
+        ]
+        let outcome = run_diff_test(args)
+        assert outcome.code == EXIT_FAILED
+        let report = std.json.decode<DiffTestReport>(outcome.text)?
+        assert report.steps == 2u64
+        assert report.differences == 1u64
+        assert report.position_differences == 1u64
+        assert report.block_differences == 0u64
+        assert report.snapshot_differences == 0u64
+        let moved = difference_of_kind(report.details, DIFF_POSITION)
+        assert moved.step == 2u64
+        assert moved.action == ACTION_MOVE
+        assert moved.subject == "player"
+        assert moved.field == "x"
+        assert moved.server_a == "1.5000"
+        assert moved.server_b == "2.0000"
+    }
+}
+
+test "diff-test reports a step one server never answered" {
+    let snapshots_a: std.Vec<Snapshot> = [
+        bare_snapshot(0.5f64, 64.0f64, 0.5f64),
+        bare_snapshot(1.5f64, 64.0f64, 0.5f64),
+    ]
+    let snapshots_b: std.Vec<Snapshot> = [bare_snapshot(0.5f64, 64.0f64, 0.5f64)]
+    let left = Recording { status: RECORD_OK, message: "", snapshots: snapshots_a }
+    let right = Recording { status: RECORD_OK, message: "", snapshots: snapshots_b }
+    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", left, right) } {
+        std.sys.Fs.write(
+            "/short.scenario",
+            std.bytes.of_str("version 1\nname short\nstep move x=0.5 y=64 z=0.5\nstep observe\n"),
+        )?
+        let args: std.Vec<str> = [
+            "--server-a", "a.example", "--server-b", "b.example",
+            "--scenario", "/short.scenario", "--json",
+        ]
+        let outcome = run_diff_test(args)
+        assert outcome.code == EXIT_FAILED
+        let report = std.json.decode<DiffTestReport>(outcome.text)?
+        assert report.steps == 2u64
+        assert report.differences == 1u64
+        assert report.snapshot_differences == 1u64
+        assert report.position_differences == 0u64
+        let missing = difference_of_kind(report.details, DIFF_SNAPSHOT)
+        assert missing.step == 2u64
+        assert missing.action == ACTION_OBSERVE
+        assert missing.subject == "step 2"
+        assert missing.field == "snapshot"
+        assert missing.server_a == "present"
+        assert missing.server_b == "missing"
+    }
 }

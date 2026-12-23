@@ -1,0 +1,522 @@
+namespace mc_cli
+
+// ── diff-test scenario files ────────────────────────────────────────────────
+//
+// A scenario is a short, versioned text file that both servers replay. The
+// first directive must be "version 1", an optional "name <word>" may follow,
+// and every further line is one "step <action> key=value ..." entry. Blank
+// lines and "#" comments are skipped. Anything else is refused with the line
+// number, so a typo never reaches a server half-validated.
+
+/// Version of the scenario file format this build reads.
+pub const SCENARIO_VERSION: u64 = 1u64
+
+/// Largest number of steps one scenario may carry.
+pub const SCENARIO_MAX_STEPS: u64 = 4096u64
+
+/// Longest single wait step, in ticks (one minute at twenty ticks a second).
+pub const SCENARIO_MAX_WAIT: u64 = 1200u64
+
+/// The action keywords a scenario step may use.
+pub const ACTION_JOIN: str = "join"
+pub const ACTION_MOVE: str = "move"
+pub const ACTION_LOOK: str = "look"
+pub const ACTION_BREAK: str = "break"
+pub const ACTION_PLACE: str = "place"
+pub const ACTION_WAIT: str = "wait"
+pub const ACTION_OBSERVE: str = "observe"
+
+/// One step of a scenario: an action and the arguments its keyword allows.
+/// Fields the action does not take keep their zero values, so every step has
+/// the same shape when it is handed to a server session.
+pub struct ScenarioStep {
+    /// Position in the step list, starting at one.
+    pub index: u64,
+    pub action: str,
+    /// Player name of a join step.
+    pub user: str,
+    /// Position of a move step.
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    /// View angles of a look step, in degrees.
+    pub yaw: f64,
+    pub pitch: f64,
+    /// Target of a break or place step.
+    pub block_x: i32,
+    pub block_y: i32,
+    pub block_z: i32,
+    /// Block id of a place step; never air.
+    pub block: u16,
+    /// Tick count of a wait step; always at least one.
+    pub ticks: u64,
+}
+
+/// A parsed and validated scenario file.
+pub struct Scenario {
+    pub version: u64,
+    pub name: str,
+    pub steps: std.Vec<ScenarioStep>,
+}
+
+/// The one failure parsing raises: a message naming the line and the problem.
+pub struct ScenarioError {
+    pub message: str,
+}
+
+/// A placeholder for callers that have no scenario yet, such as a failed read.
+pub fn empty_scenario() -> Scenario {
+    let steps: std.Vec<ScenarioStep> = []
+    Scenario { version: 0u64, name: "", steps: steps }
+}
+
+/// The outcome of reading and parsing a scenario file: either the scenario or
+/// the message the command reports, never both.
+pub struct ScenarioLoad {
+    pub ok: bool,
+    /// True when the file was read but refused by validation, which is a
+    /// usage error; false when the file could not be read at all.
+    pub refused: bool,
+    pub message: str,
+    pub scenario: Scenario,
+}
+
+/// Text read from --scenario, or why it could not be read.
+priv struct ScenarioText {
+    ok: bool,
+    message: str,
+    text: str,
+}
+
+/// Reads and parses the scenario file at path. A file that cannot be read or
+/// is not UTF-8 text comes back as ok: false with the reason, the same shape
+/// as a refused parse, so the command has one place to answer from.
+pub fn load_scenario(path: str) -> ScenarioLoad needs { std.sys.Fs } {
+    let read = try {
+        ScenarioText { ok: true, message: "", text: std.sys.Fs.read_text(path)? }
+    } catch {
+        std.sys.IoError { .. } => {
+            ScenarioText { ok: false, message: "cannot read scenario '$path'", text: "" }
+        }
+        std.Malformed { .. } => {
+            ScenarioText { ok: false, message: "scenario '$path' is not UTF-8 text", text: "" }
+        }
+    }
+    if !read.ok {
+        return ScenarioLoad {
+            ok: false, refused: false, message: read.message,
+            scenario: empty_scenario(),
+        }
+    }
+    try {
+        ScenarioLoad { ok: true, refused: false, message: "", scenario: parse_scenario(read.text)? }
+    } catch {
+        ScenarioError { message } => {
+            ScenarioLoad {
+                ok: false, refused: true, message: message,
+                scenario: empty_scenario(),
+            }
+        }
+    }
+}
+
+/// Parses and validates the text of a scenario file. Every refusal names the
+/// source line, and the whole file is refused rather than a prefix accepted.
+pub fn parse_scenario(text: str) -> Scenario fails { ScenarioError } {
+    let lines = std.text.split(text, "\n")
+    let version_seen = false
+    let name_seen = false
+    let name = ""
+    let steps: std.Vec<ScenarioStep> = []
+    let line_no = 0u64
+    for raw in lines {
+        line_no = line_no + 1u64
+        let line = std.text.trim(raw)
+        if line == "" || std.text.starts_with(line, "#") {
+            // Blank line or comment: nothing to validate.
+        } else {
+            let tokens = split_tokens(line)
+            if tokens.len() == 0u64 {
+                // Only whitespace the trim does not strip (tabs): still empty.
+            } else if tokens[0] == "version" {
+                if version_seen || name_seen || steps.len() > 0u64 {
+                    fail ScenarioError {
+                        message: "line ${line_no}: version must be the first line of the scenario",
+                    }
+                }
+                if tokens.len() != 2u64 {
+                    fail ScenarioError { message: "line ${line_no}: version takes one number" }
+                }
+                let parsed = parse_u64_arg(tokens[1])
+                if parsed is .None {
+                    fail ScenarioError {
+                        message: "line ${line_no}: version must be a number, got '${tokens[1]}'",
+                    }
+                }
+                let declared = parsed ?? 0u64
+                if declared != SCENARIO_VERSION {
+                    fail ScenarioError {
+                        message: "line ${line_no}: unsupported scenario version $declared (this build reads version $SCENARIO_VERSION)",
+                    }
+                }
+                version_seen = true
+            } else if tokens[0] == "name" {
+                if !version_seen {
+                    fail ScenarioError {
+                        message: "line ${line_no}: the scenario must start with 'version $SCENARIO_VERSION'",
+                    }
+                }
+                if name_seen || steps.len() > 0u64 {
+                    fail ScenarioError {
+                        message: "line ${line_no}: name must appear once, before the steps",
+                    }
+                }
+                if tokens.len() != 2u64 {
+                    fail ScenarioError { message: "line ${line_no}: name takes one word" }
+                }
+                if tokens[1].len() > 64u64 {
+                    fail ScenarioError {
+                        message: "line ${line_no}: scenario name is longer than 64 bytes",
+                    }
+                }
+                name = tokens[1].clone()
+                name_seen = true
+            } else if tokens[0] == "step" {
+                if !version_seen {
+                    fail ScenarioError {
+                        message: "line ${line_no}: the scenario must start with 'version $SCENARIO_VERSION'",
+                    }
+                }
+                name_seen = true
+                if steps.len() >= SCENARIO_MAX_STEPS {
+                    fail ScenarioError {
+                        message: "line ${line_no}: a scenario holds at most $SCENARIO_MAX_STEPS steps",
+                    }
+                }
+                let step = parse_step(tokens, steps.len() + 1u64, line_no)?
+                steps.push(step)
+            } else if !version_seen {
+                fail ScenarioError {
+                    message: "line ${line_no}: the scenario must start with 'version $SCENARIO_VERSION'",
+                }
+            } else {
+                fail ScenarioError {
+                    message: "line ${line_no}: unknown scenario line '${tokens[0]}'",
+                }
+            }
+        }
+    }
+    if !version_seen {
+        fail ScenarioError { message: "scenario has no 'version $SCENARIO_VERSION' line" }
+    }
+    if steps.len() == 0u64 {
+        fail ScenarioError { message: "scenario has no steps" }
+    }
+    Scenario { version: SCENARIO_VERSION, name: name, steps: steps }
+}
+
+/// Splits one trimmed line on single spaces and drops the empty pieces that
+/// repeated spaces leave behind.
+priv fn split_tokens(line: str) -> std.Vec<str> {
+    let tokens: std.Vec<str> = []
+    for part in std.text.split(line, " ") {
+        if part != "" {
+            tokens.push(part.clone())
+        }
+    }
+    tokens
+}
+
+priv fn has_token(tokens: std.Vec<str>, wanted: str) -> bool {
+    let found = false
+    for token in tokens {
+        if token == wanted {
+            found = true
+        }
+    }
+    found
+}
+
+/// True for the seven keywords a step may start with.
+priv fn known_action(action: str) -> bool {
+    action == ACTION_JOIN
+        || action == ACTION_MOVE
+        || action == ACTION_LOOK
+        || action == ACTION_BREAK
+        || action == ACTION_PLACE
+        || action == ACTION_WAIT
+        || action == ACTION_OBSERVE
+}
+
+/// Rejects NaN and the two infinities, which a scenario may never carry.
+priv fn finite_number(value: f64) -> bool {
+    value == value && value < 1.0e308f64 && value > -1.0e308f64
+}
+
+priv fn parse_number(value: str) -> Option<f64> {
+    let parsed: Option<f64> = try {
+        Option.Some(std.num.parse_f64(value)?)
+    } catch {
+        std.Malformed { .. } => { Option.None }
+    }
+    if parsed is .Some(number) {
+        if finite_number(number) {
+            return Option.Some(number)
+        }
+        return Option.None
+    }
+    Option.None
+}
+
+priv fn parse_i32_arg(value: str) -> Option<i32> {
+    try {
+        Option.Some(std.num.parse_i32(value)?)
+    } catch {
+        std.Malformed { .. } => { Option.None }
+        std.Overflow { .. } => { Option.None }
+    }
+}
+
+priv fn parse_u16_arg(value: str) -> Option<u16> {
+    try {
+        Option.Some(std.num.parse_u16(value)?)
+    } catch {
+        std.Malformed { .. } => { Option.None }
+        std.Overflow { .. } => { Option.None }
+    }
+}
+
+priv fn parse_u64_arg(value: str) -> Option<u64> {
+    try {
+        Option.Some(std.num.parse_u64(value)?)
+    } catch {
+        std.Malformed { .. } => { Option.None }
+        std.Overflow { .. } => { Option.None }
+    }
+}
+
+priv fn blank_step(index: u64, action: str) -> ScenarioStep {
+    ScenarioStep {
+        index: index,
+        action: action.clone(),
+        user: "",
+        x: 0.0f64,
+        y: 0.0f64,
+        z: 0.0f64,
+        yaw: 0.0f64,
+        pitch: 0.0f64,
+        block_x: 0i32,
+        block_y: 0i32,
+        block_z: 0i32,
+        block: 0u16,
+        ticks: 0u64,
+    }
+}
+
+/// Parses one step line. Tokens after the action are key=value pairs; a
+/// duplicate key, a key the action does not take, or a value the action cannot
+/// use refuses the whole scenario.
+priv fn parse_step(
+    tokens: std.Vec<str>,
+    index: u64,
+    line_no: u64,
+) -> ScenarioStep fails { ScenarioError } {
+    if tokens.len() < 2u64 {
+        fail ScenarioError { message: "line ${line_no}: step needs an action" }
+    }
+    let action = tokens[1]
+    if !known_action(action) {
+        fail ScenarioError { message: "line ${line_no}: unknown action '$action'" }
+    }
+    let step = blank_step(index, action)
+    let seen: std.Vec<str> = []
+    let i = 2u64
+    while i < tokens.len() {
+        let argument = tokens[i]
+        let pair = std.text.split(argument, "=")
+        if pair.len() != 2u64 {
+            fail ScenarioError {
+                message: "line ${line_no}: argument '$argument' is not key=value",
+            }
+        }
+        let key = pair[0]
+        let value = pair[1]
+        if key == "" || value == "" {
+            fail ScenarioError {
+                message: "line ${line_no}: argument '$argument' needs a key and a value",
+            }
+        }
+        if has_token(seen, key) {
+            fail ScenarioError { message: "line ${line_no}: duplicate argument '$key'" }
+        }
+        seen.push(key.clone())
+        apply_argument(mut step, action, key, value, line_no)?
+        i = i + 1u64
+    }
+    require_arguments(action, seen, line_no)?
+    step
+}
+
+/// Validates and stores one key=value argument for the step's action.
+priv fn apply_argument(
+    mut step: ScenarioStep,
+    action: str,
+    key: str,
+    value: str,
+    line_no: u64,
+) -> () fails { ScenarioError } {
+    if action == ACTION_JOIN {
+        if key != "user" {
+            fail ScenarioError { message: "line ${line_no}: join does not take '$key'" }
+        }
+        if value.len() > 32u64 {
+            fail ScenarioError {
+                message: "line ${line_no}: join user is longer than 32 bytes",
+            }
+        }
+        step.user = value.clone()
+        return ()
+    }
+    if action == ACTION_MOVE {
+        if key != "x" && key != "y" && key != "z" {
+            fail ScenarioError { message: "line ${line_no}: move does not take '$key'" }
+        }
+        let parsed = parse_number(value)
+        if parsed is .None {
+            fail ScenarioError {
+                message: "line ${line_no}: move $key must be a finite number, got '$value'",
+            }
+        }
+        let number = parsed ?? 0.0f64
+        if key == "x" {
+            step.x = number
+        } else if key == "y" {
+            step.y = number
+        } else {
+            step.z = number
+        }
+        return ()
+    }
+    if action == ACTION_LOOK {
+        if key != "yaw" && key != "pitch" {
+            fail ScenarioError { message: "line ${line_no}: look does not take '$key'" }
+        }
+        let parsed = parse_number(value)
+        if parsed is .None {
+            fail ScenarioError {
+                message: "line ${line_no}: look $key must be a finite number, got '$value'",
+            }
+        }
+        let number = parsed ?? 0.0f64
+        if key == "yaw" {
+            step.yaw = number
+        } else {
+            if number < -90.0f64 || number > 90.0f64 {
+                fail ScenarioError {
+                    message: "line ${line_no}: look pitch must be between -90 and 90, got '$value'",
+                }
+            }
+            step.pitch = number
+        }
+        return ()
+    }
+    if action == ACTION_BREAK || action == ACTION_PLACE {
+        let place_block = key == "block"
+        if key != "x" && key != "y" && key != "z" && !place_block {
+            fail ScenarioError {
+                message: "line ${line_no}: $action does not take '$key'",
+            }
+        }
+        if place_block {
+            if action != ACTION_PLACE {
+                fail ScenarioError { message: "line ${line_no}: break does not take 'block'" }
+            }
+            let parsed = parse_u16_arg(value)
+            if parsed is .None {
+                fail ScenarioError {
+                    message: "line ${line_no}: place block must be a block id from 1 to 65535, got '$value'",
+                }
+            }
+            let id = parsed ?? 0u16
+            if id == 0u16 {
+                fail ScenarioError {
+                    message: "line ${line_no}: place block must be a block id from 1 to 65535, got '$value'",
+                }
+            }
+            step.block = id
+            return ()
+        }
+        let parsed = parse_i32_arg(value)
+        if parsed is .None {
+            fail ScenarioError {
+                message: "line ${line_no}: $action $key must be a whole block coordinate, got '$value'",
+            }
+        }
+        let coordinate = parsed ?? 0i32
+        if key == "x" {
+            step.block_x = coordinate
+        } else if key == "y" {
+            step.block_y = coordinate
+        } else {
+            step.block_z = coordinate
+        }
+        return ()
+    }
+    if action == ACTION_WAIT {
+        if key != "ticks" {
+            fail ScenarioError { message: "line ${line_no}: wait does not take '$key'" }
+        }
+        let parsed = parse_u64_arg(value)
+        if parsed is .None {
+            fail ScenarioError {
+                message: "line ${line_no}: wait ticks must be a whole number, got '$value'",
+            }
+        }
+        let ticks = parsed ?? 0u64
+        if ticks == 0u64 || ticks > SCENARIO_MAX_WAIT {
+            fail ScenarioError {
+                message: "line ${line_no}: wait ticks must be between 1 and $SCENARIO_MAX_WAIT, got '$value'",
+            }
+        }
+        step.ticks = ticks
+        return ()
+    }
+    // observe (and any action without arguments) refuses every argument.
+    fail ScenarioError { message: "line ${line_no}: $action does not take '$key'" }
+}
+
+priv fn need_argument(
+    seen: std.Vec<str>,
+    key: str,
+    action: str,
+    line_no: u64,
+) -> () fails { ScenarioError } {
+    if !has_token(seen, key) {
+        fail ScenarioError { message: "line ${line_no}: $action needs '$key'" }
+    }
+}
+
+/// Refuses a step that left out an argument its action cannot run without.
+priv fn require_arguments(
+    action: str,
+    seen: std.Vec<str>,
+    line_no: u64,
+) -> () fails { ScenarioError } {
+    if action == ACTION_JOIN {
+        need_argument(seen, "user", action, line_no)?
+    } else if action == ACTION_MOVE || action == ACTION_BREAK {
+        need_argument(seen, "x", action, line_no)?
+        need_argument(seen, "y", action, line_no)?
+        need_argument(seen, "z", action, line_no)?
+    } else if action == ACTION_LOOK {
+        need_argument(seen, "yaw", action, line_no)?
+        need_argument(seen, "pitch", action, line_no)?
+    } else if action == ACTION_PLACE {
+        need_argument(seen, "x", action, line_no)?
+        need_argument(seen, "y", action, line_no)?
+        need_argument(seen, "z", action, line_no)?
+        need_argument(seen, "block", action, line_no)?
+    } else if action == ACTION_WAIT {
+        need_argument(seen, "ticks", action, line_no)?
+    }
+}

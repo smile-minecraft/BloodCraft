@@ -402,10 +402,28 @@ pub struct DiffTestReport {
     pub server_a: str,
     pub server_b: str,
     pub scenario: str,
+    pub scenario_version: u64,
+    pub scenario_name: str,
+    pub steps: u64,
+    pub differences: u64,
+    pub position_differences: u64,
+    pub block_differences: u64,
+    pub inventory_differences: u64,
+    pub particle_differences: u64,
+    pub snapshot_differences: u64,
+    pub details: std.Vec<Difference>,
 }
 
-/// `mcbot diff-test --server-a HOST --server-b HOST --scenario NAME [--json]`
-pub fn run_diff_test(args: std.Vec<str>) -> Outcome {
+/// `mcbot diff-test --server-a HOST --server-b HOST --scenario FILE [--json]`
+///
+/// Reads the scenario file both servers replay, asks the server session
+/// service for every step's snapshot, and compares the two recordings. A
+/// scenario file that cannot be read, is not UTF-8 or fails validation is
+/// refused (exit 2 with the offending line); a missing server session backend
+/// reports "not implemented" (exit 3); any difference found between the two
+/// servers fails the run (exit 1) and is listed in the report.
+pub fn run_diff_test(args: std.Vec<str>) -> Outcome
+    needs { std.sys.Fs, ServerSession } {
     let json = wants_flag(args, "--json")
     let outcome = try {
         let parsed: DiffTestArgs = cli.parse(args)?
@@ -416,7 +434,18 @@ pub fn run_diff_test(args: std.Vec<str>) -> Outcome {
     outcome
 }
 
-fn diff_test_outcome(move parsed: DiffTestArgs, json: bool) -> Outcome {
+/// The fixed parts of one diff-test run: the servers addressed and the
+/// scenario that was read, shared by every way the run can end.
+priv struct DiffRun {
+    server_a: str,
+    server_b: str,
+    scenario: str,
+    scenario_version: u64,
+    scenario_name: str,
+}
+
+fn diff_test_outcome(move parsed: DiffTestArgs, json: bool) -> Outcome
+    needs { std.sys.Fs, ServerSession } {
     if parsed.server_a == "" {
         return refuse("diff-test", "diff-test: --server-a must not be empty", json)
     }
@@ -426,25 +455,126 @@ fn diff_test_outcome(move parsed: DiffTestArgs, json: bool) -> Outcome {
     if parsed.scenario == "" {
         return refuse("diff-test", "diff-test: --scenario must not be empty", json)
     }
+    let loaded = load_scenario(parsed.scenario)
+    if !loaded.ok {
+        if loaded.refused {
+            return refuse("diff-test", "diff-test: ${loaded.message}", json)
+        }
+        let run = DiffRun {
+            server_a: parsed.server_a.clone(),
+            server_b: parsed.server_b.clone(),
+            scenario: parsed.scenario.clone(),
+            scenario_version: 0u64,
+            scenario_name: "",
+        }
+        return diff_answer(
+            run, false, EXIT_FAILED, STATUS_FAILED,
+            "diff-test: ${loaded.message}", 0u64, empty_comparison(), json,
+        )
+    }
+    let scenario = loaded.scenario
+    let step_count = scenario.steps.len()
+    let run = DiffRun {
+        server_a: parsed.server_a.clone(),
+        server_b: parsed.server_b.clone(),
+        scenario: parsed.scenario.clone(),
+        scenario_version: scenario.version,
+        scenario_name: scenario.name.clone(),
+    }
+    let steps = scenario.steps.view_of()
+    let answer_a = ServerSession.record(run.server_a, steps)
+    let answer_b = ServerSession.record(run.server_b, steps)
+    if answer_a.status == RECORD_NOT_IMPLEMENTED || answer_b.status == RECORD_NOT_IMPLEMENTED {
+        let message = if answer_a.status == RECORD_NOT_IMPLEMENTED {
+            answer_a.message
+        } else {
+            answer_b.message
+        }
+        return diff_answer(
+            run, false, EXIT_NOT_IMPLEMENTED, STATUS_NOT_IMPLEMENTED,
+            message, step_count, empty_comparison(), json,
+        )
+    }
+    if answer_a.status != RECORD_OK {
+        return diff_answer(
+            run, false, EXIT_FAILED, STATUS_FAILED,
+            "diff-test: server ${run.server_a} failed: ${answer_a.message}",
+            step_count, empty_comparison(), json,
+        )
+    }
+    if answer_b.status != RECORD_OK {
+        return diff_answer(
+            run, false, EXIT_FAILED, STATUS_FAILED,
+            "diff-test: server ${run.server_b} failed: ${answer_b.message}",
+            step_count, empty_comparison(), json,
+        )
+    }
+    let comparison = compare_recordings(steps, answer_a.snapshots, answer_b.snapshots)
+    if comparison.differences.len() == 0u64 {
+        diff_answer(
+            run, true, EXIT_OK, STATUS_OK,
+            "servers agree on every step", step_count, comparison, json,
+        )
+    } else {
+        let count = comparison.differences.len()
+        diff_answer(
+            run, false, EXIT_FAILED, STATUS_FAILED,
+            "found $count difference(s) between the servers",
+            step_count, comparison, json,
+        )
+    }
+}
+
+/// Answers one diff-test run in the form asked for: the structured report
+/// when --json was given, otherwise the summary line and one line per
+/// difference. The exit code is the same in both forms.
+fn diff_answer(
+    run: DiffRun,
+    ok: bool,
+    code: u8,
+    status: str,
+    message: str,
+    steps: u64,
+    comparison: Comparison,
+    json: bool,
+) -> Outcome {
+    let total = comparison.differences.len()
     if json {
         let report = DiffTestReport {
-            ok: false,
+            ok: ok,
             command: "diff-test",
-            status: STATUS_NOT_IMPLEMENTED,
-            exit_code: EXIT_NOT_IMPLEMENTED,
-            message: DIFF_TEST_MISSING,
-            server_a: parsed.server_a,
-            server_b: parsed.server_b,
-            scenario: parsed.scenario,
+            status: status.clone(),
+            exit_code: code,
+            message: message.clone(),
+            server_a: run.server_a.clone(),
+            server_b: run.server_b.clone(),
+            scenario: run.scenario.clone(),
+            scenario_version: run.scenario_version,
+            scenario_name: run.scenario_name.clone(),
+            steps: steps,
+            differences: total,
+            position_differences: comparison.position_differences,
+            block_differences: comparison.block_differences,
+            inventory_differences: comparison.inventory_differences,
+            particle_differences: comparison.particle_differences,
+            snapshot_differences: comparison.snapshot_differences,
+            details: comparison.differences.clone(),
         }
         let text = std.json.encode(report)
-        Outcome { code: EXIT_NOT_IMPLEMENTED, text: "${text}\n" }
+        Outcome { code: code, text: "${text}\n" }
     } else {
-        Outcome {
-            code: EXIT_NOT_IMPLEMENTED,
-            text: "diff-test: $DIFF_TEST_MISSING server-a=${parsed.server_a} server-b=${parsed.server_b} scenario=${parsed.scenario}\n",
-        }
+        let head = "diff-test: $status server-a=${run.server_a} server-b=${run.server_b} scenario=${run.scenario} version=${run.scenario_version} name=${run.scenario_name} steps=$steps differences=$total position=${comparison.position_differences} block=${comparison.block_differences} inventory=${comparison.inventory_differences} particle=${comparison.particle_differences} snapshot=${comparison.snapshot_differences} message=$message"
+        let lines = difference_lines(comparison.differences)
+        Outcome { code: code, text: "${head}\n${lines}" }
     }
+}
+
+fn difference_lines(differences: std.Vec<Difference>) -> str {
+    let text = ""
+    for item in differences {
+        text = "${text}  step ${item.step} (${item.action}) ${item.kind} ${item.subject} ${item.field}: a=${item.server_a} b=${item.server_b}\n"
+    }
+    text
 }
 
 // ── render-selftest ─────────────────────────────────────────────────────────
@@ -566,7 +696,7 @@ fn render_selftest_answer(
 /// exits: the exit code and the text come back to the caller, which is what
 /// lets the tests drive every command.
 pub fn run(args: std.Vec<str>) -> Outcome
-    needs { std.sys.Fs, mc_render.World, mc_render.Entities } {
+    needs { std.sys.Fs, mc_render.World, mc_render.Entities, ServerSession } {
     let command = if args.len() > 0u64 { args[0] } else { "" }
     if command == "--help" || command == "-h" || command == "help" {
         return Outcome { code: EXIT_OK, text: usage_text() }
