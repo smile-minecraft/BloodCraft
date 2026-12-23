@@ -1,0 +1,417 @@
+namespace mc_proto
+
+/// Cap on the dimension names carried by `login`.
+pub const PLAY_MAX_WORLD_NAMES: u64 = 4096u64
+/// Cap on the heightmaps carried by `map_chunk`.
+pub const PLAY_MAX_HEIGHTMAPS: u64 = 64u64
+/// Cap on one heightmap's long array.
+pub const PLAY_MAX_HEIGHTMAP_LONGS: u64 = 4096u64
+/// Cap on one light mask's long array.
+pub const PLAY_MAX_LIGHT_MASK_LONGS: u64 = 1024u64
+/// Cap on the light arrays carried by `map_chunk`.
+pub const PLAY_MAX_LIGHT_ARRAYS: u64 = 512u64
+/// Cap on one light array's byte count.
+pub const PLAY_MAX_LIGHT_BYTES: u64 = 4096u64
+/// Cap on the block entities carried by `map_chunk`.
+pub const PLAY_MAX_BLOCK_ENTITIES: u64 = 8192u64
+/// Cap on the ids carried by `entity_destroy`.
+pub const PLAY_MAX_ENTITY_IDS: u64 = 8192u64
+/// Cap on the records carried by `multi_block_change`.
+pub const PLAY_MAX_MULTI_BLOCKS: u64 = 65536u64
+/// Cap on the items carried by `window_items`.
+pub const PLAY_MAX_WINDOW_SLOTS: u64 = 4096u64
+/// Cap on the changed slots carried by `window_click`.
+pub const PLAY_MAX_CHANGED_SLOTS: u64 = 4096u64
+/// Cap on the component hashes carried by one `HashedSlot`.
+pub const PLAY_MAX_HASHED_COMPONENTS: u64 = 1024u64
+
+/// Bit 0 of `MovementFlags`: the player is on the ground.
+pub const PLAY_MOVE_ON_GROUND: u8 = 1u8
+/// Bit 1 of `MovementFlags`: the player touched a wall sideways.
+pub const PLAY_MOVE_HORIZONTAL_COLLISION: u8 = 2u8
+
+/// Bit 0 of the `position` update relatives: x is absolute.
+pub const PLAY_REL_X: u32 = 1u32
+/// Bit 1: y is absolute.
+pub const PLAY_REL_Y: u32 = 2u32
+/// Bit 2: z is absolute.
+pub const PLAY_REL_Z: u32 = 4u32
+/// Bit 3: yaw is absolute.
+pub const PLAY_REL_YAW: u32 = 8u32
+/// Bit 4: pitch is absolute.
+pub const PLAY_REL_PITCH: u32 = 16u32
+/// Bit 5: dx is zero and unused.
+pub const PLAY_REL_DX: u32 = 32u32
+/// Bit 6: dy is zero and unused.
+pub const PLAY_REL_DY: u32 = 64u32
+/// Bit 7: dz is zero and unused.
+pub const PLAY_REL_DZ: u32 = 128u32
+/// Bit 8: the ninth flag the pinned `position` table lists.
+pub const PLAY_REL_NINTH: u32 = 256u32
+
+/// A block position, as the `position` bitfield packs it: x and z in 26
+/// signed bits each, y in 12 signed bits.
+@derive(Copy, Eq)
+pub struct PlayBlockPos {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+/// A chunk column position.
+@derive(Copy, Eq)
+pub struct PlayChunkPos {
+    pub x: i32
+    pub z: i32
+}
+
+/// A big-endian 128-bit identifier: two wire u64 words.
+@derive(Copy, Eq)
+pub struct PlayUuid {
+    pub msb: u64
+    pub lsb: u64
+}
+
+/// A three-component vector.
+@derive(Copy)
+pub struct PlayVec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// A two-component f32 vector, as `vec2f` carries it.
+@derive(Copy)
+pub struct PlayVec2 {
+    pub x: f32
+    pub y: f32
+}
+
+/// The four game modes the `login` mapper names.
+@derive(Copy, Eq)
+pub enum PlayGamemode {
+    Survival
+    Creative
+    Adventure
+    Spectator
+}
+
+/// The two hands the `block_place`, `use_item` and `use_entity` mappers name.
+@derive(Copy, Eq)
+pub enum PlayHand {
+    MainHand
+    OffHand
+}
+
+/// The heightmap kinds the `map_chunk` mapper names.
+@derive(Copy, Eq)
+pub enum PlayHeightmapKind {
+    WorldSurfaceWg
+    WorldSurface
+    OceanFloorWg
+    OceanFloor
+    MotionBlocking
+    MotionBlockingNoLeaves
+}
+
+/// Reads a value through the shared codec, keeping its typed error verbatim.
+pub fn play_get_u8(input: [u8], at: u64) -> (u8, u64) fails { PlayError } {
+    let v = try { get_u8(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Reads an i8, keeping the shared codec's error.
+pub fn play_get_i8(input: [u8], at: u64) -> (i8, u64) fails { PlayError } {
+    let v = try { get_i8(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Reads a boolean, keeping the shared codec's error.
+pub fn play_get_bool(input: [u8], at: u64) -> (bool, u64) fails { PlayError } {
+    let v = try { get_bool(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Reads an i16, keeping the shared codec's error.
+pub fn play_get_i16(input: [u8], at: u64) -> (i16, u64) fails { PlayError } {
+    let v = try { get_i16(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Reads a u32, keeping the shared codec's error.
+pub fn play_get_u32(input: [u8], at: u64) -> (u32, u64) fails { PlayError } {
+    let v = try { get_u32(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Reads an i32, keeping the shared codec's error.
+pub fn play_get_i32(input: [u8], at: u64) -> (i32, u64) fails { PlayError } {
+    let v = try { get_i32(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Reads a u64, keeping the shared codec's error.
+pub fn play_get_u64(input: [u8], at: u64) -> (u64, u64) fails { PlayError } {
+    let v = try { get_u64(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Reads an i64, keeping the shared codec's error.
+pub fn play_get_i64(input: [u8], at: u64) -> (i64, u64) fails { PlayError } {
+    let v = try { get_i64(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Reads an f32, keeping the shared codec's error.
+pub fn play_get_f32(input: [u8], at: u64) -> (f32, u64) fails { PlayError } {
+    let v = try { get_f32(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Reads an f64, keeping the shared codec's error.
+pub fn play_get_f64(input: [u8], at: u64) -> (f64, u64) fails { PlayError } {
+    let v = try { get_f64(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Reads a VarInt, keeping the shared codec's error.
+pub fn play_get_var_u32(input: [u8], at: u64) -> (u32, u64) fails { PlayError } {
+    let v = try { get_var_u32(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Reads a string under the shared string cap, keeping the codec's error.
+pub fn play_get_string(input: [u8], at: u64) -> (str, u64) fails { PlayError } {
+    let v = try { get_string_default(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Reads a VarInt-prefixed byte array under `limit`.
+pub fn play_get_byte_array(input: [u8], at: u64, limit: u64) -> (Vec<u8>, u64) fails { PlayError } {
+    let v = try { get_byte_array(input, at, limit)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Reads a tagged NBT value, keeping the shared codec's error.
+pub fn play_get_nbt(input: [u8], at: u64) -> (Nbt, u64) fails { PlayError } {
+    let v = try { get_nbt(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Reads an `anonOptionalNbt` field: TAG_End alone is absent, anything else is
+/// a full tagged value that starts at the same offset.
+pub fn play_get_optional_nbt(input: [u8], at: u64) -> (Option<Nbt>, u64) fails { PlayError } {
+    let (tag, next) = play_get_u8(input, at)?
+    if tag == NBT_END {
+        (Option.None, next)
+    } else {
+        let (value, end) = play_get_nbt(input, at)?
+        (Option.Some(value), end)
+    }
+}
+
+/// Appends an `anonOptionalNbt` field.
+pub fn play_put_optional_nbt(mut out: Vec<u8>, value: Option<Nbt>) -> u64 fails { PlayError } {
+    match value {
+        .None => {
+            put_u8(mut out, NBT_END)
+            1u64
+        },
+        .Some(v) => play_put_nbt(mut out, v)?,
+    }
+}
+
+/// Appends a tagged NBT value, keeping the shared codec's error.
+pub fn play_put_nbt(mut out: Vec<u8>, value: Nbt) -> u64 fails { PlayError } {
+    let written = try { put_nbt(mut out, value)? } catch { e => { fail .Codec(e) } }
+    written
+}
+
+/// Reads a data component slot, keeping the shared codec's error.
+pub fn play_get_slot(input: [u8], at: u64) -> (Slot, u64) fails { PlayError } {
+    let v = try { get_slot(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Appends a data component slot, keeping the shared codec's error.
+pub fn play_put_slot(mut out: Vec<u8>, value: Slot) -> u64 fails { PlayError } {
+    let written = try { put_slot(mut out, value)? } catch { e => { fail .Codec(e) } }
+    written
+}
+
+/// Reads a VarInt element count and refuses anything past `limit`.
+pub fn play_count(input: [u8], at: u64, limit: u64) -> (u64, u64) fails { PlayError } {
+    let (raw, next) = play_get_var_u32(input, at)?
+    let count = std.u32.to_u64(raw)
+    if count > limit {
+        fail .TooMany { at: at, count: count, limit: limit }
+    }
+    (count, next)
+}
+
+/// Checks that a fixed-width byte field holds exactly `expected` bytes.
+pub fn play_fixed_len(at: u64, len: u64, expected: u64) -> u64 fails { PlayError } {
+    if len != expected {
+        fail .BadFixedLength { at: at, len: len, expected: expected }
+    }
+    len
+}
+
+/// Folds a signed field into the low `bits` of a bitfield, refusing values
+/// that do not fit the width the protocol gives the field.
+pub fn play_field_bits(value: i32, bits: u8, at: u64) -> u64 fails { PlayError } {
+    let half = std.u64.to_i32(1u64 << std.u8.to_u32(bits - 1u8))
+    let lo = 0i32 - half
+    let hi = half - 1i32
+    if value < lo || value > hi {
+        fail .BitfieldRange { at: at, value: value, bits: bits }
+    }
+    std.i32.to_u64(value) & ((1u64 << std.u8.to_u32(bits)) - 1u64)
+}
+
+/// Unfolds a two's complement field of `bits` bits from a bitfield word.
+pub fn play_unfield(bits_word: u64, bits: u8) -> i32 {
+    let width = std.u8.to_u32(bits)
+    let mask = (1u64 << width) - 1u64
+    let raw = bits_word & mask
+    let sign = 1u64 << std.u8.to_u32(bits - 1u8)
+    if raw >= sign {
+        std.u64.to_i32(raw) - std.u64.to_i32(1u64 << width)
+    } else {
+        std.u64.to_i32(raw)
+    }
+}
+
+/// Reads the `position` bitfield: x 26 bits, z 26 bits, y 12 bits, all signed.
+pub fn get_play_block_pos(input: [u8], at: u64) -> (PlayBlockPos, u64) fails { PlayError } {
+    let (packed, next) = play_get_u64(input, at)?
+    let x = play_unfield(packed >> 38u32, 26u8)
+    let z = play_unfield(packed >> 12u32, 26u8)
+    let y = play_unfield(packed, 12u8)
+    (PlayBlockPos { x: x, y: y, z: z }, next)
+}
+
+/// Appends the `position` bitfield.
+pub fn put_play_block_pos(mut out: Vec<u8>, pos: PlayBlockPos) -> u64 fails { PlayError } {
+    let at = out.len()
+    let packed = (play_field_bits(pos.x, 26u8, at)? << 38u32)
+        | (play_field_bits(pos.z, 26u8, at)? << 12u32)
+        | play_field_bits(pos.y, 12u8, at)?
+    put_u64(mut out, packed)
+    8u64
+}
+
+/// Reads a UUID as two big-endian u64 words.
+pub fn get_play_uuid(input: [u8], at: u64) -> (PlayUuid, u64) fails { PlayError } {
+    let (msb, p1) = play_get_u64(input, at)?
+    let (lsb, p2) = play_get_u64(input, p1)?
+    (PlayUuid { msb: msb, lsb: lsb }, p2)
+}
+
+/// Appends a UUID as two big-endian u64 words.
+pub fn put_play_uuid(mut out: Vec<u8>, value: PlayUuid) -> u64 {
+    put_u64(mut out, value.msb)
+    put_u64(mut out, value.lsb)
+    16u64
+}
+
+/// Reads a `vec2f` field.
+pub fn get_play_vec2(input: [u8], at: u64) -> (PlayVec2, u64) fails { PlayError } {
+    let (x, p1) = play_get_f32(input, at)?
+    let (y, p2) = play_get_f32(input, p1)?
+    (PlayVec2 { x: x, y: y }, p2)
+}
+
+/// Appends a `vec2f` field.
+pub fn put_play_vec2(mut out: Vec<u8>, value: PlayVec2) -> u64 {
+    put_f32(mut out, value.x)
+    put_f32(mut out, value.y)
+    8u64
+}
+
+/// Bit 0 of `MovementFlags`.
+pub fn play_movement_flag(value: u8, flag: u8) -> bool {
+    (value & flag) == flag
+}
+
+/// The wire byte of the `login` game mode mapper.
+pub fn play_gamemode_code(value: PlayGamemode) -> u8 {
+    match value {
+        PlayGamemode.Survival => 0u8,
+        PlayGamemode.Creative => 1u8,
+        PlayGamemode.Adventure => 2u8,
+        PlayGamemode.Spectator => 3u8,
+    }
+}
+
+/// Decodes the `login` game mode mapper; any value past its table is refused.
+pub fn play_gamemode_from(value: i8, at: u64) -> PlayGamemode fails { PlayError } {
+    if value == 0i8 {
+        PlayGamemode.Survival
+    } else if value == 1i8 {
+        PlayGamemode.Creative
+    } else if value == 2i8 {
+        PlayGamemode.Adventure
+    } else if value == 3i8 {
+        PlayGamemode.Spectator
+    } else {
+        fail .BadMapped { at: at, value: std.u8.to_u32(std.i8.to_u8(value)) }
+    }
+}
+
+/// The wire VarInt of the hand mapper.
+pub fn play_hand_code(value: PlayHand) -> u32 {
+    match value {
+        PlayHand.MainHand => 0u32,
+        PlayHand.OffHand => 1u32,
+    }
+}
+
+/// Decodes the hand mapper; any value past its table is refused.
+pub fn play_hand_from(value: u32, at: u64) -> PlayHand fails { PlayError } {
+    if value == 0u32 {
+        PlayHand.MainHand
+    } else if value == 1u32 {
+        PlayHand.OffHand
+    } else {
+        fail .BadMapped { at: at, value: value }
+    }
+}
+
+/// The wire VarInt of the `map_chunk` heightmap mapper.
+pub fn play_heightmap_code(value: PlayHeightmapKind) -> u32 {
+    match value {
+        PlayHeightmapKind.WorldSurfaceWg => 0u32,
+        PlayHeightmapKind.WorldSurface => 1u32,
+        PlayHeightmapKind.OceanFloorWg => 2u32,
+        PlayHeightmapKind.OceanFloor => 3u32,
+        PlayHeightmapKind.MotionBlocking => 4u32,
+        PlayHeightmapKind.MotionBlockingNoLeaves => 5u32,
+    }
+}
+
+/// Decodes the `map_chunk` heightmap mapper.
+pub fn play_heightmap_from(value: u32, at: u64) -> PlayHeightmapKind fails { PlayError } {
+    if value == 0u32 {
+        PlayHeightmapKind.WorldSurfaceWg
+    } else if value == 1u32 {
+        PlayHeightmapKind.WorldSurface
+    } else if value == 2u32 {
+        PlayHeightmapKind.OceanFloorWg
+    } else if value == 3u32 {
+        PlayHeightmapKind.OceanFloor
+    } else if value == 4u32 {
+        PlayHeightmapKind.MotionBlocking
+    } else if value == 5u32 {
+        PlayHeightmapKind.MotionBlockingNoLeaves
+    } else {
+        fail .BadMapped { at: at, value: value }
+    }
+}
+/// Refuses a collection longer than the play decoder allows.
+pub fn play_check_len(at: u64, count: u64, limit: u64) -> u64 fails { PlayError } {
+    if count > limit {
+        fail .TooMany { at: at, count: count, limit: limit }
+    }
+    count
+}

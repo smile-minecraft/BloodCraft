@@ -1,0 +1,100 @@
+namespace mc_proto
+
+/// Largest magnitude the `lpVec3` packing keeps before clamping.
+pub const PLAY_LP_ABS_MIN: f64 = 3.051944088384301e-5f64
+
+/// Largest magnitude the `lpVec3` packing keeps before clamping.
+pub const PLAY_LP_ABS_MAX: f64 = 1.7179869183e10f64
+
+/// Highest quantized value the 15-bit component field names.
+pub const PLAY_LP_MAX_QUANTIZED: u64 = 32766u64
+
+fn play_lp_abs(value: f64) -> f64 {
+    std.f64.abs(value)
+}
+
+fn play_lp_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn play_lp_sanitize(value: f64) -> f64 {
+    if value > PLAY_LP_ABS_MAX {
+        PLAY_LP_ABS_MAX
+    } else if value < 0.0f64 - PLAY_LP_ABS_MAX {
+        0.0f64 - PLAY_LP_ABS_MAX
+    } else {
+        value
+    }
+}
+
+/// Quantizes one normalized component into the 15-bit field.
+fn play_lp_pack(value: f64) -> u64 {
+    ((value * 0.5f64 + 0.5f64) * 32766.0f64 + 0.5f64).floor().to_u64()
+}
+
+/// Restores one 15-bit field into a normalized component.
+fn play_lp_unpack(word: u64) -> f64 {
+    let raw = word & 32767u64
+    let capped = if raw > PLAY_LP_MAX_QUANTIZED { PLAY_LP_MAX_QUANTIZED } else { raw }
+    capped.to_f64() * 2.0f64 / 32766.0f64 - 1.0f64
+}
+
+/// Reads an `lpVec3` field: a single zero byte for the zero vector, otherwise
+/// two little-endian marker bytes, a big-endian word of three 15-bit
+/// components, and a VarInt scale continuation past the first four scales.
+pub fn get_play_lp_vec3(input: [u8], at: u64) -> (PlayVec3, u64) fails { PlayError } {
+    let (first, p1) = play_get_u8(input, at)?
+    if first == 0u8 {
+        (PlayVec3 { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, p1)
+    } else {
+        let (second, p2) = play_get_u8(input, p1)?
+        let (high, p3) = play_get_u32(input, p2)?
+        let packed = (std.u32.to_u64(high) << 16u32)
+            | (std.u8.to_u64(second) << 8u32)
+            | std.u8.to_u64(first)
+        let scale = std.u8.to_u64(first & 3u8)
+        let end = p3
+        if (first & 4u8) == 4u8 {
+            let (extra, p4) = play_get_var_u32(input, p3)?
+            scale = scale | (std.u32.to_u64(extra) << 2u32)
+            end = p4
+        }
+        let sf = scale.to_f64()
+        (PlayVec3 {
+            x: play_lp_unpack(packed >> 3u32) * sf,
+            y: play_lp_unpack(packed >> 18u32) * sf,
+            z: play_lp_unpack(packed >> 33u32) * sf,
+        }, end)
+    }
+}
+
+/// Appends an `lpVec3` field.
+pub fn put_play_lp_vec3(mut out: Vec<u8>, value: PlayVec3) -> u64 fails { PlayError } {
+    let x = play_lp_sanitize(value.x)
+    let y = play_lp_sanitize(value.y)
+    let z = play_lp_sanitize(value.z)
+    let chessboard = play_lp_max(play_lp_max(play_lp_abs(x), play_lp_abs(y)), play_lp_abs(z))
+    if chessboard >= PLAY_LP_ABS_MIN {
+        let scale_f = chessboard.ceil()
+        let scale = scale_f.to_i64()
+        let partial = (scale & 3i64) != scale
+        let markers = if partial { (scale & 3i64) | 4i64 } else { scale }
+        let markers_bits = std.i64.to_u64(markers)
+        let packed = markers_bits
+            | (play_lp_pack(x / scale_f) << 3u32)
+            | (play_lp_pack(y / scale_f) << 18u32)
+            | (play_lp_pack(z / scale_f) << 33u32)
+        put_u8(mut out, std.u64.to_u8(packed & 255u64))
+        put_u8(mut out, std.u64.to_u8((packed >> 8u32) & 255u64))
+        put_u32(mut out, std.u64.to_u32(packed >> 16u32))
+        let cont = std.i64.to_u64(scale) >> 2u32
+        if partial {
+            6u64 + put_var_u32(mut out, std.u64.to_u32(cont))
+        } else {
+            6u64
+        }
+    } else {
+        put_u8(mut out, 0u8)
+        1u64
+    }
+}

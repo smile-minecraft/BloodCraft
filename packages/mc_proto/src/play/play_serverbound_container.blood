@@ -1,0 +1,279 @@
+namespace mc_proto
+
+/// One component hash a `HashedSlot` carries.
+@derive(Copy, Eq)
+pub struct PlayHashedComponent {
+    pub kind: u32
+    pub hash: i32
+}
+
+/// The hashed slot `window_click` echoes back so the server can verify the
+/// client's prediction without shipping full component payloads.
+pub struct PlayHashedSlot {
+    pub item_id: u32
+    pub item_count: u32
+    pub components: Vec<PlayHashedComponent>
+    pub removed_components: Vec<u32>
+}
+
+/// One changed slot `window_click` declares.
+pub struct PlayChangedSlot {
+    pub location: i16
+    pub item: Option<PlayHashedSlot>
+}
+
+/// `window_click` (play, serverbound).
+pub struct PlayServerWindowClick {
+    pub window_id: u32
+    pub state_id: u32
+    pub slot: i16
+    pub mouse_button: i8
+    pub mode: u32
+    pub changed_slots: Vec<PlayChangedSlot>
+    pub cursor_item: Option<PlayHashedSlot>
+}
+
+/// `close_window` (play, serverbound).
+pub struct PlayServerCloseWindow {
+    pub window_id: u32
+}
+
+/// `use_entity` (play, serverbound): interact with or attack an entity.
+pub struct PlayServerUseEntity {
+    pub target: u32
+    pub hand: PlayHand
+    pub location: PlayVec3
+    pub sneaking: bool
+}
+
+/// `block_place` (play, serverbound).
+pub struct PlayServerBlockPlace {
+    pub hand: PlayHand
+    pub location: PlayBlockPos
+    pub direction: u32
+    pub cursor_x: f32
+    pub cursor_y: f32
+    pub cursor_z: f32
+    pub inside_block: bool
+    pub world_border_hit: bool
+    pub sequence: u32
+}
+
+/// `use_item` (play, serverbound).
+pub struct PlayServerUseItem {
+    pub hand: PlayHand
+    pub sequence: u32
+    pub rotation: PlayVec2
+}
+
+/// Reads one `HashedSlot`.
+pub fn get_play_hashed_slot(input: [u8], at: u64) -> (PlayHashedSlot, u64) fails { PlayError } {
+    let (item_id, p1) = play_get_var_u32(input, at)?
+    let (item_count, p2) = play_get_var_u32(input, p1)?
+    let (component_count, p3) = play_count(input, p2, PLAY_MAX_HASHED_COMPONENTS)?
+    let components = Vec.new<PlayHashedComponent>()
+    let pos = p3
+    for i in 0..component_count {
+        let (kind, q1) = play_get_component_type(input, pos)?
+        let (hash, q2) = play_get_i32(input, q1)?
+        components.push(PlayHashedComponent { kind: kind, hash: hash })
+        pos = q2
+    }
+    let (removed_count, p4) = play_count(input, pos, PLAY_MAX_HASHED_COMPONENTS)?
+    let removed = Vec.new<u32>()
+    let pos2 = p4
+    for i in 0..removed_count {
+        let (kind, q) = play_get_component_type(input, pos2)?
+        removed.push(kind)
+        pos2 = q
+    }
+    (PlayHashedSlot {
+        item_id: item_id,
+        item_count: item_count,
+        components: components,
+        removed_components: removed,
+    }, pos2)
+}
+
+/// Appends one `HashedSlot`.
+pub fn put_play_hashed_slot(mut out: Vec<u8>, value: PlayHashedSlot) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_var_u32(mut out, value.item_id)
+    put_var_u32(mut out, value.item_count)
+    let component_count = value.components.len()
+    let _ = play_check_len(out.len(), component_count, PLAY_MAX_HASHED_COMPONENTS)?
+    put_var_u32(mut out, std.u64.to_u32(component_count))
+    for component in value.components {
+        let _ = put_play_component_type(mut out, component.kind)?
+        put_i32(mut out, component.hash)
+    }
+    let removed_count = value.removed_components.len()
+    let _ = play_check_len(out.len(), removed_count, PLAY_MAX_HASHED_COMPONENTS)?
+    put_var_u32(mut out, std.u64.to_u32(removed_count))
+    for kind in value.removed_components {
+        let _ = put_play_component_type(mut out, kind)?
+    }
+    out.len() - start
+}
+
+/// Reads an optional `HashedSlot`: one bool, then the slot when present.
+pub fn get_play_optional_hashed_slot(input: [u8], at: u64) -> (Option<PlayHashedSlot>, u64) fails { PlayError } {
+    let (present, p1) = play_get_bool(input, at)?
+    if present {
+        let (slot, p2) = get_play_hashed_slot(input, p1)?
+        (Option.Some(slot), p2)
+    } else {
+        (Option.None, p1)
+    }
+}
+
+/// Appends an optional `HashedSlot`.
+pub fn put_play_optional_hashed_slot(mut out: Vec<u8>, value: Option<PlayHashedSlot>) -> u64 fails { PlayError } {
+    let start = out.len()
+    match value {
+        Option.None => put_bool(mut out, false),
+        Option.Some(slot) => {
+            put_bool(mut out, true)
+            let _ = put_play_hashed_slot(mut out, slot)?
+        },
+    }
+    out.len() - start
+}
+
+/// Reads a `window_click`.
+pub fn get_play_server_window_click(input: [u8], at: u64) -> (PlayServerWindowClick, u64) fails { PlayError } {
+    let (window_id, p1) = play_get_var_u32(input, at)?
+    let (state_id, p2) = play_get_var_u32(input, p1)?
+    let (slot, p3) = play_get_i16(input, p2)?
+    let (mouse_button, p4) = play_get_i8(input, p3)?
+    let (mode, p5) = play_get_var_u32(input, p4)?
+    let (changed_count, p6) = play_count(input, p5, PLAY_MAX_CHANGED_SLOTS)?
+    let changed = Vec.new<PlayChangedSlot>()
+    let pos = p6
+    for i in 0..changed_count {
+        let (location, q1) = play_get_i16(input, pos)?
+        let (item, q2) = get_play_optional_hashed_slot(input, q1)?
+        changed.push(PlayChangedSlot { location: location, item: item })
+        pos = q2
+    }
+    let (cursor_item, p7) = get_play_optional_hashed_slot(input, pos)?
+    (PlayServerWindowClick {
+        window_id: window_id,
+        state_id: state_id,
+        slot: slot,
+        mouse_button: mouse_button,
+        mode: mode,
+        changed_slots: changed,
+        cursor_item: cursor_item,
+    }, p7)
+}
+
+/// Appends a `window_click`.
+pub fn put_play_server_window_click(mut out: Vec<u8>, value: PlayServerWindowClick) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_var_u32(mut out, value.window_id)
+    put_var_u32(mut out, value.state_id)
+    put_i16(mut out, value.slot)
+    put_i8(mut out, value.mouse_button)
+    put_var_u32(mut out, value.mode)
+    let changed_count = value.changed_slots.len()
+    let _ = play_check_len(out.len(), changed_count, PLAY_MAX_CHANGED_SLOTS)?
+    put_var_u32(mut out, std.u64.to_u32(changed_count))
+    for changed in value.changed_slots {
+        put_i16(mut out, changed.location)
+        let _ = put_play_optional_hashed_slot(mut out, changed.item)?
+    }
+    let _ = put_play_optional_hashed_slot(mut out, value.cursor_item)?
+    out.len() - start
+}
+
+/// Reads a serverbound `close_window`.
+pub fn get_play_server_close_window(input: [u8], at: u64) -> (PlayServerCloseWindow, u64) fails { PlayError } {
+    let (window_id, next) = play_get_var_u32(input, at)?
+    (PlayServerCloseWindow { window_id: window_id }, next)
+}
+
+/// Appends a serverbound `close_window`.
+pub fn put_play_server_close_window(mut out: Vec<u8>, value: PlayServerCloseWindow) -> u64 {
+    let start = out.len()
+    put_var_u32(mut out, value.window_id)
+    out.len() - start
+}
+
+/// Reads a `use_entity`.
+pub fn get_play_server_use_entity(input: [u8], at: u64) -> (PlayServerUseEntity, u64) fails { PlayError } {
+    let (target, p1) = play_get_var_u32(input, at)?
+    let (hand_raw, p2) = play_get_var_u32(input, p1)?
+    let hand = play_hand_from(hand_raw, p1)?
+    let (location, p3) = get_play_lp_vec3(input, p2)?
+    let (sneaking, p4) = play_get_bool(input, p3)?
+    (PlayServerUseEntity { target: target, hand: hand, location: location, sneaking: sneaking }, p4)
+}
+
+/// Appends a `use_entity`.
+pub fn put_play_server_use_entity(mut out: Vec<u8>, value: PlayServerUseEntity) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_var_u32(mut out, value.target)
+    put_var_u32(mut out, play_hand_code(value.hand))
+    let _ = put_play_lp_vec3(mut out, value.location)?
+    put_bool(mut out, value.sneaking)
+    out.len() - start
+}
+
+/// Reads a `block_place`.
+pub fn get_play_server_block_place(input: [u8], at: u64) -> (PlayServerBlockPlace, u64) fails { PlayError } {
+    let (hand_raw, p1) = play_get_var_u32(input, at)?
+    let hand = play_hand_from(hand_raw, p1)?
+    let (location, p2) = get_play_block_pos(input, p1)?
+    let (direction, p3) = play_get_var_u32(input, p2)?
+    let (cursor_x, p4) = play_get_f32(input, p3)?
+    let (cursor_y, p5) = play_get_f32(input, p4)?
+    let (cursor_z, p6) = play_get_f32(input, p5)?
+    let (inside_block, p7) = play_get_bool(input, p6)?
+    let (world_border_hit, p8) = play_get_bool(input, p7)?
+    let (sequence, p9) = play_get_var_u32(input, p8)?
+    (PlayServerBlockPlace {
+        hand: hand,
+        location: location,
+        direction: direction,
+        cursor_x: cursor_x,
+        cursor_y: cursor_y,
+        cursor_z: cursor_z,
+        inside_block: inside_block,
+        world_border_hit: world_border_hit,
+        sequence: sequence,
+    }, p9)
+}
+
+/// Appends a `block_place`.
+pub fn put_play_server_block_place(mut out: Vec<u8>, value: PlayServerBlockPlace) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_var_u32(mut out, play_hand_code(value.hand))
+    let _ = put_play_block_pos(mut out, value.location)?
+    put_var_u32(mut out, value.direction)
+    put_f32(mut out, value.cursor_x)
+    put_f32(mut out, value.cursor_y)
+    put_f32(mut out, value.cursor_z)
+    put_bool(mut out, value.inside_block)
+    put_bool(mut out, value.world_border_hit)
+    put_var_u32(mut out, value.sequence)
+    out.len() - start
+}
+
+/// Reads a `use_item`.
+pub fn get_play_server_use_item(input: [u8], at: u64) -> (PlayServerUseItem, u64) fails { PlayError } {
+    let (hand_raw, p1) = play_get_var_u32(input, at)?
+    let hand = play_hand_from(hand_raw, at)?
+    let (sequence, p2) = play_get_var_u32(input, p1)?
+    let (rotation, p3) = get_play_vec2(input, p2)?
+    (PlayServerUseItem { hand: hand, sequence: sequence, rotation: rotation }, p3)
+}
+
+/// Appends a `use_item`.
+pub fn put_play_server_use_item(mut out: Vec<u8>, value: PlayServerUseItem) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_var_u32(mut out, play_hand_code(value.hand))
+    put_var_u32(mut out, value.sequence)
+    let _ = put_play_vec2(mut out, value.rotation)
+    out.len() - start
+}

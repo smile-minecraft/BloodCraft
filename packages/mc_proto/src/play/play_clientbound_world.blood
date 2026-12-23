@@ -1,0 +1,383 @@
+namespace mc_proto
+
+/// One heightmap `map_chunk` carries: its mapped kind and long array.
+pub struct PlayHeightmap {
+    pub kind: PlayHeightmapKind
+    pub data: Vec<i64>
+}
+
+/// One block entity `map_chunk` carries: packed section x/z nibbles, y, type
+/// and an optional tagged NBT payload.
+pub struct PlayBlockEntity {
+    pub x: u8
+    pub y: i16
+    pub z: u8
+    pub kind: u32
+    pub nbt: Option<Nbt>
+}
+
+/// `map_chunk` (play): the chunk column the server streams to the client.
+pub struct PlayMapChunk {
+    pub x: i32
+    pub z: i32
+    pub heightmaps: Vec<PlayHeightmap>
+    pub chunk_data: Vec<u8>
+    pub block_entities: Vec<PlayBlockEntity>
+    pub sky_light_mask: Vec<i64>
+    pub block_light_mask: Vec<i64>
+    pub empty_sky_light_mask: Vec<i64>
+    pub empty_block_light_mask: Vec<i64>
+    pub sky_light: Vec<Vec<u8>>
+    pub block_light: Vec<Vec<u8>>
+}
+
+/// `unload_chunk` (play). protocol.json puts chunkZ before chunkX on the wire.
+pub struct PlayUnloadChunk {
+    pub x: i32
+    pub z: i32
+}
+
+/// `block_change` (play).
+pub struct PlayBlockChange {
+    pub location: PlayBlockPos
+    pub kind: u32
+}
+
+/// The packed `multi_block_change` chunk position: x 22 bits, z 22 bits, y 20
+/// bits, all signed.
+@derive(Copy, Eq)
+pub struct PlayMultiBlockChunk {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+/// `multi_block_change` (play).
+pub struct PlayMultiBlockChange {
+    pub chunk: PlayMultiBlockChunk
+    pub records: Vec<u32>
+}
+
+/// `world_particles` (play).
+pub struct PlayWorldParticles {
+    pub long_distance: bool
+    pub always_show: bool
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub offset_x: f32
+    pub offset_y: f32
+    pub offset_z: f32
+    pub velocity_offset: f32
+    pub amount: i32
+    pub particle: PlayParticle
+}
+
+/// Reads a `multi_block_change` chunk bitfield: x 22 bits, z 22 bits, y 20
+/// bits, packed big-endian and signed in each field.
+pub fn get_play_multi_block_chunk(input: [u8], at: u64) -> (PlayMultiBlockChunk, u64) fails { PlayError } {
+    let (packed, next) = play_get_u64(input, at)?
+    let x = play_unfield(packed >> 42u32, 22u8)
+    let z = play_unfield(packed >> 20u32, 22u8)
+    let y = play_unfield(packed, 20u8)
+    (PlayMultiBlockChunk { x: x, y: y, z: z }, next)
+}
+
+/// Appends a `multi_block_change` chunk bitfield.
+pub fn put_play_multi_block_chunk(mut out: Vec<u8>, value: PlayMultiBlockChunk) -> u64 fails { PlayError } {
+    let at = out.len()
+    let packed = (play_field_bits(value.x, 22u8, at)? << 42u32)
+        | (play_field_bits(value.z, 22u8, at)? << 20u32)
+        | play_field_bits(value.y, 20u8, at)?
+    put_u64(mut out, packed)
+    8u64
+}
+
+/// Reads the nibble-packed block entity bitfield: x 4 bits, z 4 bits.
+pub fn get_play_block_entity(input: [u8], at: u64) -> (PlayBlockEntity, u64) fails { PlayError } {
+    let (packed, p1) = play_get_u8(input, at)?
+    let x = std.u32.to_u8(std.u8.to_u32(packed) >> 4u32)
+    let z = packed & 15u8
+    let (y, p2) = play_get_i16(input, p1)?
+    let (kind, p3) = play_get_var_u32(input, p2)?
+    let (nbt, p4) = play_get_optional_nbt(input, p3)?
+    (PlayBlockEntity { x: x, y: y, z: z, kind: kind, nbt: nbt }, p4)
+}
+
+/// Appends the nibble-packed block entity bitfield, y, type and optional NBT.
+pub fn put_play_block_entity(mut out: Vec<u8>, value: PlayBlockEntity) -> u64 fails { PlayError } {
+    let start = out.len()
+    let nx = std.u8.to_i32(value.x)
+    let nz = std.u8.to_i32(value.z)
+    if nx > 15i32 {
+        fail .BitfieldRange { at: start, value: nx, bits: 4u8 }
+    }
+    if nz > 15i32 {
+        fail .BitfieldRange { at: start, value: nz, bits: 4u8 }
+    }
+    put_u8(mut out, std.u32.to_u8(std.u8.to_u32(value.x) << 4u32) | (value.z & 15u8))
+    put_i16(mut out, value.y)
+    put_var_u32(mut out, value.kind)
+    let _ = play_put_optional_nbt(mut out, value.nbt)?
+    out.len() - start
+}
+
+/// Reads a heightmap entry: mapped kind, then a VarInt-counted long array.
+pub fn get_play_heightmap(input: [u8], at: u64) -> (PlayHeightmap, u64) fails { PlayError } {
+    let (kind_raw, p1) = play_get_var_u32(input, at)?
+    let kind = play_heightmap_from(kind_raw, at)?
+    let (count, p2) = play_count(input, p1, PLAY_MAX_HEIGHTMAP_LONGS)?
+    let data = Vec.new<i64>()
+    let pos = p2
+    for i in 0..count {
+        let (v, q) = play_get_i64(input, pos)?
+        data.push(v)
+        pos = q
+    }
+    (PlayHeightmap { kind: kind, data: data }, pos)
+}
+
+/// Appends a heightmap entry.
+pub fn put_play_heightmap(mut out: Vec<u8>, value: PlayHeightmap) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_var_u32(mut out, play_heightmap_code(value.kind))
+    let count = value.data.len()
+    let _ = play_check_len(out.len(), count, PLAY_MAX_HEIGHTMAP_LONGS)?
+    put_var_u32(mut out, std.u64.to_u32(count))
+    for v in value.data {
+        put_i64(mut out, v)
+    }
+    out.len() - start
+}
+
+/// Reads a VarInt-counted long array.
+pub fn get_play_long_array(input: [u8], at: u64, limit: u64) -> (Vec<i64>, u64) fails { PlayError } {
+    let (count, p1) = play_count(input, at, limit)?
+    let data = Vec.new<i64>()
+    let pos = p1
+    for i in 0..count {
+        let (v, q) = play_get_i64(input, pos)?
+        data.push(v)
+        pos = q
+    }
+    (data, pos)
+}
+
+/// Appends a VarInt-counted long array.
+pub fn put_play_long_array(mut out: Vec<u8>, data: Vec<i64>, limit: u64) -> u64 fails { PlayError } {
+    let start = out.len()
+    let count = data.len()
+    let _ = play_check_len(out.len(), count, limit)?
+    put_var_u32(mut out, std.u64.to_u32(count))
+    for v in data {
+        put_i64(mut out, v)
+    }
+    out.len() - start
+}
+
+/// Reads a `map_chunk`.
+pub fn get_play_map_chunk(input: [u8], at: u64) -> (PlayMapChunk, u64) fails { PlayError } {
+    let (x, p1) = play_get_i32(input, at)?
+    let (z, p2) = play_get_i32(input, p1)?
+    let (heightmap_count, p3) = play_count(input, p2, PLAY_MAX_HEIGHTMAPS)?
+    let heightmaps = Vec.new<PlayHeightmap>()
+    let pos = p3
+    for i in 0..heightmap_count {
+        let (heightmap, q) = get_play_heightmap(input, pos)?
+        heightmaps.push(heightmap)
+        pos = q
+    }
+    let (chunk_data, p4) = play_get_byte_array(input, pos, PACKET_MAX_BYTES)?
+    let (entity_count, p5) = play_count(input, p4, PLAY_MAX_BLOCK_ENTITIES)?
+    let block_entities = Vec.new<PlayBlockEntity>()
+    let pos2 = p5
+    for i in 0..entity_count {
+        let (entity, q) = get_play_block_entity(input, pos2)?
+        block_entities.push(entity)
+        pos2 = q
+    }
+    let (sky_light_mask, p6) = get_play_long_array(input, pos2, PLAY_MAX_LIGHT_MASK_LONGS)?
+    let (block_light_mask, p7) = get_play_long_array(input, p6, PLAY_MAX_LIGHT_MASK_LONGS)?
+    let (empty_sky_light_mask, p8) = get_play_long_array(input, p7, PLAY_MAX_LIGHT_MASK_LONGS)?
+    let (empty_block_light_mask, p9) = get_play_long_array(input, p8, PLAY_MAX_LIGHT_MASK_LONGS)?
+    let (sky_count, p10) = play_count(input, p9, PLAY_MAX_LIGHT_ARRAYS)?
+    let sky_light = Vec.new<Vec<u8>>()
+    let pos3 = p10
+    for i in 0..sky_count {
+        let (bytes, q) = play_get_byte_array(input, pos3, PLAY_MAX_LIGHT_BYTES)?
+        sky_light.push(bytes)
+        pos3 = q
+    }
+    let (block_count, p11) = play_count(input, pos3, PLAY_MAX_LIGHT_ARRAYS)?
+    let block_light = Vec.new<Vec<u8>>()
+    let pos4 = p11
+    for i in 0..block_count {
+        let (bytes, q) = play_get_byte_array(input, pos4, PLAY_MAX_LIGHT_BYTES)?
+        block_light.push(bytes)
+        pos4 = q
+    }
+    (PlayMapChunk {
+        x: x,
+        z: z,
+        heightmaps: heightmaps,
+        chunk_data: chunk_data,
+        block_entities: block_entities,
+        sky_light_mask: sky_light_mask,
+        block_light_mask: block_light_mask,
+        empty_sky_light_mask: empty_sky_light_mask,
+        empty_block_light_mask: empty_block_light_mask,
+        sky_light: sky_light,
+        block_light: block_light,
+    }, pos4)
+}
+
+/// Appends a `map_chunk`.
+pub fn put_play_map_chunk(mut out: Vec<u8>, value: PlayMapChunk) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_i32(mut out, value.x)
+    put_i32(mut out, value.z)
+    let heightmap_count = value.heightmaps.len()
+    let _ = play_check_len(out.len(), heightmap_count, PLAY_MAX_HEIGHTMAPS)?
+    put_var_u32(mut out, std.u64.to_u32(heightmap_count))
+    for heightmap in value.heightmaps {
+        let _ = put_play_heightmap(mut out, heightmap)?
+    }
+    let _ = put_byte_array(mut out, value.chunk_data)
+    let entity_count = value.block_entities.len()
+    let _ = play_check_len(out.len(), entity_count, PLAY_MAX_BLOCK_ENTITIES)?
+    put_var_u32(mut out, std.u64.to_u32(entity_count))
+    for entity in value.block_entities {
+        let _ = put_play_block_entity(mut out, entity)?
+    }
+    let _ = put_play_long_array(mut out, value.sky_light_mask, PLAY_MAX_LIGHT_MASK_LONGS)?
+    let _ = put_play_long_array(mut out, value.block_light_mask, PLAY_MAX_LIGHT_MASK_LONGS)?
+    let _ = put_play_long_array(mut out, value.empty_sky_light_mask, PLAY_MAX_LIGHT_MASK_LONGS)?
+    let _ = put_play_long_array(mut out, value.empty_block_light_mask, PLAY_MAX_LIGHT_MASK_LONGS)?
+    let sky_count = value.sky_light.len()
+    let _ = play_check_len(out.len(), sky_count, PLAY_MAX_LIGHT_ARRAYS)?
+    put_var_u32(mut out, std.u64.to_u32(sky_count))
+    for bytes in value.sky_light {
+        let _ = put_play_light_array(mut out, bytes)?
+    }
+    let block_count = value.block_light.len()
+    let _ = play_check_len(out.len(), block_count, PLAY_MAX_LIGHT_ARRAYS)?
+    put_var_u32(mut out, std.u64.to_u32(block_count))
+    for bytes in value.block_light {
+        let _ = put_play_light_array(mut out, bytes)?
+    }
+    out.len() - start
+}
+
+/// Appends one light array under the light byte cap.
+pub fn put_play_light_array(mut out: Vec<u8>, bytes: Vec<u8>) -> u64 fails { PlayError } {
+    let start = out.len()
+    let count = bytes.len()
+    let _ = play_check_len(out.len(), count, PLAY_MAX_LIGHT_BYTES)?
+    put_var_u32(mut out, std.u64.to_u32(count))
+    for b in bytes {
+        put_u8(mut out, b)
+    }
+    out.len() - start
+}
+
+/// Reads an `unload_chunk`.
+pub fn get_play_unload_chunk(input: [u8], at: u64) -> (PlayUnloadChunk, u64) fails { PlayError } {
+    let (z, p1) = play_get_i32(input, at)?
+    let (x, p2) = play_get_i32(input, p1)?
+    (PlayUnloadChunk { x: x, z: z }, p2)
+}
+
+/// Appends an `unload_chunk`: chunkZ first, then chunkX as protocol.json pins.
+pub fn put_play_unload_chunk(mut out: Vec<u8>, value: PlayUnloadChunk) -> u64 {
+    let start = out.len()
+    put_i32(mut out, value.z)
+    put_i32(mut out, value.x)
+    out.len() - start
+}
+
+/// Reads a `block_change`.
+pub fn get_play_block_change(input: [u8], at: u64) -> (PlayBlockChange, u64) fails { PlayError } {
+    let (location, p1) = get_play_block_pos(input, at)?
+    let (kind, p2) = play_get_var_u32(input, p1)?
+    (PlayBlockChange { location: location, kind: kind }, p2)
+}
+
+/// Appends a `block_change`.
+pub fn put_play_block_change(mut out: Vec<u8>, value: PlayBlockChange) -> u64 fails { PlayError } {
+    let start = out.len()
+    let _ = put_play_block_pos(mut out, value.location)?
+    put_var_u32(mut out, value.kind)
+    out.len() - start
+}
+
+/// Reads a `multi_block_change`.
+pub fn get_play_multi_block_change(input: [u8], at: u64) -> (PlayMultiBlockChange, u64) fails { PlayError } {
+    let (chunk, p1) = get_play_multi_block_chunk(input, at)?
+    let (record_count, p2) = play_count(input, p1, PLAY_MAX_MULTI_BLOCKS)?
+    let records = Vec.new<u32>()
+    let pos = p2
+    for i in 0..record_count {
+        let (record, q) = play_get_var_u32(input, pos)?
+        records.push(record)
+        pos = q
+    }
+    (PlayMultiBlockChange { chunk: chunk, records: records }, pos)
+}
+
+/// Appends a `multi_block_change`.
+pub fn put_play_multi_block_change(mut out: Vec<u8>, value: PlayMultiBlockChange) -> u64 fails { PlayError } {
+    let start = out.len()
+    let _ = put_play_multi_block_chunk(mut out, value.chunk)?
+    let count = value.records.len()
+    let _ = play_check_len(out.len(), count, PLAY_MAX_MULTI_BLOCKS)?
+    put_var_u32(mut out, std.u64.to_u32(count))
+    for record in value.records {
+        put_var_u32(mut out, record)
+    }
+    out.len() - start
+}
+
+/// Reads a `world_particles`.
+pub fn get_play_world_particles(input: [u8], at: u64) -> (PlayWorldParticles, u64) fails { PlayError } {
+    let (long_distance, p1) = play_get_bool(input, at)?
+    let (always_show, p2) = play_get_bool(input, p1)?
+    let (x, p3) = play_get_f64(input, p2)?
+    let (y, p4) = play_get_f64(input, p3)?
+    let (z, p5) = play_get_f64(input, p4)?
+    let (offset_x, p6) = play_get_f32(input, p5)?
+    let (offset_y, p7) = play_get_f32(input, p6)?
+    let (offset_z, p8) = play_get_f32(input, p7)?
+    let (velocity_offset, p9) = play_get_f32(input, p8)?
+    let (amount, p10) = play_get_i32(input, p9)?
+    let (particle, p11) = get_play_particle(input, p10)?
+    (PlayWorldParticles {
+        long_distance: long_distance,
+        always_show: always_show,
+        x: x,
+        y: y,
+        z: z,
+        offset_x: offset_x,
+        offset_y: offset_y,
+        offset_z: offset_z,
+        velocity_offset: velocity_offset,
+        amount: amount,
+        particle: particle,
+    }, p11)
+}
+
+/// Appends a `world_particles`.
+pub fn put_play_world_particles(mut out: Vec<u8>, value: PlayWorldParticles) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_bool(mut out, value.long_distance)
+    put_bool(mut out, value.always_show)
+    put_f64(mut out, value.x)
+    put_f64(mut out, value.y)
+    put_f64(mut out, value.z)
+    put_f32(mut out, value.offset_x)
+    put_f32(mut out, value.offset_y)
+    put_f32(mut out, value.offset_z)
+    put_f32(mut out, value.velocity_offset)
+    put_i32(mut out, value.amount)
+    let _ = put_play_particle(mut out, value.particle)?
+    out.len() - start
+}

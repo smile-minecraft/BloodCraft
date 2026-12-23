@@ -1,0 +1,360 @@
+namespace mc_proto
+
+/// `teleport_confirm` (play, serverbound).
+pub struct PlayServerTeleportConfirm {
+    pub teleport_id: u32
+}
+
+/// `keep_alive` (play, serverbound).
+pub struct PlayServerKeepAlive {
+    pub keep_alive_id: i64
+}
+
+/// `position` (play, serverbound): x/y/z only, with the movement flags.
+pub struct PlayServerPosition {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub flags: u8
+}
+
+/// `position_look` (play, serverbound): position and rotation together.
+pub struct PlayServerPositionLook {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub flags: u8
+}
+
+/// `look` (play, serverbound): rotation only.
+pub struct PlayServerLook {
+    pub yaw: f32
+    pub pitch: f32
+    pub flags: u8
+}
+
+/// `flying` (play, serverbound): the on-ground flag alone.
+pub struct PlayServerFlying {
+    pub flags: u8
+}
+
+/// `pong` (play, serverbound): the response to a server ping.
+pub struct PlayServerPong {
+    pub id: i32
+}
+
+/// `block_dig` (play, serverbound): player action such as digging a block.
+pub struct PlayServerBlockDig {
+    pub status: u32
+    pub location: PlayBlockPos
+    pub face: i8
+    pub sequence: u32
+}
+
+/// `chat_command` (play, serverbound): a command without the leading slash.
+pub struct PlayServerChatCommand {
+    pub command: str
+}
+
+/// `chat_message` (play, serverbound).
+pub struct PlayServerChatMessage {
+    pub message: str
+    pub timestamp: i64
+    pub salt: i64
+    pub signature: Option<Vec<u8>>
+    pub offset: u32
+    pub acknowledged: Vec<u8>
+    pub checksum: u8
+}
+
+/// `ping_request` (play, serverbound).
+pub struct PlayServerPingRequest {
+    pub id: i64
+}
+
+/// `client_command` action ids the 26.1 mapper names.
+@derive(Copy, Eq)
+pub enum PlayClientCommand {
+    PerformRespawn
+    RequestStats
+    RequestGameruleValues
+}
+
+/// The wire VarInt of the `client_command` action mapper.
+pub fn play_client_command_code(value: PlayClientCommand) -> u32 {
+    match value {
+        PlayClientCommand.PerformRespawn => 0u32,
+        PlayClientCommand.RequestStats => 1u32,
+        PlayClientCommand.RequestGameruleValues => 2u32,
+    }
+}
+
+/// Decodes the `client_command` action mapper; anything past its table fails.
+pub fn play_client_command_from(value: u32, at: u64) -> PlayClientCommand fails { PlayError } {
+    if value == 0u32 {
+        PlayClientCommand.PerformRespawn
+    } else if value == 1u32 {
+        PlayClientCommand.RequestStats
+    } else if value == 2u32 {
+        PlayClientCommand.RequestGameruleValues
+    } else {
+        fail .BadMapped { at: at, value: value }
+    }
+}
+
+/// `client_command` (play, serverbound).
+pub struct PlayServerClientCommand {
+    pub action: PlayClientCommand
+}
+
+/// Reads a fixed-width byte field and refuses any other length.
+pub fn play_get_fixed_bytes(input: [u8], at: u64, expected: u64) -> (Vec<u8>, u64) fails { PlayError } {
+    let (bytes, next) = try { get_bytes(input, at, expected)? } catch { e => { fail .Codec(e) } }
+    let _ = play_fixed_len(at, bytes.len(), expected)?
+    (bytes, next)
+}
+
+/// Appends a fixed-width byte field, refusing any other length.
+pub fn play_put_fixed_bytes(mut out: Vec<u8>, bytes: Vec<u8>, expected: u64, at: u64) -> u64 fails { PlayError } {
+    let _ = play_fixed_len(at, bytes.len(), expected)?
+    for b in bytes {
+        put_u8(mut out, b)
+    }
+    expected
+}
+
+/// Reads a `teleport_confirm`.
+pub fn get_play_server_teleport_confirm(input: [u8], at: u64) -> (PlayServerTeleportConfirm, u64) fails { PlayError } {
+    let (teleport_id, next) = play_get_var_u32(input, at)?
+    (PlayServerTeleportConfirm { teleport_id: teleport_id }, next)
+}
+
+/// Appends a `teleport_confirm`.
+pub fn put_play_server_teleport_confirm(mut out: Vec<u8>, value: PlayServerTeleportConfirm) -> u64 {
+    let start = out.len()
+    put_var_u32(mut out, value.teleport_id)
+    out.len() - start
+}
+
+/// Reads a serverbound `keep_alive`.
+pub fn get_play_server_keep_alive(input: [u8], at: u64) -> (PlayServerKeepAlive, u64) fails { PlayError } {
+    let (keep_alive_id, next) = play_get_i64(input, at)?
+    (PlayServerKeepAlive { keep_alive_id: keep_alive_id }, next)
+}
+
+/// Appends a serverbound `keep_alive`.
+pub fn put_play_server_keep_alive(mut out: Vec<u8>, value: PlayServerKeepAlive) -> u64 {
+    let start = out.len()
+    put_i64(mut out, value.keep_alive_id)
+    out.len() - start
+}
+
+/// Reads a `position`.
+pub fn get_play_server_position(input: [u8], at: u64) -> (PlayServerPosition, u64) fails { PlayError } {
+    let (x, p1) = play_get_f64(input, at)?
+    let (y, p2) = play_get_f64(input, p1)?
+    let (z, p3) = play_get_f64(input, p2)?
+    let (flags, p4) = play_get_u8(input, p3)?
+    (PlayServerPosition { x: x, y: y, z: z, flags: flags }, p4)
+}
+
+/// Appends a `position`.
+pub fn put_play_server_position(mut out: Vec<u8>, value: PlayServerPosition) -> u64 {
+    let start = out.len()
+    put_f64(mut out, value.x)
+    put_f64(mut out, value.y)
+    put_f64(mut out, value.z)
+    put_u8(mut out, value.flags)
+    out.len() - start
+}
+
+/// Reads a `position_look`.
+pub fn get_play_server_position_look(input: [u8], at: u64) -> (PlayServerPositionLook, u64) fails { PlayError } {
+    let (x, p1) = play_get_f64(input, at)?
+    let (y, p2) = play_get_f64(input, p1)?
+    let (z, p3) = play_get_f64(input, p2)?
+    let (yaw, p4) = play_get_f32(input, p3)?
+    let (pitch, p5) = play_get_f32(input, p4)?
+    let (flags, p6) = play_get_u8(input, p5)?
+    (PlayServerPositionLook {
+        x: x,
+        y: y,
+        z: z,
+        yaw: yaw,
+        pitch: pitch,
+        flags: flags,
+    }, p6)
+}
+
+/// Appends a `position_look`.
+pub fn put_play_server_position_look(mut out: Vec<u8>, value: PlayServerPositionLook) -> u64 {
+    let start = out.len()
+    put_f64(mut out, value.x)
+    put_f64(mut out, value.y)
+    put_f64(mut out, value.z)
+    put_f32(mut out, value.yaw)
+    put_f32(mut out, value.pitch)
+    put_u8(mut out, value.flags)
+    out.len() - start
+}
+
+/// Reads a `look`.
+pub fn get_play_server_look(input: [u8], at: u64) -> (PlayServerLook, u64) fails { PlayError } {
+    let (yaw, p1) = play_get_f32(input, at)?
+    let (pitch, p2) = play_get_f32(input, p1)?
+    let (flags, p3) = play_get_u8(input, p2)?
+    (PlayServerLook { yaw: yaw, pitch: pitch, flags: flags }, p3)
+}
+
+/// Appends a `look`.
+pub fn put_play_server_look(mut out: Vec<u8>, value: PlayServerLook) -> u64 {
+    let start = out.len()
+    put_f32(mut out, value.yaw)
+    put_f32(mut out, value.pitch)
+    put_u8(mut out, value.flags)
+    out.len() - start
+}
+
+/// Reads a `flying`.
+pub fn get_play_server_flying(input: [u8], at: u64) -> (PlayServerFlying, u64) fails { PlayError } {
+    let (flags, next) = play_get_u8(input, at)?
+    (PlayServerFlying { flags: flags }, next)
+}
+
+/// Appends a `flying`.
+pub fn put_play_server_flying(mut out: Vec<u8>, value: PlayServerFlying) -> u64 {
+    let start = out.len()
+    put_u8(mut out, value.flags)
+    out.len() - start
+}
+
+/// Reads a serverbound `pong`.
+pub fn get_play_server_pong(input: [u8], at: u64) -> (PlayServerPong, u64) fails { PlayError } {
+    let (id, next) = play_get_i32(input, at)?
+    (PlayServerPong { id: id }, next)
+}
+
+/// Appends a serverbound `pong`.
+pub fn put_play_server_pong(mut out: Vec<u8>, value: PlayServerPong) -> u64 {
+    let start = out.len()
+    put_i32(mut out, value.id)
+    out.len() - start
+}
+
+/// A `tick_end` carries no fields; the body is empty.
+pub fn get_play_server_tick_end(_input: [u8], at: u64) -> u64 {
+    at
+}
+
+/// A `tick_end` carries no fields; appending it writes nothing.
+pub fn put_play_server_tick_end(mut out: Vec<u8>) -> u64 {
+    let start = out.len()
+    out.len() - start
+}
+
+/// Reads a `block_dig`.
+pub fn get_play_server_block_dig(input: [u8], at: u64) -> (PlayServerBlockDig, u64) fails { PlayError } {
+    let (status, p1) = play_get_var_u32(input, at)?
+    let (location, p2) = get_play_block_pos(input, p1)?
+    let (face, p3) = play_get_i8(input, p2)?
+    let (sequence, p4) = play_get_var_u32(input, p3)?
+    (PlayServerBlockDig { status: status, location: location, face: face, sequence: sequence }, p4)
+}
+
+/// Appends a `block_dig`.
+pub fn put_play_server_block_dig(mut out: Vec<u8>, value: PlayServerBlockDig) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_var_u32(mut out, value.status)
+    let _ = put_play_block_pos(mut out, value.location)?
+    put_i8(mut out, value.face)
+    put_var_u32(mut out, value.sequence)
+    out.len() - start
+}
+
+/// Reads a `chat_command`.
+pub fn get_play_server_chat_command(input: [u8], at: u64) -> (PlayServerChatCommand, u64) fails { PlayError } {
+    let (command, next) = play_get_string(input, at)?
+    (PlayServerChatCommand { command: command }, next)
+}
+
+/// Appends a `chat_command`.
+pub fn put_play_server_chat_command(mut out: Vec<u8>, value: PlayServerChatCommand) -> u64 {
+    let start = out.len()
+    put_string(mut out, value.command)
+    out.len() - start
+}
+
+/// Reads a `chat_message`.
+pub fn get_play_server_chat_message(input: [u8], at: u64) -> (PlayServerChatMessage, u64) fails { PlayError } {
+    let (message, p1) = play_get_string(input, at)?
+    let (timestamp, p2) = play_get_i64(input, p1)?
+    let (salt, p3) = play_get_i64(input, p2)?
+    let (has_signature, p4) = play_get_bool(input, p3)?
+    let signature: Option<Vec<u8>> = Option.None
+    let pos = p4
+    if has_signature {
+        let (sig, q) = play_get_fixed_bytes(input, pos, 256u64)?
+        signature = Option.Some(sig)
+        pos = q
+    }
+    let (offset, p5) = play_get_var_u32(input, pos)?
+    let (acknowledged, p6) = play_get_fixed_bytes(input, p5, 3u64)?
+    let (checksum, p7) = play_get_u8(input, p6)?
+    (PlayServerChatMessage {
+        message: message,
+        timestamp: timestamp,
+        salt: salt,
+        signature: signature,
+        offset: offset,
+        acknowledged: acknowledged,
+        checksum: checksum,
+    }, p7)
+}
+
+/// Appends a `chat_message`.
+pub fn put_play_server_chat_message(mut out: Vec<u8>, value: PlayServerChatMessage) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_string(mut out, value.message)
+    put_i64(mut out, value.timestamp)
+    put_i64(mut out, value.salt)
+    match value.signature {
+        Option.None => put_bool(mut out, false),
+        Option.Some(sig) => {
+            put_bool(mut out, true)
+            let _ = play_put_fixed_bytes(mut out, sig, 256u64, out.len())?
+        },
+    }
+    put_var_u32(mut out, value.offset)
+    let _ = play_put_fixed_bytes(mut out, value.acknowledged, 3u64, out.len())?
+    put_u8(mut out, value.checksum)
+    out.len() - start
+}
+
+/// Reads a `ping_request`.
+pub fn get_play_server_ping_request(input: [u8], at: u64) -> (PlayServerPingRequest, u64) fails { PlayError } {
+    let (id, next) = play_get_i64(input, at)?
+    (PlayServerPingRequest { id: id }, next)
+}
+
+/// Appends a `ping_request`.
+pub fn put_play_server_ping_request(mut out: Vec<u8>, value: PlayServerPingRequest) -> u64 {
+    let start = out.len()
+    put_i64(mut out, value.id)
+    out.len() - start
+}
+
+/// Reads a `client_command`.
+pub fn get_play_server_client_command(input: [u8], at: u64) -> (PlayServerClientCommand, u64) fails { PlayError } {
+    let (raw, next) = play_get_var_u32(input, at)?
+    let action = play_client_command_from(raw, at)?
+    (PlayServerClientCommand { action: action }, next)
+}
+
+/// Appends a `client_command`.
+pub fn put_play_server_client_command(mut out: Vec<u8>, value: PlayServerClientCommand) -> u64 {
+    let start = out.len()
+    put_var_u32(mut out, play_client_command_code(value.action))
+    out.len() - start
+}

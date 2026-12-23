@@ -1,0 +1,346 @@
+namespace mc_proto
+
+/// A dimension position the `login` death option may carry.
+pub struct PlayGlobalPos {
+    pub dimension_name: str
+    pub location: PlayBlockPos
+}
+
+/// The world state `login` hands the client.
+pub struct PlaySpawnInfo {
+    pub dimension: u32
+    pub name: str
+    pub hashed_seed: i64
+    pub gamemode: PlayGamemode
+    pub previous_gamemode: u8
+    pub is_debug: bool
+    pub is_flat: bool
+    pub death: Option<PlayGlobalPos>
+    pub portal_cooldown: u32
+    pub sea_level: u32
+}
+
+/// `login` (play): the first packet of the play phase.
+pub struct PlayLogin {
+    pub entity_id: i32
+    pub is_hardcore: bool
+    pub world_names: Vec<str>
+    pub max_players: u32
+    pub view_distance: u32
+    pub simulation_distance: u32
+    pub reduced_debug_info: bool
+    pub enable_respawn_screen: bool
+    pub do_limited_crafting: bool
+    pub world_state: PlaySpawnInfo
+    pub enforces_secure_chat: bool
+}
+
+/// `position` (play, clientbound): the server-authoritative player position.
+pub struct PlayPosition {
+    pub teleport_id: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub dx: f64
+    pub dy: f64
+    pub dz: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub flags: u32
+}
+
+/// `keep_alive` (play, clientbound).
+pub struct PlayKeepAlive {
+    pub keep_alive_id: i64
+}
+
+/// `ping` (play, clientbound).
+pub struct PlayPing {
+    pub id: i32
+}
+
+/// `kick_disconnect` (play).
+pub struct PlayKickDisconnect {
+    pub reason: Nbt
+}
+
+/// `system_chat` (play).
+pub struct PlaySystemChat {
+    pub content: Nbt
+    pub is_action_bar: bool
+}
+
+/// `update_health` (play).
+pub struct PlayUpdateHealth {
+    pub health: f32
+    pub food: u32
+    pub food_saturation: f32
+}
+
+/// `world_event` (play).
+pub struct PlayWorldEvent {
+    pub effect_id: i32
+    pub location: PlayBlockPos
+    pub data: i32
+    pub global: bool
+}
+
+/// Reads a `GlobalPos`.
+pub fn get_play_global_pos(input: [u8], at: u64) -> (PlayGlobalPos, u64) fails { PlayError } {
+    let (dimension_name, p1) = play_get_string(input, at)?
+    let (location, p2) = get_play_block_pos(input, p1)?
+    (PlayGlobalPos { dimension_name: dimension_name, location: location }, p2)
+}
+
+/// Appends a `GlobalPos`.
+pub fn put_play_global_pos(mut out: Vec<u8>, value: PlayGlobalPos) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_string(mut out, value.dimension_name)
+    let _ = put_play_block_pos(mut out, value.location)?
+    out.len() - start
+}
+
+/// Reads a `login`.
+pub fn get_play_login(input: [u8], at: u64) -> (PlayLogin, u64) fails { PlayError } {
+    let (entity_id, p1) = play_get_i32(input, at)?
+    let (is_hardcore, p2) = play_get_bool(input, p1)?
+    let (name_count, p3) = play_count(input, p2, PLAY_MAX_WORLD_NAMES)?
+    let world_names = Vec.new<str>()
+    let pos = p3
+    for i in 0..name_count {
+        let (name, q) = play_get_string(input, pos)?
+        world_names.push(name)
+        pos = q
+    }
+    let (max_players, p4) = play_get_var_u32(input, pos)?
+    let (view_distance, p5) = play_get_var_u32(input, p4)?
+    let (simulation_distance, p6) = play_get_var_u32(input, p5)?
+    let (reduced_debug_info, p7) = play_get_bool(input, p6)?
+    let (enable_respawn_screen, p8) = play_get_bool(input, p7)?
+    let (do_limited_crafting, p9) = play_get_bool(input, p8)?
+    let (world_state, p10) = get_play_spawn_info(input, p9)?
+    let (enforces_secure_chat, p11) = play_get_bool(input, p10)?
+    (PlayLogin {
+        entity_id: entity_id,
+        is_hardcore: is_hardcore,
+        world_names: world_names,
+        max_players: max_players,
+        view_distance: view_distance,
+        simulation_distance: simulation_distance,
+        reduced_debug_info: reduced_debug_info,
+        enable_respawn_screen: enable_respawn_screen,
+        do_limited_crafting: do_limited_crafting,
+        world_state: world_state,
+        enforces_secure_chat: enforces_secure_chat,
+    }, p11)
+}
+
+/// Reads a `SpawnInfo`.
+pub fn get_play_spawn_info(input: [u8], at: u64) -> (PlaySpawnInfo, u64) fails { PlayError } {
+    let (dimension, p1) = play_get_var_u32(input, at)?
+    let (name, p2) = play_get_string(input, p1)?
+    let (hashed_seed, p3) = play_get_i64(input, p2)?
+    let (gamemode_raw, p4) = play_get_i8(input, p3)?
+    let gamemode = play_gamemode_from(gamemode_raw, p3)?
+    let (previous_gamemode, p5) = play_get_u8(input, p4)?
+    let (is_debug, p6) = play_get_bool(input, p5)?
+    let (is_flat, p7) = play_get_bool(input, p6)?
+    let (has_death, p8) = play_get_bool(input, p7)?
+    let death: Option<PlayGlobalPos> = Option.None
+    let pos = p8
+    if has_death {
+        let (value, q) = get_play_global_pos(input, pos)?
+        death = Option.Some(value)
+        pos = q
+    }
+    let (portal_cooldown, p9) = play_get_var_u32(input, pos)?
+    let (sea_level, p10) = play_get_var_u32(input, p9)?
+    (PlaySpawnInfo {
+        dimension: dimension,
+        name: name,
+        hashed_seed: hashed_seed,
+        gamemode: gamemode,
+        previous_gamemode: previous_gamemode,
+        is_debug: is_debug,
+        is_flat: is_flat,
+        death: death,
+        portal_cooldown: portal_cooldown,
+        sea_level: sea_level,
+    }, p10)
+}
+
+/// Appends a `SpawnInfo`.
+pub fn put_play_spawn_info(mut out: Vec<u8>, value: PlaySpawnInfo) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_var_u32(mut out, value.dimension)
+    put_string(mut out, value.name)
+    put_i64(mut out, value.hashed_seed)
+    put_i8(mut out, std.u8.to_i8(play_gamemode_code(value.gamemode)))
+    put_u8(mut out, value.previous_gamemode)
+    put_bool(mut out, value.is_debug)
+    put_bool(mut out, value.is_flat)
+    match value.death {
+        Option.None => put_bool(mut out, false),
+        Option.Some(v) => {
+            put_bool(mut out, true)
+            let _ = put_play_global_pos(mut out, v)?
+        },
+    }
+    put_var_u32(mut out, value.portal_cooldown)
+    put_var_u32(mut out, value.sea_level)
+    out.len() - start
+}
+
+/// Appends a `login`.
+pub fn put_play_login(mut out: Vec<u8>, value: PlayLogin) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_i32(mut out, value.entity_id)
+    put_bool(mut out, value.is_hardcore)
+    let name_count = value.world_names.len()
+    let _ = play_check_len(out.len(), name_count, PLAY_MAX_WORLD_NAMES)?
+    put_var_u32(mut out, std.u64.to_u32(name_count))
+    for name in value.world_names {
+        put_string(mut out, name)
+    }
+    put_var_u32(mut out, value.max_players)
+    put_var_u32(mut out, value.view_distance)
+    put_var_u32(mut out, value.simulation_distance)
+    put_bool(mut out, value.reduced_debug_info)
+    put_bool(mut out, value.enable_respawn_screen)
+    put_bool(mut out, value.do_limited_crafting)
+    let _ = put_play_spawn_info(mut out, value.world_state)?
+    put_bool(mut out, value.enforces_secure_chat)
+    out.len() - start
+}
+
+/// Reads a clientbound `position`.
+pub fn get_play_position(input: [u8], at: u64) -> (PlayPosition, u64) fails { PlayError } {
+    let (teleport_id, p1) = play_get_var_u32(input, at)?
+    let (x, p2) = play_get_f64(input, p1)?
+    let (y, p3) = play_get_f64(input, p2)?
+    let (z, p4) = play_get_f64(input, p3)?
+    let (dx, p5) = play_get_f64(input, p4)?
+    let (dy, p6) = play_get_f64(input, p5)?
+    let (dz, p7) = play_get_f64(input, p6)?
+    let (yaw, p8) = play_get_f32(input, p7)?
+    let (pitch, p9) = play_get_f32(input, p8)?
+    let (flags, p10) = play_get_u32(input, p9)?
+    (PlayPosition {
+        teleport_id: teleport_id,
+        x: x,
+        y: y,
+        z: z,
+        dx: dx,
+        dy: dy,
+        dz: dz,
+        yaw: yaw,
+        pitch: pitch,
+        flags: flags,
+    }, p10)
+}
+
+/// Appends a clientbound `position`.
+pub fn put_play_position(mut out: Vec<u8>, value: PlayPosition) -> u64 {
+    let start = out.len()
+    put_var_u32(mut out, value.teleport_id)
+    put_f64(mut out, value.x)
+    put_f64(mut out, value.y)
+    put_f64(mut out, value.z)
+    put_f64(mut out, value.dx)
+    put_f64(mut out, value.dy)
+    put_f64(mut out, value.dz)
+    put_f32(mut out, value.yaw)
+    put_f32(mut out, value.pitch)
+    put_u32(mut out, value.flags)
+    out.len() - start
+}
+
+/// Reads a clientbound `keep_alive`.
+pub fn get_play_keep_alive(input: [u8], at: u64) -> (PlayKeepAlive, u64) fails { PlayError } {
+    let (keep_alive_id, next) = play_get_i64(input, at)?
+    (PlayKeepAlive { keep_alive_id: keep_alive_id }, next)
+}
+
+/// Appends a clientbound `keep_alive`.
+pub fn put_play_keep_alive(mut out: Vec<u8>, value: PlayKeepAlive) -> u64 {
+    let start = out.len()
+    put_i64(mut out, value.keep_alive_id)
+    out.len() - start
+}
+
+/// Reads a `ping`.
+pub fn get_play_ping(input: [u8], at: u64) -> (PlayPing, u64) fails { PlayError } {
+    let (id, next) = play_get_i32(input, at)?
+    (PlayPing { id: id }, next)
+}
+
+/// Appends a `ping`.
+pub fn put_play_ping(mut out: Vec<u8>, value: PlayPing) -> u64 {
+    let start = out.len()
+    put_i32(mut out, value.id)
+    out.len() - start
+}
+
+/// Reads a `kick_disconnect`.
+pub fn get_play_kick_disconnect(input: [u8], at: u64) -> (PlayKickDisconnect, u64) fails { PlayError } {
+    let (reason, next) = play_get_nbt(input, at)?
+    (PlayKickDisconnect { reason: reason }, next)
+}
+
+/// Appends a `kick_disconnect`.
+pub fn put_play_kick_disconnect(mut out: Vec<u8>, value: PlayKickDisconnect) -> u64 fails { PlayError } {
+    let start = out.len()
+    let _ = play_put_nbt(mut out, value.reason)?
+    out.len() - start
+}
+
+/// Reads a `system_chat`.
+pub fn get_play_system_chat(input: [u8], at: u64) -> (PlaySystemChat, u64) fails { PlayError } {
+    let (content, p1) = play_get_nbt(input, at)?
+    let (is_action_bar, p2) = play_get_bool(input, p1)?
+    (PlaySystemChat { content: content, is_action_bar: is_action_bar }, p2)
+}
+
+/// Appends a `system_chat`.
+pub fn put_play_system_chat(mut out: Vec<u8>, value: PlaySystemChat) -> u64 fails { PlayError } {
+    let start = out.len()
+    let _ = play_put_nbt(mut out, value.content)?
+    put_bool(mut out, value.is_action_bar)
+    out.len() - start
+}
+
+/// Reads an `update_health`.
+pub fn get_play_update_health(input: [u8], at: u64) -> (PlayUpdateHealth, u64) fails { PlayError } {
+    let (health, p1) = play_get_f32(input, at)?
+    let (food, p2) = play_get_var_u32(input, p1)?
+    let (food_saturation, p3) = play_get_f32(input, p2)?
+    (PlayUpdateHealth { health: health, food: food, food_saturation: food_saturation }, p3)
+}
+
+/// Appends an `update_health`.
+pub fn put_play_update_health(mut out: Vec<u8>, value: PlayUpdateHealth) -> u64 {
+    let start = out.len()
+    put_f32(mut out, value.health)
+    put_var_u32(mut out, value.food)
+    put_f32(mut out, value.food_saturation)
+    out.len() - start
+}
+
+/// Reads a `world_event`.
+pub fn get_play_world_event(input: [u8], at: u64) -> (PlayWorldEvent, u64) fails { PlayError } {
+    let (effect_id, p1) = play_get_i32(input, at)?
+    let (location, p2) = get_play_block_pos(input, p1)?
+    let (data, p3) = play_get_i32(input, p2)?
+    let (global, p4) = play_get_bool(input, p3)?
+    (PlayWorldEvent { effect_id: effect_id, location: location, data: data, global: global }, p4)
+}
+
+/// Appends a `world_event`.
+pub fn put_play_world_event(mut out: Vec<u8>, value: PlayWorldEvent) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_i32(mut out, value.effect_id)
+    let _ = put_play_block_pos(mut out, value.location)?
+    put_i32(mut out, value.data)
+    put_bool(mut out, value.global)
+    out.len() - start
+}

@@ -1,0 +1,109 @@
+namespace mc_proto
+
+/// Cap on the data components one hashed or template item may carry.
+pub const PLAY_MAX_ITEM_COMPONENTS: u64 = 1024u64
+
+/// Reads a data component, keeping the shared codec's error.
+pub fn play_get_component(input: [u8], at: u64) -> (Component, u64) fails { PlayError } {
+    let v = try { get_component(input, at)? } catch { e => { fail .Codec(e) } }
+    v
+}
+
+/// Appends a data component, keeping the shared codec's error.
+pub fn play_put_component(mut out: Vec<u8>, value: Component) -> u64 fails { PlayError } {
+    let written = try { put_component(mut out, value)? } catch { e => { fail .Codec(e) } }
+    written
+}
+
+/// Reads a `SlotComponentType` id and refuses one the codec has no layout for.
+pub fn play_get_component_type(input: [u8], at: u64) -> (u32, u64) fails { PlayError } {
+    let (id, next) = play_get_var_u32(input, at)?
+    match component_layout(id) {
+        .Some(ComponentLayout.Unit) => (id, next),
+        .Some(ComponentLayout.VarInt) => (id, next),
+        .Some(ComponentLayout.Float) => (id, next),
+        .Some(ComponentLayout.Text) => (id, next),
+        .Some(ComponentLayout.Bool) => (id, next),
+        .Some(ComponentLayout.Int) => (id, next),
+        .Some(ComponentLayout.Nbt) => (id, next),
+        .Some(ComponentLayout.UseEffects) => (id, next),
+        .Some(ComponentLayout.Lore) => (id, next),
+        .Some(ComponentLayout.SwingAnimation) => (id, next),
+        .Some(ComponentLayout.PotDecorations) => (id, next),
+        .Some(ComponentLayout.BlockProperties) => (id, next),
+        .None => fail .Codec(Error.ComponentUnsupported { at: at, id: id }),
+    }
+}
+
+/// The `ItemStackTemplate` layout a particle payload carries.
+pub struct PlayItemTemplate {
+    pub item_id: u32
+    pub item_count: u32
+    pub components: Vec<Component>
+    pub removed_components: Vec<u32>
+}
+
+/// Reads an `ItemStackTemplate`.
+pub fn get_play_item_template(input: [u8], at: u64) -> (PlayItemTemplate, u64) fails { PlayError } {
+    let (item_id, p1) = play_get_var_u32(input, at)?
+    let (item_count, p2) = play_get_var_u32(input, p1)?
+    let (added, p3) = play_count(input, p2, PLAY_MAX_ITEM_COMPONENTS)?
+    let (removed, p4) = play_count(input, p3, PLAY_MAX_ITEM_COMPONENTS)?
+    let components = Vec.new<Component>()
+    let pos = p4
+    for i in 0..added {
+        let (c, p) = play_get_component(input, pos)?
+        components.push(c)
+        pos = p
+    }
+    let removed_ids = Vec.new<u32>()
+    for i in 0..removed {
+        let (id, p) = play_get_component_type(input, pos)?
+        removed_ids.push(id)
+        pos = p
+    }
+    (PlayItemTemplate { item_id: item_id, item_count: item_count, components: components, removed_components: removed_ids }, pos)
+}
+
+/// Appends an `ItemStackTemplate`.
+pub fn put_play_item_template(mut out: Vec<u8>, value: PlayItemTemplate) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_var_u32(mut out, value.item_id)
+    put_var_u32(mut out, value.item_count)
+    let added = value.components.len()
+    let removed = value.removed_components.len()
+    if added > PLAY_MAX_ITEM_COMPONENTS {
+        fail .TooMany { at: out.len(), count: added, limit: PLAY_MAX_ITEM_COMPONENTS }
+    }
+    if removed > PLAY_MAX_ITEM_COMPONENTS {
+        fail .TooMany { at: out.len(), count: removed, limit: PLAY_MAX_ITEM_COMPONENTS }
+    }
+    put_var_u32(mut out, std.u64.to_u32(added))
+    put_var_u32(mut out, std.u64.to_u32(removed))
+    for c in value.components {
+        let _added = play_put_component(mut out, c)?
+    }
+    for id in value.removed_components {
+        put_play_component_type(mut out, id)?
+    }
+    out.len() - start
+}
+/// Appends a `SlotComponentType` id and refuses one the codec has no layout for.
+pub fn put_play_component_type(mut out: Vec<u8>, id: u32) -> u64 fails { PlayError } {
+    let at = out.len()
+    match component_layout(id) {
+        .Some(ComponentLayout.Unit) => put_var_u32(mut out, id),
+        .Some(ComponentLayout.VarInt) => put_var_u32(mut out, id),
+        .Some(ComponentLayout.Float) => put_var_u32(mut out, id),
+        .Some(ComponentLayout.Text) => put_var_u32(mut out, id),
+        .Some(ComponentLayout.Bool) => put_var_u32(mut out, id),
+        .Some(ComponentLayout.Int) => put_var_u32(mut out, id),
+        .Some(ComponentLayout.Nbt) => put_var_u32(mut out, id),
+        .Some(ComponentLayout.UseEffects) => put_var_u32(mut out, id),
+        .Some(ComponentLayout.Lore) => put_var_u32(mut out, id),
+        .Some(ComponentLayout.SwingAnimation) => put_var_u32(mut out, id),
+        .Some(ComponentLayout.PotDecorations) => put_var_u32(mut out, id),
+        .Some(ComponentLayout.BlockProperties) => put_var_u32(mut out, id),
+        .None => fail .Codec(Error.ComponentUnsupported { at: at, id: id }),
+    }
+}

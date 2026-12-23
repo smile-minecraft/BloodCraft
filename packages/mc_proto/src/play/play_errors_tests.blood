@@ -1,0 +1,235 @@
+namespace mc_proto
+
+fn play_err_keep_alive_truncated(input: [u8]) -> bool fails { PlayError } {
+    try {
+        let _ = get_play_keep_alive(input, 0u64)?
+        false
+    } catch {
+        PlayError.Codec(Error.Truncated { .. }) => true,
+        _ => ?,
+    }
+}
+
+fn play_err_login_truncated(input: [u8]) -> bool fails { PlayError } {
+    try {
+        let _ = get_play_login(input, 0u64)?
+        false
+    } catch {
+        PlayError.Codec(Error.Truncated { .. }) => true,
+        _ => ?,
+    }
+}
+
+fn play_err_login_bad_bool(input: [u8]) -> bool fails { PlayError } {
+    try {
+        let _ = get_play_login(input, 0u64)?
+        false
+    } catch {
+        PlayError.Codec(Error.BadBool { .. }) => true,
+        _ => ?,
+    }
+}
+
+fn play_err_login_too_many(input: [u8]) -> bool fails { PlayError } {
+    try {
+        let _ = get_play_login(input, 0u64)?
+        false
+    } catch {
+        PlayError.TooMany { .. } => true,
+        _ => ?,
+    }
+}
+
+fn play_err_spawn_info_bad_mapped(input: [u8]) -> bool fails { PlayError } {
+    try {
+        let _ = get_play_spawn_info(input, 0u64)?
+        false
+    } catch {
+        PlayError.BadMapped { .. } => true,
+        _ => ?,
+    }
+}
+
+fn play_err_map_chunk_truncated(input: [u8]) -> bool fails { PlayError } {
+    try {
+        let _ = get_play_map_chunk(input, 0u64)?
+        false
+    } catch {
+        PlayError.Codec(Error.Truncated { .. }) => true,
+        _ => ?,
+    }
+}
+
+fn play_err_particle_bad_mapped(input: [u8]) -> bool fails { PlayError } {
+    try {
+        let _ = get_play_particle(input, 0u64)?
+        false
+    } catch {
+        PlayError.BadMapped { .. } => true,
+        _ => ?,
+    }
+}
+
+fn play_err_component_unsupported(input: [u8]) -> bool fails { PlayError } {
+    try {
+        let _ = play_get_component_type(input, 0u64)?
+        false
+    } catch {
+        PlayError.Codec(Error.ComponentUnsupported { .. }) => true,
+        _ => ?,
+    }
+}
+
+fn play_err_teleport_var_too_long(input: [u8]) -> bool fails { PlayError } {
+    try {
+        let _ = get_play_server_teleport_confirm(input, 0u64)?
+        false
+    } catch {
+        PlayError.Codec(Error.VarTooLong { .. }) => true,
+        _ => ?,
+    }
+}
+
+fn play_err_entity_destroy_too_many(input: [u8]) -> bool fails { PlayError } {
+    try {
+        let _ = get_play_entity_destroy(input, 0u64)?
+        false
+    } catch {
+        PlayError.TooMany { .. } => true,
+        _ => ?,
+    }
+}
+
+fn play_err_window_click_too_many(input: [u8]) -> bool fails { PlayError } {
+    try {
+        let _ = get_play_server_window_click(input, 0u64)?
+        false
+    } catch {
+        PlayError.TooMany { .. } => true,
+        _ => ?,
+    }
+}
+
+fn play_err_client_command_bad_mapped(input: [u8]) -> bool fails { PlayError } {
+    try {
+        let _ = get_play_server_client_command(input, 0u64)?
+        false
+    } catch {
+        PlayError.BadMapped { .. } => true,
+        _ => ?,
+    }
+}
+
+fn play_err_use_entity_bad_hand(input: [u8]) -> bool fails { PlayError } {
+    try {
+        let _ = get_play_server_use_entity(input, 0u64)?
+        false
+    } catch {
+        PlayError.BadMapped { .. } => true,
+        _ => ?,
+    }
+}
+
+fn play_err_chat_message_truncated(input: [u8]) -> bool fails { PlayError } {
+    try {
+        let _ = get_play_server_chat_message(input, 0u64)?
+        false
+    } catch {
+        PlayError.Codec(Error.Truncated { .. }) => true,
+        _ => ?,
+    }
+}
+
+fn play_err_block_pos_range(value: i32) -> bool fails { PlayError } {
+    try {
+        let out = Vec.new<u8>()
+        let _ = put_play_block_pos(mut out, PlayBlockPos { x: value, y: 0i32, z: 0i32 })?
+        false
+    } catch {
+        PlayError.BitfieldRange { .. } => true,
+        _ => ?,
+    }
+}
+
+fn play_err_chat_message_bad_fixed() -> bool fails { PlayError } {
+    try {
+        let out = Vec.new<u8>()
+        let ack = Vec.new<u8>()
+        ack.push(1u8)
+        ack.push(2u8)
+        let _ = put_play_server_chat_message(mut out, PlayServerChatMessage {
+            message: "hi",
+            timestamp: 0i64,
+            salt: 0i64,
+            signature: Option.None,
+            offset: 0u32,
+            acknowledged: ack,
+            checksum: 0u8,
+        })?
+        false
+    } catch {
+        PlayError.BadFixedLength { .. } => true,
+        _ => ?,
+    }
+}
+
+test "truncated inputs are typed Truncated errors" {
+    assert play_err_keep_alive_truncated([0u8, 1u8, 2u8])?
+    assert play_err_keep_alive_truncated(Vec.new<u8>())?
+    assert play_err_login_truncated(Vec.new<u8>())?
+    assert play_err_login_truncated([0u8, 0u8, 0u8, 1u8, 1u8])?
+    assert play_err_map_chunk_truncated([0u8, 0u8, 0u8, 1u8, 255u8, 255u8, 255u8, 254u8])?
+    assert play_err_chat_message_truncated([2u8, 104u8, 105u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8])?
+}
+
+test "over-long varint is a typed VarTooLong error" {
+    assert play_err_teleport_var_too_long([255u8, 255u8, 255u8, 255u8, 255u8, 1u8])?
+    assert play_err_teleport_var_too_long([255u8, 255u8, 255u8, 255u8, 16u8])?
+}
+
+test "illegal bool and mapper values are named errors" {
+    assert play_err_login_bad_bool([0u8, 0u8, 0u8, 1u8, 2u8])?
+    let bad_gamemode = [0u8, 1u8, 119u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 9u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert play_err_spawn_info_bad_mapped(bad_gamemode)?
+    assert play_err_particle_bad_mapped([255u8, 1u8])?
+    assert play_err_component_unsupported([110u8])?
+    assert play_err_client_command_bad_mapped([3u8])?
+    assert play_err_use_entity_bad_hand([12u8, 2u8, 0u8, 1u8])?
+}
+
+test "heightmap mapper rejects unknown kind with BadMapped" {
+    let bad = [6u8]
+    let rejected = try {
+        let _ = get_play_heightmap(bad, 0u64)?
+        false
+    } catch {
+        PlayError.BadMapped { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "collection caps return TooMany before allocating" {
+    let login_too_many = [0u8, 0u8, 0u8, 1u8, 1u8, 129u8, 32u8]
+    assert play_err_login_too_many(login_too_many)?
+    assert play_err_entity_destroy_too_many([129u8, 64u8])?
+    assert play_err_window_click_too_many([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 129u8, 32u8])?
+}
+
+test "bitfield values outside their width are BitfieldRange errors" {
+    assert play_err_block_pos_range(33554432i32)?
+    assert play_err_block_pos_range(-33554433i32)?
+    assert play_err_block_pos_range(0i32)? == false
+}
+
+test "fixed-width fields refuse the wrong length" {
+    assert play_err_chat_message_bad_fixed()?
+    let short = try {
+        let _ = play_get_fixed_bytes([1u8, 2u8], 0u64, 3u64)?
+        false
+    } catch {
+        PlayError.Codec(Error.Truncated { .. }) => true,
+        _ => ?,
+    }
+    assert short
+}

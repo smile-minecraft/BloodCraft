@@ -1,0 +1,586 @@
+namespace mc_proto
+
+fn play_t_bytes_are(have: [u8], want: [u8]) -> bool {
+    if have.len() != want.len() {
+        return false
+    }
+    for i in 0..have.len() {
+        if have[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn play_t_f64_is(value: f64, want: f64) -> bool {
+    std.f64.to_bits(value) == std.f64.to_bits(want)
+}
+
+fn play_t_f32_is(value: f32, want: f32) -> bool {
+    std.f32.to_bits(value) == std.f32.to_bits(want)
+}
+
+test "lp_vec3 zero vector is one zero byte" {
+    let zero = [0u8]
+    let (v, next) = get_play_lp_vec3(zero, 0u64)?
+    assert next == 1u64
+    assert play_t_f64_is(v.x, 0.0f64)
+    assert play_t_f64_is(v.y, 0.0f64)
+    assert play_t_f64_is(v.z, 0.0f64)
+    let out = Vec.new<u8>()
+    let n = put_play_lp_vec3(mut out, PlayVec3 { x: 0.0f64, y: 0.0f64, z: 0.0f64 })?
+    assert n == 1u64
+    assert play_t_bytes_are(out, [0u8])
+}
+
+test "lp_vec3 hand-picked vector (1,0,0) matches f1 ff 7f fe ff ff" {
+    let raw = [241u8, 255u8, 127u8, 254u8, 255u8, 255u8]
+    let (v, next) = get_play_lp_vec3(raw, 0u64)?
+    assert next == 6u64
+    assert play_t_f64_is(v.x, 1.0f64)
+    assert play_t_f64_is(v.y, 0.0f64)
+    assert play_t_f64_is(v.z, 0.0f64)
+    let out = Vec.new<u8>()
+    let n = put_play_lp_vec3(mut out, PlayVec3 { x: 1.0f64, y: 0.0f64, z: 0.0f64 })?
+    assert n == 6u64
+    assert play_t_bytes_are(out, raw)
+}
+
+test "global_pos fixed vector" {
+    let raw = [1u8, 100u8, 0u8, 0u8, 0u8, 127u8, 255u8, 255u8, 240u8, 64u8]
+    let (v, next) = get_play_global_pos(raw, 0u64)?
+    assert next == 10u64
+    assert v.dimension_name == "d"
+    assert v.location.x == 1i32
+    assert v.location.y == 64i32
+    assert v.location.z == -1i32
+    let out = Vec.new<u8>()
+    let n = put_play_global_pos(mut out, v)?
+    assert n == 10u64
+    assert play_t_bytes_are(out, raw)
+}
+
+test "login fixed vector decodes every field" {
+    let raw = [0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 9u8, 111u8, 118u8, 101u8, 114u8, 119u8, 111u8, 114u8, 108u8, 100u8, 20u8, 10u8, 8u8, 0u8, 1u8, 0u8, 0u8, 19u8, 109u8, 105u8, 110u8, 101u8, 99u8, 114u8, 97u8, 102u8, 116u8, 58u8, 111u8, 118u8, 101u8, 114u8, 119u8, 111u8, 114u8, 108u8, 100u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 1u8, 255u8, 0u8, 1u8, 0u8, 0u8, 63u8, 1u8]
+    let (v, next) = get_play_login(raw, 0u64)?
+    assert next == 59u64
+    assert v.entity_id == 1i32
+    assert v.is_hardcore
+    assert v.world_names.len() == 1u64
+    assert v.world_names[0u64] == "overworld"
+    assert v.max_players == 20u32
+    assert v.view_distance == 10u32
+    assert v.simulation_distance == 8u32
+    assert !v.reduced_debug_info
+    assert v.enable_respawn_screen
+    assert !v.do_limited_crafting
+    assert v.world_state.dimension == 0u32
+    assert v.world_state.name == "minecraft:overworld"
+    assert v.world_state.hashed_seed == 0x0102030405060708i64
+    assert v.world_state.gamemode == PlayGamemode.Creative
+    assert v.world_state.previous_gamemode == 255u8
+    assert !v.world_state.is_debug
+    assert v.world_state.is_flat
+    match v.world_state.death {
+        Option.None => assert true,
+        Option.Some(_) => assert false,
+    }
+    assert v.world_state.portal_cooldown == 0u32
+    assert v.world_state.sea_level == 63u32
+    assert v.enforces_secure_chat
+    let out = Vec.new<u8>()
+    let n = put_play_login(mut out, v)?
+    assert n == 59u64
+    assert play_t_bytes_are(out, raw)
+}
+
+test "spawn_info with death option fixed vector" {
+    let raw = [0u8, 5u8, 119u8, 111u8, 114u8, 108u8, 100u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 1u8, 1u8, 100u8, 0u8, 0u8, 0u8, 127u8, 255u8, 255u8, 240u8, 64u8, 0u8, 0u8]
+    let (v, next) = get_play_spawn_info(raw, 0u64)?
+    assert next == 32u64
+    assert v.dimension == 0u32
+    assert v.name == "world"
+    assert v.hashed_seed == 0i64
+    assert v.gamemode == PlayGamemode.Survival
+    assert v.previous_gamemode == 255u8
+    assert !v.is_debug
+    assert !v.is_flat
+    match v.death {
+        Option.None => assert false,
+        Option.Some(pos) => {
+            assert pos.dimension_name == "d"
+            assert pos.location.x == 1i32
+            assert pos.location.y == 64i32
+            assert pos.location.z == -1i32
+        },
+    }
+    let out = Vec.new<u8>()
+    let n = put_play_spawn_info(mut out, v)?
+    assert n == 32u64
+    assert play_t_bytes_are(out, raw)
+}
+
+test "clientbound position fixed vector" {
+    let raw = [42u8, 63u8, 240u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 192u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 63u8, 224u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 63u8, 208u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 66u8, 180u8, 0u8, 0u8, 194u8, 52u8, 0u8, 0u8, 0u8, 0u8, 1u8, 255u8]
+    let (v, next) = get_play_position(raw, 0u64)?
+    assert next == 61u64
+    assert v.teleport_id == 42u32
+    assert play_t_f64_is(v.x, 1.0f64)
+    assert play_t_f64_is(v.y, -2.0f64)
+    assert play_t_f64_is(v.z, 3.5f64)
+    assert play_t_f64_is(v.dx, 0.0f64)
+    assert play_t_f64_is(v.dy, 0.5f64)
+    assert play_t_f64_is(v.dz, 0.25f64)
+    assert play_t_f32_is(v.yaw, 90.0f32)
+    assert play_t_f32_is(v.pitch, -45.0f32)
+    assert v.flags == 511u32
+    let out = Vec.new<u8>()
+    let n = put_play_position(mut out, v)
+    assert n == 61u64
+    assert play_t_bytes_are(out, raw)
+}
+
+test "clientbound keep_alive, ping, disconnect, health, world_event vectors" {
+    let keep_raw = [255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8]
+    let (ka, ka_next) = get_play_keep_alive(keep_raw, 0u64)?
+    assert ka_next == 8u64
+    assert ka.keep_alive_id == -1i64
+    let ka_out = Vec.new<u8>()
+    assert put_play_keep_alive(mut ka_out, ka) == 8u64
+    assert play_t_bytes_are(ka_out, keep_raw)
+
+    let ping_raw = [0u8, 0u8, 0u8, 7u8]
+    let (pg, pg_next) = get_play_ping(ping_raw, 0u64)?
+    assert pg_next == 4u64
+    assert pg.id == 7i32
+    let pg_out = Vec.new<u8>()
+    assert put_play_ping(mut pg_out, pg) == 4u64
+    assert play_t_bytes_are(pg_out, ping_raw)
+
+    let kick_raw = [8u8, 0u8, 3u8, 97u8, 98u8, 99u8]
+    let (kd, kd_next) = get_play_kick_disconnect(kick_raw, 0u64)?
+    assert kd_next == 6u64
+    match kd.reason {
+        Nbt.Text(_) => assert true,
+        _ => assert false,
+    }
+    let kd_out = Vec.new<u8>()
+    assert put_play_kick_disconnect(mut kd_out, kd)? == 6u64
+    assert play_t_bytes_are(kd_out, kick_raw)
+
+    let chat_raw = [8u8, 0u8, 2u8, 104u8, 105u8, 1u8]
+    let (sc, sc_next) = get_play_system_chat(chat_raw, 0u64)?
+    assert sc_next == 6u64
+    assert sc.is_action_bar
+    let sc_out = Vec.new<u8>()
+    assert put_play_system_chat(mut sc_out, sc)? == 6u64
+    assert play_t_bytes_are(sc_out, chat_raw)
+
+    let health_raw = [65u8, 160u8, 0u8, 0u8, 20u8, 64u8, 160u8, 0u8, 0u8]
+    let (uh, uh_next) = get_play_update_health(health_raw, 0u64)?
+    assert uh_next == 9u64
+    assert play_t_f32_is(uh.health, 20.0f32)
+    assert uh.food == 20u32
+    assert play_t_f32_is(uh.food_saturation, 5.0f32)
+    let uh_out = Vec.new<u8>()
+    assert put_play_update_health(mut uh_out, uh) == 9u64
+    assert play_t_bytes_are(uh_out, health_raw)
+
+    let event_raw = [0u8, 0u8, 7u8, 208u8, 0u8, 0u8, 0u8, 127u8, 255u8, 255u8, 240u8, 64u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let (we, we_next) = get_play_world_event(event_raw, 0u64)?
+    assert we_next == 17u64
+    assert we.effect_id == 2000i32
+    assert we.location.x == 1i32
+    assert we.location.y == 64i32
+    assert we.location.z == -1i32
+    assert we.data == 0i32
+    assert we.global
+    let we_out = Vec.new<u8>()
+    assert put_play_world_event(mut we_out, we)? == 17u64
+    assert play_t_bytes_are(we_out, event_raw)
+}
+
+test "unload_chunk fixed vector keeps chunkZ before chunkX" {
+    let raw = [255u8, 255u8, 255u8, 253u8, 0u8, 0u8, 0u8, 5u8]
+    let (v, next) = get_play_unload_chunk(raw, 0u64)?
+    assert next == 8u64
+    assert v.z == -3i32
+    assert v.x == 5i32
+    let out = Vec.new<u8>()
+    assert put_play_unload_chunk(mut out, v) == 8u64
+    assert play_t_bytes_are(out, raw)
+}
+
+test "block_change fixed vector" {
+    let raw = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 86u8]
+    let (v, next) = get_play_block_change(raw, 0u64)?
+    assert next == 9u64
+    assert v.location.x == 0i32
+    assert v.location.y == 0i32
+    assert v.location.z == 0i32
+    assert v.kind == 86u32
+    let out = Vec.new<u8>()
+    assert put_play_block_change(mut out, v)? == 9u64
+    assert play_t_bytes_are(out, raw)
+}
+
+test "multi_block_change fixed vector" {
+    let raw = [0u8, 0u8, 4u8, 0u8, 0u8, 47u8, 255u8, 255u8, 2u8, 1u8, 172u8, 2u8]
+    let (v, next) = get_play_multi_block_change(raw, 0u64)?
+    assert next == 12u64
+    assert v.chunk.x == 1i32
+    assert v.chunk.y == -1i32
+    assert v.chunk.z == 2i32
+    assert v.records.len() == 2u64
+    assert v.records[0u64] == 1u32
+    assert v.records[1u64] == 300u32
+    let out = Vec.new<u8>()
+    assert put_play_multi_block_change(mut out, v)? == 12u64
+    assert play_t_bytes_are(out, raw)
+}
+
+test "map_chunk fixed vector" {
+    let raw = [0u8, 0u8, 0u8, 1u8, 255u8, 255u8, 255u8, 254u8, 1u8, 4u8, 1u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 3u8, 170u8, 187u8, 204u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8, 1u8, 2u8, 15u8, 240u8, 0u8]
+    let (v, next) = get_play_map_chunk(raw, 0u64)?
+    assert next == 49u64
+    assert v.x == 1i32
+    assert v.z == -2i32
+    assert v.heightmaps.len() == 1u64
+    assert v.heightmaps[0u64].kind == PlayHeightmapKind.MotionBlocking
+    assert v.heightmaps[0u64].data.len() == 1u64
+    assert v.heightmaps[0u64].data[0u64] == 0x0102030405060708i64
+    assert v.chunk_data.len() == 3u64
+    assert v.chunk_data[0u64] == 170u8
+    assert v.chunk_data[2u64] == 204u8
+    assert v.block_entities.len() == 0u64
+    assert v.sky_light_mask.len() == 1u64
+    assert v.sky_light_mask[0u64] == 1i64
+    assert v.block_light_mask.len() == 0u64
+    assert v.empty_sky_light_mask.len() == 1u64
+    assert v.empty_sky_light_mask[0u64] == -1i64
+    assert v.empty_block_light_mask.len() == 0u64
+    assert v.sky_light.len() == 1u64
+    assert v.sky_light[0u64].len() == 2u64
+    assert v.sky_light[0u64][0u64] == 15u8
+    assert v.sky_light[0u64][1u64] == 240u8
+    assert v.block_light.len() == 0u64
+    let out = Vec.new<u8>()
+    assert put_play_map_chunk(mut out, v)? == 49u64
+    assert play_t_bytes_are(out, raw)
+}
+
+test "block_entity and heightmap fixed vectors" {
+    let be_raw = [53u8, 255u8, 254u8, 1u8, 0u8]
+    let (be, be_next) = get_play_block_entity(be_raw, 0u64)?
+    assert be_next == 5u64
+    assert be.x == 3u8
+    assert be.z == 5u8
+    assert be.y == -2i16
+    assert be.kind == 1u32
+    match be.nbt {
+        Option.None => assert true,
+        Option.Some(_) => assert false,
+    }
+    let be_out = Vec.new<u8>()
+    assert put_play_block_entity(mut be_out, be)? == 5u64
+    assert play_t_bytes_are(be_out, be_raw)
+
+    let hm_raw = [4u8, 1u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let (hm, hm_next) = get_play_heightmap(hm_raw, 0u64)?
+    assert hm_next == 10u64
+    assert hm.kind == PlayHeightmapKind.MotionBlocking
+    assert hm.data[0u64] == 0x0102030405060708i64
+    let hm_out = Vec.new<u8>()
+    assert put_play_heightmap(mut hm_out, hm)? == 10u64
+    assert play_t_bytes_are(hm_out, hm_raw)
+}
+
+test "world_particles fixed vector with angry_villager" {
+    let raw = [1u8, 0u8, 63u8, 240u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 192u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 63u8, 0u8, 0u8, 0u8, 190u8, 128u8, 0u8, 0u8, 63u8, 128u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 0u8]
+    let (v, next) = get_play_world_particles(raw, 0u64)?
+    assert next == 47u64
+    assert v.long_distance
+    assert !v.always_show
+    assert play_t_f64_is(v.x, 1.0f64)
+    assert play_t_f64_is(v.y, -2.0f64)
+    assert play_t_f64_is(v.z, 3.5f64)
+    assert play_t_f32_is(v.offset_x, 0.5f32)
+    assert play_t_f32_is(v.offset_y, -0.25f32)
+    assert play_t_f32_is(v.offset_z, 1.0f32)
+    assert play_t_f32_is(v.velocity_offset, 2.0f32)
+    assert v.amount == 5i32
+    match v.particle {
+        PlayParticle.AngryVillager => assert true,
+        _ => assert false,
+    }
+    let out = Vec.new<u8>()
+    assert put_play_world_particles(mut out, v)? == 47u64
+    assert play_t_bytes_are(out, raw)
+}
+
+test "world_particles fixed vectors for payload particles" {
+    let prefix = [1u8, 0u8, 63u8, 240u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 192u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 63u8, 0u8, 0u8, 0u8, 190u8, 128u8, 0u8, 0u8, 63u8, 128u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8]
+    let dust_tail = [14u8, 0u8, 17u8, 34u8, 51u8, 63u8, 192u8, 0u8, 0u8]
+    let (dv, dnext) = get_play_particle(dust_tail, 0u64)?
+    assert dnext == 9u64
+    match dv {
+        PlayParticle.Dust { color: color, scale: scale } => {
+            assert color == 1122867i32
+            assert play_t_f32_is(scale, 1.5f32)
+        },
+        _ => assert false,
+    }
+    let block_tail = [1u8, 86u8]
+    let (bv, bnext) = get_play_particle(block_tail, 0u64)?
+    assert bnext == 2u64
+    match bv {
+        PlayParticle.Block(kind) => assert kind == 86u32,
+        _ => assert false,
+    }
+    let item_tail = [47u8, 1u8, 1u8, 0u8, 0u8]
+    let (iv, inext) = get_play_particle(item_tail, 0u64)?
+    assert inext == 5u64
+    match iv {
+        PlayParticle.Item(template) => {
+            assert template.item_id == 1u32
+            assert template.item_count == 1u32
+            assert template.components.len() == 0u64
+            assert template.removed_components.len() == 0u64
+        },
+        _ => assert false,
+    }
+    let particle_out = Vec.new<u8>()
+    assert put_play_particle(mut particle_out, dv)? == 9u64
+    assert play_t_bytes_are(particle_out, dust_tail)
+    let full = Vec.new<u8>()
+    for b in prefix { full.push(b) }
+    for b in dust_tail { full.push(b) }
+    let full_vec = full.clone()
+    let (wv, wnext) = get_play_world_particles(full_vec, 0u64)?
+    assert wnext == full.len()
+    let full_out = Vec.new<u8>()
+    assert put_play_world_particles(mut full_out, wv)? == full.len()
+    assert play_t_bytes_are(full_out, full_vec)
+}
+
+test "vibration and trail particle payloads fixed vectors" {
+    let vib_raw = [48u8, 0u8, 0u8, 0u8, 0u8, 127u8, 255u8, 255u8, 240u8, 64u8, 20u8]
+    let (vv, vnext) = get_play_particle(vib_raw, 0u64)?
+    assert vnext == 11u64
+    match vv {
+        PlayParticle.Vibration(vib) => {
+            assert vib.ticks == 20u32
+            match vib.position {
+                PlayVibrationPosition.Block(pos) => {
+                    assert pos.x == 1i32
+                    assert pos.y == 64i32
+                    assert pos.z == -1i32
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let vib_out = Vec.new<u8>()
+    assert put_play_particle(mut vib_out, vv)? == 11u64
+    assert play_t_bytes_are(vib_out, vib_raw)
+
+    let trail_raw = [49u8, 63u8, 240u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 17u8, 34u8, 51u8, 68u8, 10u8]
+    let (tv, tnext) = get_play_particle(trail_raw, 0u64)?
+    assert tnext == 30u64
+    match tv {
+        PlayParticle.Trail { target: target, color: color, duration: duration } => {
+            assert play_t_f64_is(target.x, 1.0f64)
+            assert play_t_f64_is(target.y, 2.0f64)
+            assert play_t_f64_is(target.z, 3.0f64)
+            assert color == 287454020i32
+            assert duration == 10u32
+        },
+        _ => assert false,
+    }
+    let trail_out = Vec.new<u8>()
+    assert put_play_particle(mut trail_out, tv)? == 30u64
+    assert play_t_bytes_are(trail_out, trail_raw)
+}
+
+test "clientbound entity packets fixed vectors" {
+    let spawn_raw = [7u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 100u8, 63u8, 248u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 192u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 246u8, 20u8, 0u8, 0u8]
+    let (sp, sp_next) = get_play_spawn_entity(spawn_raw, 0u64)?
+    assert sp_next == 47u64
+    assert sp.entity_id == 7u32
+    assert sp.object_uuid.msb == 0x0102030405060708u64
+    assert sp.object_uuid.lsb == 0x1112131415161718u64
+    assert sp.entity_type == 100u32
+    assert play_t_f64_is(sp.x, 1.5f64)
+    assert play_t_f64_is(sp.y, -2.25f64)
+    assert play_t_f64_is(sp.z, 0.0f64)
+    assert play_t_f64_is(sp.velocity.x, 0.0f64)
+    assert sp.pitch == -10i8
+    assert sp.yaw == 20i8
+    assert sp.head_pitch == 0i8
+    assert sp.object_data == 0u32
+    let spawn_out = Vec.new<u8>()
+    assert put_play_spawn_entity(mut spawn_out, sp)? == 47u64
+    assert play_t_bytes_are(spawn_out, spawn_raw)
+
+}
+
+test "clientbound animation and entity_status fixed vectors" {
+    let anim_raw = [210u8, 9u8, 3u8]
+    let (an, an_next) = get_play_animation(anim_raw, 0u64)?
+    assert an_next == 3u64
+    assert an.entity_id == 1234u32
+    assert an.animation == 3u8
+    let anim_out = Vec.new<u8>()
+    assert put_play_animation(mut anim_out, an) == 3u64
+    assert play_t_bytes_are(anim_out, anim_raw)
+
+    let status_raw = [0u8, 0u8, 0u8, 7u8, 2u8]
+    let (st, st_next) = get_play_entity_status(status_raw, 0u64)?
+    assert st_next == 5u64
+    assert st.entity_id == 7i32
+    assert st.entity_status == 2i8
+    let status_out = Vec.new<u8>()
+    assert put_play_entity_status(mut status_out, st) == 5u64
+    assert play_t_bytes_are(status_out, status_raw)
+
+}
+
+test "clientbound sync entity position and teleport fixed vectors" {
+    let sync_raw = [5u8, 63u8, 240u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 63u8, 224u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 191u8, 224u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 66u8, 180u8, 0u8, 0u8, 194u8, 52u8, 0u8, 0u8, 1u8]
+    let (sy, sy_next) = get_play_sync_entity_position(sync_raw, 0u64)?
+    assert sy_next == 58u64
+    assert sy.entity_id == 5u32
+    assert play_t_f64_is(sy.x, 1.0f64)
+    assert play_t_f64_is(sy.y, 2.0f64)
+    assert play_t_f64_is(sy.z, 3.0f64)
+    assert play_t_f64_is(sy.dx, 0.0f64)
+    assert play_t_f64_is(sy.dy, 0.5f64)
+    assert play_t_f64_is(sy.dz, -0.5f64)
+    assert play_t_f32_is(sy.yaw, 90.0f32)
+    assert play_t_f32_is(sy.pitch, -45.0f32)
+    assert sy.on_ground
+    let sync_out = Vec.new<u8>()
+    assert put_play_sync_entity_position(mut sync_out, sy) == 58u64
+    assert play_t_bytes_are(sync_out, sync_raw)
+
+}
+
+test "clientbound entity_teleport fixed vector" {
+    let tp_raw = [8u8, 63u8, 240u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 66u8, 180u8, 0u8, 0u8, 194u8, 52u8, 0u8, 0u8, 0u8, 0u8, 1u8, 171u8, 1u8]
+    let (tp, tp_next) = get_play_entity_teleport(tp_raw, 0u64)?
+    assert tp_next == 62u64
+    assert tp.entity_id == 8u32
+    assert play_t_f64_is(tp.x, 1.0f64)
+    assert play_t_f64_is(tp.y, 2.0f64)
+    assert play_t_f64_is(tp.z, 3.0f64)
+    assert play_t_f64_is(tp.dx, 0.0f64)
+    assert play_t_f64_is(tp.dy, 0.0f64)
+    assert play_t_f64_is(tp.dz, 0.0f64)
+    assert play_t_f32_is(tp.yaw, 90.0f32)
+    assert play_t_f32_is(tp.pitch, -45.0f32)
+    assert tp.flags == 427u32
+    assert tp.on_ground
+    let tp_out = Vec.new<u8>()
+    assert put_play_entity_teleport(mut tp_out, tp) == 62u64
+    assert play_t_bytes_are(tp_out, tp_raw)
+
+}
+
+test "clientbound relative entity move packets fixed vectors" {
+    let rel_raw = [5u8, 255u8, 255u8, 0u8, 2u8, 0u8, 3u8, 0u8]
+    let (rm, rm_next) = get_play_rel_entity_move(rel_raw, 0u64)?
+    assert rm_next == 8u64
+    assert rm.entity_id == 5u32
+    assert rm.dx == -1i16
+    assert rm.dy == 2i16
+    assert rm.dz == 3i16
+    assert !rm.on_ground
+    let rel_out = Vec.new<u8>()
+    assert put_play_rel_entity_move(mut rel_out, rm) == 8u64
+    assert play_t_bytes_are(rel_out, rel_raw)
+
+    let ml_raw = [6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 90u8, 211u8, 1u8]
+    let (ml, ml_next) = get_play_entity_move_look(ml_raw, 0u64)?
+    assert ml_next == 10u64
+    assert ml.entity_id == 6u32
+    assert ml.dx == 0i16
+    assert ml.dy == 0i16
+    assert ml.dz == 0i16
+    assert ml.yaw == 90i8
+    assert ml.pitch == -45i8
+    assert ml.on_ground
+    let ml_out = Vec.new<u8>()
+    assert put_play_entity_move_look(mut ml_out, ml) == 10u64
+    assert play_t_bytes_are(ml_out, ml_raw)
+
+    let look_raw = [7u8, 90u8, 211u8, 1u8]
+    let (lk, lk_next) = get_play_entity_look(look_raw, 0u64)?
+    assert lk_next == 4u64
+    assert lk.entity_id == 7u32
+    assert lk.yaw == 90i8
+    assert lk.pitch == -45i8
+    assert lk.on_ground
+    let look_out = Vec.new<u8>()
+    assert put_play_entity_look(mut look_out, lk) == 4u64
+    assert play_t_bytes_are(look_out, look_raw)
+
+}
+
+test "clientbound entity_destroy fixed vector" {
+    let destroy_raw = [2u8, 3u8, 172u8, 2u8]
+    let (de, de_next) = get_play_entity_destroy(destroy_raw, 0u64)?
+    assert de_next == 4u64
+    assert de.entity_ids.len() == 2u64
+    assert de.entity_ids[0u64] == 3u32
+    assert de.entity_ids[1u64] == 300u32
+    let destroy_out = Vec.new<u8>()
+    assert put_play_entity_destroy(mut destroy_out, de)? == 4u64
+    assert play_t_bytes_are(destroy_out, destroy_raw)
+}
+
+test "clientbound container packets fixed vectors" {
+    let items_raw = [2u8, 7u8, 2u8, 0u8, 1u8, 5u8, 0u8, 0u8, 0u8]
+    let (wi, wi_next) = get_play_window_items(items_raw, 0u64)?
+    assert wi_next == 9u64
+    assert wi.window_id == 2u32
+    assert wi.state_id == 7u32
+    assert wi.items.len() == 2u64
+    assert wi.items[0u64].count == 0u32
+    assert wi.items[1u64].count == 1u32
+    assert wi.items[1u64].item_id == 5u32
+    assert wi.items[1u64].added.len() == 0u64
+    assert wi.items[1u64].removed.len() == 0u64
+    assert wi.carried_item.count == 0u32
+    let items_out = Vec.new<u8>()
+    assert put_play_window_items(mut items_out, wi)? == 9u64
+    assert play_t_bytes_are(items_out, items_raw)
+
+    let slot_raw = [0u8, 3u8, 255u8, 255u8, 2u8, 1u8, 0u8, 0u8]
+    let (ss, ss_next) = get_play_set_slot(slot_raw, 0u64)?
+    assert ss_next == 8u64
+    assert ss.window_id == 0u32
+    assert ss.state_id == 3u32
+    assert ss.slot == -1i16
+    assert ss.item.count == 2u32
+    assert ss.item.item_id == 1u32
+    let slot_out = Vec.new<u8>()
+    assert put_play_set_slot(mut slot_out, ss)? == 8u64
+    assert play_t_bytes_are(slot_out, slot_raw)
+
+    let close_raw = [4u8]
+    let (cw, cw_next) = get_play_close_window(close_raw, 0u64)?
+    assert cw_next == 1u64
+    assert cw.window_id == 4u32
+    let close_out = Vec.new<u8>()
+    assert put_play_close_window(mut close_out, cw) == 1u64
+    assert play_t_bytes_are(close_out, close_raw)
+
+    let ack_raw = [172u8, 2u8]
+    let (ak, ak_next) = get_play_ack_player_digging(ack_raw, 0u64)?
+    assert ak_next == 2u64
+    assert ak.sequence_id == 300u32
+    let ack_out = Vec.new<u8>()
+    assert put_play_ack_player_digging(mut ack_out, ak) == 2u64
+    assert play_t_bytes_are(ack_out, ack_raw)
+}

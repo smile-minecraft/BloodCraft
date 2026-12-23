@@ -1,0 +1,20 @@
+namespace mc_proto
+
+/// Everything the play-phase codec refuses. Codec-level refusals keep the
+/// shared `Error` verbatim; play-level refusals name the class of field that
+/// broke, so no packet is half-accepted and no malformed value is silent.
+@derive(Copy)
+pub enum PlayError {
+    /// A field refused by the shared codec (truncation, cap, bad bool, ...).
+    Codec(Error)
+    /// A packet id that is not a play-phase id for this direction.
+    UnknownPacket { id: u32 }
+    /// A mapped field carried a value its protocol mapping does not name.
+    BadMapped { at: u64, value: u32 }
+    /// A bitfield value did not fit the width the protocol gives the field.
+    BitfieldRange { at: u64, value: i32, bits: u8 }
+    /// A counted collection declared more entries than the play decoder allows.
+    TooMany { at: u64, count: u64, limit: u64 }
+    /// A fixed-width byte field was handed the wrong number of bytes.
+    BadFixedLength { at: u64, len: u64, expected: u64 }
+}

@@ -1,0 +1,822 @@
+namespace mc_proto
+
+/// One place a `vibration` particle's origin may name.
+pub enum PlayVibrationPosition {
+    Block(PlayBlockPos)
+    Entity { entity_id: u32, eye_height: f32 }
+}
+
+/// The payload of a `vibration` particle.
+pub struct PlayVibration {
+    pub position: PlayVibrationPosition
+    pub ticks: u32
+}
+
+/// A `world_particles` particle: the mapper id selects exactly one variant,
+/// and only the variants the mapper table gives a payload carry one.
+pub enum PlayParticle {
+    AngryVillager
+    Block(u32)
+    BlockMarker(u32)
+    Bubble
+    Cloud
+    CopperFireFlame
+    Crit
+    DamageIndicator
+    DragonBreath { power: f32 }
+    DrippingLava
+    FallingLava
+    LandingLava
+    DrippingWater
+    FallingWater
+    Dust { color: i32, scale: f32 }
+    DustColorTransition { from_color: i32, to_color: i32, scale: f32 }
+    Effect { color: i32, power: f32 }
+    ElderGuardian
+    EnchantedHit
+    Enchant
+    EndRod
+    EntityEffect(i32)
+    ExplosionEmitter
+    Explosion
+    Gust
+    SmallGust
+    GustEmitterLarge
+    GustEmitterSmall
+    SonicBoom
+    FallingDust(u32)
+    Firework
+    Fishing
+    Flame
+    Infested
+    CherryLeaves
+    PaleOakLeaves
+    TintedLeaves(i32)
+    SculkSoul
+    SculkCharge(f32)
+    SculkChargePop
+    SoulFireFlame
+    Soul
+    Flash(i32)
+    HappyVillager
+    Composter
+    Heart
+    InstantEffect { color: i32, power: f32 }
+    Item(PlayItemTemplate)
+    Vibration(PlayVibration)
+    Trail { target: PlayVec3, color: i32, duration: u32 }
+    PauseMobGrowth
+    ResetMobGrowth
+    ItemSlime
+    ItemCobweb
+    ItemSnowball
+    LargeSmoke
+    Lava
+    Mycelium
+    Note
+    Poof
+    Portal
+    Rain
+    Smoke
+    WhiteSmoke
+    Sneeze
+    Spit
+    SquidInk
+    SweepAttack
+    TotemOfUndying
+    Underwater
+    Splash
+    Witch
+    BubblePop
+    CurrentDown
+    BubbleColumnUp
+    Nautilus
+    Dolphin
+    CampfireCosySmoke
+    CampfireSignalSmoke
+    DrippingHoney
+    FallingHoney
+    LandingHoney
+    FallingNectar
+    FallingSporeBlossom
+    Ash
+    CrimsonSpore
+    WarpedSpore
+    SporeBlossomAir
+    DrippingObsidianTear
+    FallingObsidianTear
+    LandingObsidianTear
+    ReversePortal
+    WhiteAsh
+    SmallFlame
+    Snowflake
+    DrippingDripstoneLava
+    FallingDripstoneLava
+    DrippingDripstoneWater
+    FallingDripstoneWater
+    GlowSquidInk
+    Glow
+    WaxOn
+    WaxOff
+    ElectricSpark
+    Scrape
+    Shriek(u32)
+    EggCrack
+    DustPlume
+    TrialSpawnerDetectedPlayer
+    TrialSpawnerDetectedPlayerOminous
+    VaultConnection
+    DustPillar(u32)
+    OminousSpawning
+    RaidOmen
+    TrialOmen
+    BlockCrumble(u32)
+    Firefly
+}
+
+/// Appends a `vibration` payload: the position mapper and its variant fields,
+/// then the tick count.
+pub fn put_play_vibration(mut out: Vec<u8>, value: PlayVibration) -> u64 fails { PlayError } {
+    let start = out.len()
+    match value.position {
+        PlayVibrationPosition.Block(pos) => {
+            put_var_u32(mut out, 0u32)
+            let _body = put_play_block_pos(mut out, pos)?
+            put_var_u32(mut out, value.ticks)
+        },
+        PlayVibrationPosition.Entity { entity_id: entity_id, eye_height: eye_height } => {
+            put_var_u32(mut out, 1u32)
+            put_var_u32(mut out, entity_id)
+            put_f32(mut out, eye_height)
+            put_var_u32(mut out, value.ticks)
+        },
+    }
+    out.len() - start
+}
+
+/// Reads a `Particle`: the mapper id decides which fields follow it. Any id
+/// past the mapper table is a named error, not a silent guess.
+pub fn get_play_particle(input: [u8], at: u64) -> (PlayParticle, u64) fails { PlayError } {
+    let (kind, p1) = play_get_var_u32(input, at)?
+    if kind == 0u32 {
+        (PlayParticle.AngryVillager, p1)
+    } else if kind == 1u32 {
+        let (v, q) = play_get_var_u32(input, p1)?
+        (PlayParticle.Block(v), q)
+    } else if kind == 2u32 {
+        let (v, q) = play_get_var_u32(input, p1)?
+        (PlayParticle.BlockMarker(v), q)
+    } else if kind == 3u32 {
+        (PlayParticle.Bubble, p1)
+    } else if kind == 4u32 {
+        (PlayParticle.Cloud, p1)
+    } else if kind == 5u32 {
+        (PlayParticle.CopperFireFlame, p1)
+    } else if kind == 6u32 {
+        (PlayParticle.Crit, p1)
+    } else if kind == 7u32 {
+        (PlayParticle.DamageIndicator, p1)
+    } else if kind == 8u32 {
+        let (power, q) = play_get_f32(input, p1)?
+        (PlayParticle.DragonBreath { power: power }, q)
+    } else if kind == 9u32 {
+        (PlayParticle.DrippingLava, p1)
+    } else if kind == 10u32 {
+        (PlayParticle.FallingLava, p1)
+    } else if kind == 11u32 {
+        (PlayParticle.LandingLava, p1)
+    } else if kind == 12u32 {
+        (PlayParticle.DrippingWater, p1)
+    } else if kind == 13u32 {
+        (PlayParticle.FallingWater, p1)
+    } else if kind == 14u32 {
+        let (color, q1) = play_get_i32(input, p1)?
+        let (scale, q2) = play_get_f32(input, q1)?
+        (PlayParticle.Dust { color: color, scale: scale }, q2)
+    } else if kind == 15u32 {
+        let (from_color, q1) = play_get_i32(input, p1)?
+        let (to_color, q2) = play_get_i32(input, q1)?
+        let (scale, q3) = play_get_f32(input, q2)?
+        (PlayParticle.DustColorTransition { from_color: from_color, to_color: to_color, scale: scale }, q3)
+    } else if kind == 16u32 {
+        let (color, q1) = play_get_i32(input, p1)?
+        let (power, q2) = play_get_f32(input, q1)?
+        (PlayParticle.Effect { color: color, power: power }, q2)
+    } else if kind == 17u32 {
+        (PlayParticle.ElderGuardian, p1)
+    } else if kind == 18u32 {
+        (PlayParticle.EnchantedHit, p1)
+    } else if kind == 19u32 {
+        (PlayParticle.Enchant, p1)
+    } else if kind == 20u32 {
+        (PlayParticle.EndRod, p1)
+    } else if kind == 21u32 {
+        let (v, q) = play_get_i32(input, p1)?
+        (PlayParticle.EntityEffect(v), q)
+    } else if kind == 22u32 {
+        (PlayParticle.ExplosionEmitter, p1)
+    } else if kind == 23u32 {
+        (PlayParticle.Explosion, p1)
+    } else if kind == 24u32 {
+        (PlayParticle.Gust, p1)
+    } else if kind == 25u32 {
+        (PlayParticle.SmallGust, p1)
+    } else if kind == 26u32 {
+        (PlayParticle.GustEmitterLarge, p1)
+    } else if kind == 27u32 {
+        (PlayParticle.GustEmitterSmall, p1)
+    } else if kind == 28u32 {
+        (PlayParticle.SonicBoom, p1)
+    } else if kind == 29u32 {
+        let (v, q) = play_get_var_u32(input, p1)?
+        (PlayParticle.FallingDust(v), q)
+    } else if kind == 30u32 {
+        (PlayParticle.Firework, p1)
+    } else if kind == 31u32 {
+        (PlayParticle.Fishing, p1)
+    } else if kind == 32u32 {
+        (PlayParticle.Flame, p1)
+    } else if kind == 33u32 {
+        (PlayParticle.Infested, p1)
+    } else if kind == 34u32 {
+        (PlayParticle.CherryLeaves, p1)
+    } else if kind == 35u32 {
+        (PlayParticle.PaleOakLeaves, p1)
+    } else if kind == 36u32 {
+        let (v, q) = play_get_i32(input, p1)?
+        (PlayParticle.TintedLeaves(v), q)
+    } else if kind == 37u32 {
+        (PlayParticle.SculkSoul, p1)
+    } else if kind == 38u32 {
+        let (v, q) = play_get_f32(input, p1)?
+        (PlayParticle.SculkCharge(v), q)
+    } else if kind == 39u32 {
+        (PlayParticle.SculkChargePop, p1)
+    } else if kind == 40u32 {
+        (PlayParticle.SoulFireFlame, p1)
+    } else if kind == 41u32 {
+        (PlayParticle.Soul, p1)
+    } else if kind == 42u32 {
+        let (v, q) = play_get_i32(input, p1)?
+        (PlayParticle.Flash(v), q)
+    } else if kind == 43u32 {
+        (PlayParticle.HappyVillager, p1)
+    } else if kind == 44u32 {
+        (PlayParticle.Composter, p1)
+    } else if kind == 45u32 {
+        (PlayParticle.Heart, p1)
+    } else if kind == 46u32 {
+        let (color, q1) = play_get_i32(input, p1)?
+        let (power, q2) = play_get_f32(input, q1)?
+        (PlayParticle.InstantEffect { color: color, power: power }, q2)
+    } else if kind == 47u32 {
+        let (v, q) = get_play_item_template(input, p1)?
+        (PlayParticle.Item(v), q)
+    } else if kind == 48u32 {
+        let (pos_kind, q1) = play_get_var_u32(input, p1)?
+        if pos_kind == 0u32 {
+            let (pos, q2) = get_play_block_pos(input, q1)?
+            let (ticks, q3) = play_get_var_u32(input, q2)?
+            (PlayParticle.Vibration(PlayVibration { position: PlayVibrationPosition.Block(pos), ticks: ticks }), q3)
+        } else if pos_kind == 1u32 {
+            let (entity_id, q2) = play_get_var_u32(input, q1)?
+            let (eye_height, q3) = play_get_f32(input, q2)?
+            let (ticks, q4) = play_get_var_u32(input, q3)?
+            (PlayParticle.Vibration(PlayVibration { position: PlayVibrationPosition.Entity { entity_id: entity_id, eye_height: eye_height }, ticks: ticks }), q4)
+        } else {
+            fail .BadMapped { at: p1, value: pos_kind }
+        }
+    } else if kind == 49u32 {
+        let (tx, q1) = play_get_f64(input, p1)?
+        let (ty, q2) = play_get_f64(input, q1)?
+        let (tz, q3) = play_get_f64(input, q2)?
+        let (color, q4) = play_get_i32(input, q3)?
+        let (duration, q5) = play_get_var_u32(input, q4)?
+        (PlayParticle.Trail { target: PlayVec3 { x: tx, y: ty, z: tz }, color: color, duration: duration }, q5)
+    } else if kind == 50u32 {
+        (PlayParticle.PauseMobGrowth, p1)
+    } else if kind == 51u32 {
+        (PlayParticle.ResetMobGrowth, p1)
+    } else if kind == 52u32 {
+        (PlayParticle.ItemSlime, p1)
+    } else if kind == 53u32 {
+        (PlayParticle.ItemCobweb, p1)
+    } else if kind == 54u32 {
+        (PlayParticle.ItemSnowball, p1)
+    } else if kind == 55u32 {
+        (PlayParticle.LargeSmoke, p1)
+    } else if kind == 56u32 {
+        (PlayParticle.Lava, p1)
+    } else if kind == 57u32 {
+        (PlayParticle.Mycelium, p1)
+    } else if kind == 58u32 {
+        (PlayParticle.Note, p1)
+    } else if kind == 59u32 {
+        (PlayParticle.Poof, p1)
+    } else if kind == 60u32 {
+        (PlayParticle.Portal, p1)
+    } else if kind == 61u32 {
+        (PlayParticle.Rain, p1)
+    } else if kind == 62u32 {
+        (PlayParticle.Smoke, p1)
+    } else if kind == 63u32 {
+        (PlayParticle.WhiteSmoke, p1)
+    } else if kind == 64u32 {
+        (PlayParticle.Sneeze, p1)
+    } else if kind == 65u32 {
+        (PlayParticle.Spit, p1)
+    } else if kind == 66u32 {
+        (PlayParticle.SquidInk, p1)
+    } else if kind == 67u32 {
+        (PlayParticle.SweepAttack, p1)
+    } else if kind == 68u32 {
+        (PlayParticle.TotemOfUndying, p1)
+    } else if kind == 69u32 {
+        (PlayParticle.Underwater, p1)
+    } else if kind == 70u32 {
+        (PlayParticle.Splash, p1)
+    } else if kind == 71u32 {
+        (PlayParticle.Witch, p1)
+    } else if kind == 72u32 {
+        (PlayParticle.BubblePop, p1)
+    } else if kind == 73u32 {
+        (PlayParticle.CurrentDown, p1)
+    } else if kind == 74u32 {
+        (PlayParticle.BubbleColumnUp, p1)
+    } else if kind == 75u32 {
+        (PlayParticle.Nautilus, p1)
+    } else if kind == 76u32 {
+        (PlayParticle.Dolphin, p1)
+    } else if kind == 77u32 {
+        (PlayParticle.CampfireCosySmoke, p1)
+    } else if kind == 78u32 {
+        (PlayParticle.CampfireSignalSmoke, p1)
+    } else if kind == 79u32 {
+        (PlayParticle.DrippingHoney, p1)
+    } else if kind == 80u32 {
+        (PlayParticle.FallingHoney, p1)
+    } else if kind == 81u32 {
+        (PlayParticle.LandingHoney, p1)
+    } else if kind == 82u32 {
+        (PlayParticle.FallingNectar, p1)
+    } else if kind == 83u32 {
+        (PlayParticle.FallingSporeBlossom, p1)
+    } else if kind == 84u32 {
+        (PlayParticle.Ash, p1)
+    } else if kind == 85u32 {
+        (PlayParticle.CrimsonSpore, p1)
+    } else if kind == 86u32 {
+        (PlayParticle.WarpedSpore, p1)
+    } else if kind == 87u32 {
+        (PlayParticle.SporeBlossomAir, p1)
+    } else if kind == 88u32 {
+        (PlayParticle.DrippingObsidianTear, p1)
+    } else if kind == 89u32 {
+        (PlayParticle.FallingObsidianTear, p1)
+    } else if kind == 90u32 {
+        (PlayParticle.LandingObsidianTear, p1)
+    } else if kind == 91u32 {
+        (PlayParticle.ReversePortal, p1)
+    } else if kind == 92u32 {
+        (PlayParticle.WhiteAsh, p1)
+    } else if kind == 93u32 {
+        (PlayParticle.SmallFlame, p1)
+    } else if kind == 94u32 {
+        (PlayParticle.Snowflake, p1)
+    } else if kind == 95u32 {
+        (PlayParticle.DrippingDripstoneLava, p1)
+    } else if kind == 96u32 {
+        (PlayParticle.FallingDripstoneLava, p1)
+    } else if kind == 97u32 {
+        (PlayParticle.DrippingDripstoneWater, p1)
+    } else if kind == 98u32 {
+        (PlayParticle.FallingDripstoneWater, p1)
+    } else if kind == 99u32 {
+        (PlayParticle.GlowSquidInk, p1)
+    } else if kind == 100u32 {
+        (PlayParticle.Glow, p1)
+    } else if kind == 101u32 {
+        (PlayParticle.WaxOn, p1)
+    } else if kind == 102u32 {
+        (PlayParticle.WaxOff, p1)
+    } else if kind == 103u32 {
+        (PlayParticle.ElectricSpark, p1)
+    } else if kind == 104u32 {
+        (PlayParticle.Scrape, p1)
+    } else if kind == 105u32 {
+        let (v, q) = play_get_var_u32(input, p1)?
+        (PlayParticle.Shriek(v), q)
+    } else if kind == 106u32 {
+        (PlayParticle.EggCrack, p1)
+    } else if kind == 107u32 {
+        (PlayParticle.DustPlume, p1)
+    } else if kind == 108u32 {
+        (PlayParticle.TrialSpawnerDetectedPlayer, p1)
+    } else if kind == 109u32 {
+        (PlayParticle.TrialSpawnerDetectedPlayerOminous, p1)
+    } else if kind == 110u32 {
+        (PlayParticle.VaultConnection, p1)
+    } else if kind == 111u32 {
+        let (v, q) = play_get_var_u32(input, p1)?
+        (PlayParticle.DustPillar(v), q)
+    } else if kind == 112u32 {
+        (PlayParticle.OminousSpawning, p1)
+    } else if kind == 113u32 {
+        (PlayParticle.RaidOmen, p1)
+    } else if kind == 114u32 {
+        (PlayParticle.TrialOmen, p1)
+    } else if kind == 115u32 {
+        let (v, q) = play_get_var_u32(input, p1)?
+        (PlayParticle.BlockCrumble(v), q)
+    } else if kind == 116u32 {
+        (PlayParticle.Firefly, p1)
+    } else {
+        fail .BadMapped { at: at, value: kind }
+    }
+}
+
+/// Appends a `Particle`.
+pub fn put_play_particle(mut out: Vec<u8>, value: PlayParticle) -> u64 fails { PlayError } {
+    let start = out.len()
+    match value {
+        PlayParticle.AngryVillager => {
+            put_var_u32(mut out, 0u32)
+        },
+        PlayParticle.Block(v) => {
+            put_var_u32(mut out, 1u32)
+            put_var_u32(mut out, v)
+        },
+        PlayParticle.BlockMarker(v) => {
+            put_var_u32(mut out, 2u32)
+            put_var_u32(mut out, v)
+        },
+        PlayParticle.Bubble => {
+            put_var_u32(mut out, 3u32)
+        },
+        PlayParticle.Cloud => {
+            put_var_u32(mut out, 4u32)
+        },
+        PlayParticle.CopperFireFlame => {
+            put_var_u32(mut out, 5u32)
+        },
+        PlayParticle.Crit => {
+            put_var_u32(mut out, 6u32)
+        },
+        PlayParticle.DamageIndicator => {
+            put_var_u32(mut out, 7u32)
+        },
+        PlayParticle.DragonBreath { power: power } => {
+            put_var_u32(mut out, 8u32)
+            put_f32(mut out, power)
+        },
+        PlayParticle.DrippingLava => {
+            put_var_u32(mut out, 9u32)
+        },
+        PlayParticle.FallingLava => {
+            put_var_u32(mut out, 10u32)
+        },
+        PlayParticle.LandingLava => {
+            put_var_u32(mut out, 11u32)
+        },
+        PlayParticle.DrippingWater => {
+            put_var_u32(mut out, 12u32)
+        },
+        PlayParticle.FallingWater => {
+            put_var_u32(mut out, 13u32)
+        },
+        PlayParticle.Dust { color: color, scale: scale } => {
+            put_var_u32(mut out, 14u32)
+            put_i32(mut out, color)
+            put_f32(mut out, scale)
+        },
+        PlayParticle.DustColorTransition { from_color: from_color, to_color: to_color, scale: scale } => {
+            put_var_u32(mut out, 15u32)
+            put_i32(mut out, from_color)
+            put_i32(mut out, to_color)
+            put_f32(mut out, scale)
+        },
+        PlayParticle.Effect { color: color, power: power } => {
+            put_var_u32(mut out, 16u32)
+            put_i32(mut out, color)
+            put_f32(mut out, power)
+        },
+        PlayParticle.ElderGuardian => {
+            put_var_u32(mut out, 17u32)
+        },
+        PlayParticle.EnchantedHit => {
+            put_var_u32(mut out, 18u32)
+        },
+        PlayParticle.Enchant => {
+            put_var_u32(mut out, 19u32)
+        },
+        PlayParticle.EndRod => {
+            put_var_u32(mut out, 20u32)
+        },
+        PlayParticle.EntityEffect(v) => {
+            put_var_u32(mut out, 21u32)
+            put_i32(mut out, v)
+        },
+        PlayParticle.ExplosionEmitter => {
+            put_var_u32(mut out, 22u32)
+        },
+        PlayParticle.Explosion => {
+            put_var_u32(mut out, 23u32)
+        },
+        PlayParticle.Gust => {
+            put_var_u32(mut out, 24u32)
+        },
+        PlayParticle.SmallGust => {
+            put_var_u32(mut out, 25u32)
+        },
+        PlayParticle.GustEmitterLarge => {
+            put_var_u32(mut out, 26u32)
+        },
+        PlayParticle.GustEmitterSmall => {
+            put_var_u32(mut out, 27u32)
+        },
+        PlayParticle.SonicBoom => {
+            put_var_u32(mut out, 28u32)
+        },
+        PlayParticle.FallingDust(v) => {
+            put_var_u32(mut out, 29u32)
+            put_var_u32(mut out, v)
+        },
+        PlayParticle.Firework => {
+            put_var_u32(mut out, 30u32)
+        },
+        PlayParticle.Fishing => {
+            put_var_u32(mut out, 31u32)
+        },
+        PlayParticle.Flame => {
+            put_var_u32(mut out, 32u32)
+        },
+        PlayParticle.Infested => {
+            put_var_u32(mut out, 33u32)
+        },
+        PlayParticle.CherryLeaves => {
+            put_var_u32(mut out, 34u32)
+        },
+        PlayParticle.PaleOakLeaves => {
+            put_var_u32(mut out, 35u32)
+        },
+        PlayParticle.TintedLeaves(v) => {
+            put_var_u32(mut out, 36u32)
+            put_i32(mut out, v)
+        },
+        PlayParticle.SculkSoul => {
+            put_var_u32(mut out, 37u32)
+        },
+        PlayParticle.SculkCharge(v) => {
+            put_var_u32(mut out, 38u32)
+            put_f32(mut out, v)
+        },
+        PlayParticle.SculkChargePop => {
+            put_var_u32(mut out, 39u32)
+        },
+        PlayParticle.SoulFireFlame => {
+            put_var_u32(mut out, 40u32)
+        },
+        PlayParticle.Soul => {
+            put_var_u32(mut out, 41u32)
+        },
+        PlayParticle.Flash(v) => {
+            put_var_u32(mut out, 42u32)
+            put_i32(mut out, v)
+        },
+        PlayParticle.HappyVillager => {
+            put_var_u32(mut out, 43u32)
+        },
+        PlayParticle.Composter => {
+            put_var_u32(mut out, 44u32)
+        },
+        PlayParticle.Heart => {
+            put_var_u32(mut out, 45u32)
+        },
+        PlayParticle.InstantEffect { color: color, power: power } => {
+            put_var_u32(mut out, 46u32)
+            put_i32(mut out, color)
+            put_f32(mut out, power)
+        },
+        PlayParticle.Item(v) => {
+            put_var_u32(mut out, 47u32)
+            let _item = put_play_item_template(mut out, v)?
+        },
+        PlayParticle.Vibration(v) => {
+            put_var_u32(mut out, 48u32)
+            let _extra = put_play_vibration(mut out, v)?
+        },
+        PlayParticle.Trail { target: target, color: color, duration: duration } => {
+            put_var_u32(mut out, 49u32)
+            put_f64(mut out, target.x)
+            put_f64(mut out, target.y)
+            put_f64(mut out, target.z)
+            put_i32(mut out, color)
+            put_var_u32(mut out, duration)
+        },
+        PlayParticle.PauseMobGrowth => {
+            put_var_u32(mut out, 50u32)
+        },
+        PlayParticle.ResetMobGrowth => {
+            put_var_u32(mut out, 51u32)
+        },
+        PlayParticle.ItemSlime => {
+            put_var_u32(mut out, 52u32)
+        },
+        PlayParticle.ItemCobweb => {
+            put_var_u32(mut out, 53u32)
+        },
+        PlayParticle.ItemSnowball => {
+            put_var_u32(mut out, 54u32)
+        },
+        PlayParticle.LargeSmoke => {
+            put_var_u32(mut out, 55u32)
+        },
+        PlayParticle.Lava => {
+            put_var_u32(mut out, 56u32)
+        },
+        PlayParticle.Mycelium => {
+            put_var_u32(mut out, 57u32)
+        },
+        PlayParticle.Note => {
+            put_var_u32(mut out, 58u32)
+        },
+        PlayParticle.Poof => {
+            put_var_u32(mut out, 59u32)
+        },
+        PlayParticle.Portal => {
+            put_var_u32(mut out, 60u32)
+        },
+        PlayParticle.Rain => {
+            put_var_u32(mut out, 61u32)
+        },
+        PlayParticle.Smoke => {
+            put_var_u32(mut out, 62u32)
+        },
+        PlayParticle.WhiteSmoke => {
+            put_var_u32(mut out, 63u32)
+        },
+        PlayParticle.Sneeze => {
+            put_var_u32(mut out, 64u32)
+        },
+        PlayParticle.Spit => {
+            put_var_u32(mut out, 65u32)
+        },
+        PlayParticle.SquidInk => {
+            put_var_u32(mut out, 66u32)
+        },
+        PlayParticle.SweepAttack => {
+            put_var_u32(mut out, 67u32)
+        },
+        PlayParticle.TotemOfUndying => {
+            put_var_u32(mut out, 68u32)
+        },
+        PlayParticle.Underwater => {
+            put_var_u32(mut out, 69u32)
+        },
+        PlayParticle.Splash => {
+            put_var_u32(mut out, 70u32)
+        },
+        PlayParticle.Witch => {
+            put_var_u32(mut out, 71u32)
+        },
+        PlayParticle.BubblePop => {
+            put_var_u32(mut out, 72u32)
+        },
+        PlayParticle.CurrentDown => {
+            put_var_u32(mut out, 73u32)
+        },
+        PlayParticle.BubbleColumnUp => {
+            put_var_u32(mut out, 74u32)
+        },
+        PlayParticle.Nautilus => {
+            put_var_u32(mut out, 75u32)
+        },
+        PlayParticle.Dolphin => {
+            put_var_u32(mut out, 76u32)
+        },
+        PlayParticle.CampfireCosySmoke => {
+            put_var_u32(mut out, 77u32)
+        },
+        PlayParticle.CampfireSignalSmoke => {
+            put_var_u32(mut out, 78u32)
+        },
+        PlayParticle.DrippingHoney => {
+            put_var_u32(mut out, 79u32)
+        },
+        PlayParticle.FallingHoney => {
+            put_var_u32(mut out, 80u32)
+        },
+        PlayParticle.LandingHoney => {
+            put_var_u32(mut out, 81u32)
+        },
+        PlayParticle.FallingNectar => {
+            put_var_u32(mut out, 82u32)
+        },
+        PlayParticle.FallingSporeBlossom => {
+            put_var_u32(mut out, 83u32)
+        },
+        PlayParticle.Ash => {
+            put_var_u32(mut out, 84u32)
+        },
+        PlayParticle.CrimsonSpore => {
+            put_var_u32(mut out, 85u32)
+        },
+        PlayParticle.WarpedSpore => {
+            put_var_u32(mut out, 86u32)
+        },
+        PlayParticle.SporeBlossomAir => {
+            put_var_u32(mut out, 87u32)
+        },
+        PlayParticle.DrippingObsidianTear => {
+            put_var_u32(mut out, 88u32)
+        },
+        PlayParticle.FallingObsidianTear => {
+            put_var_u32(mut out, 89u32)
+        },
+        PlayParticle.LandingObsidianTear => {
+            put_var_u32(mut out, 90u32)
+        },
+        PlayParticle.ReversePortal => {
+            put_var_u32(mut out, 91u32)
+        },
+        PlayParticle.WhiteAsh => {
+            put_var_u32(mut out, 92u32)
+        },
+        PlayParticle.SmallFlame => {
+            put_var_u32(mut out, 93u32)
+        },
+        PlayParticle.Snowflake => {
+            put_var_u32(mut out, 94u32)
+        },
+        PlayParticle.DrippingDripstoneLava => {
+            put_var_u32(mut out, 95u32)
+        },
+        PlayParticle.FallingDripstoneLava => {
+            put_var_u32(mut out, 96u32)
+        },
+        PlayParticle.DrippingDripstoneWater => {
+            put_var_u32(mut out, 97u32)
+        },
+        PlayParticle.FallingDripstoneWater => {
+            put_var_u32(mut out, 98u32)
+        },
+        PlayParticle.GlowSquidInk => {
+            put_var_u32(mut out, 99u32)
+        },
+        PlayParticle.Glow => {
+            put_var_u32(mut out, 100u32)
+        },
+        PlayParticle.WaxOn => {
+            put_var_u32(mut out, 101u32)
+        },
+        PlayParticle.WaxOff => {
+            put_var_u32(mut out, 102u32)
+        },
+        PlayParticle.ElectricSpark => {
+            put_var_u32(mut out, 103u32)
+        },
+        PlayParticle.Scrape => {
+            put_var_u32(mut out, 104u32)
+        },
+        PlayParticle.Shriek(v) => {
+            put_var_u32(mut out, 105u32)
+            put_var_u32(mut out, v)
+        },
+        PlayParticle.EggCrack => {
+            put_var_u32(mut out, 106u32)
+        },
+        PlayParticle.DustPlume => {
+            put_var_u32(mut out, 107u32)
+        },
+        PlayParticle.TrialSpawnerDetectedPlayer => {
+            put_var_u32(mut out, 108u32)
+        },
+        PlayParticle.TrialSpawnerDetectedPlayerOminous => {
+            put_var_u32(mut out, 109u32)
+        },
+        PlayParticle.VaultConnection => {
+            put_var_u32(mut out, 110u32)
+        },
+        PlayParticle.DustPillar(v) => {
+            put_var_u32(mut out, 111u32)
+            put_var_u32(mut out, v)
+        },
+        PlayParticle.OminousSpawning => {
+            put_var_u32(mut out, 112u32)
+        },
+        PlayParticle.RaidOmen => {
+            put_var_u32(mut out, 113u32)
+        },
+        PlayParticle.TrialOmen => {
+            put_var_u32(mut out, 114u32)
+        },
+        PlayParticle.BlockCrumble(v) => {
+            put_var_u32(mut out, 115u32)
+            put_var_u32(mut out, v)
+        },
+        PlayParticle.Firefly => {
+            put_var_u32(mut out, 116u32)
+        },
+    }
+    out.len() - start
+}

@@ -1,0 +1,350 @@
+namespace mc_proto
+
+/// `spawn_entity` (play, clientbound): an entity appears in the world.
+pub struct PlaySpawnEntity {
+    pub entity_id: u32
+    pub object_uuid: PlayUuid
+    pub entity_type: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub velocity: PlayVec3
+    pub pitch: i8
+    pub yaw: i8
+    pub head_pitch: i8
+    pub object_data: u32
+}
+
+/// `animation` (play, clientbound): an entity plays a swing or damage animation.
+pub struct PlayAnimation {
+    pub entity_id: u32
+    pub animation: u8
+}
+
+/// `entity_status` (play, clientbound).
+pub struct PlayEntityStatus {
+    pub entity_id: i32
+    pub entity_status: i8
+}
+
+/// `sync_entity_position` (play, clientbound).
+pub struct PlaySyncEntityPosition {
+    pub entity_id: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub dx: f64
+    pub dy: f64
+    pub dz: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub on_ground: bool
+}
+
+/// `entity_teleport` (play, clientbound).
+pub struct PlayEntityTeleport {
+    pub entity_id: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub dx: f64
+    pub dy: f64
+    pub dz: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub flags: u32
+    pub on_ground: bool
+}
+
+/// `rel_entity_move` (play, clientbound): a relative position update.
+pub struct PlayRelEntityMove {
+    pub entity_id: u32
+    pub dx: i16
+    pub dy: i16
+    pub dz: i16
+    pub on_ground: bool
+}
+
+/// `entity_move_look` (play, clientbound): a relative move with rotation.
+pub struct PlayEntityMoveLook {
+    pub entity_id: u32
+    pub dx: i16
+    pub dy: i16
+    pub dz: i16
+    pub yaw: i8
+    pub pitch: i8
+    pub on_ground: bool
+}
+
+/// `entity_look` (play, clientbound): a rotation-only update.
+pub struct PlayEntityLook {
+    pub entity_id: u32
+    pub yaw: i8
+    pub pitch: i8
+    pub on_ground: bool
+}
+
+/// `entity_destroy` (play, clientbound).
+pub struct PlayEntityDestroy {
+    pub entity_ids: Vec<u32>
+}
+
+/// Reads a `spawn_entity`.
+pub fn get_play_spawn_entity(input: [u8], at: u64) -> (PlaySpawnEntity, u64) fails { PlayError } {
+    let (entity_id, p1) = play_get_var_u32(input, at)?
+    let (object_uuid, p2) = get_play_uuid(input, p1)?
+    let (entity_type, p3) = play_get_var_u32(input, p2)?
+    let (x, p4) = play_get_f64(input, p3)?
+    let (y, p5) = play_get_f64(input, p4)?
+    let (z, p6) = play_get_f64(input, p5)?
+    let (velocity, p7) = get_play_lp_vec3(input, p6)?
+    let (pitch, p8) = play_get_i8(input, p7)?
+    let (yaw, p9) = play_get_i8(input, p8)?
+    let (head_pitch, p10) = play_get_i8(input, p9)?
+    let (object_data, p11) = play_get_var_u32(input, p10)?
+    (PlaySpawnEntity {
+        entity_id: entity_id,
+        object_uuid: object_uuid,
+        entity_type: entity_type,
+        x: x,
+        y: y,
+        z: z,
+        velocity: velocity,
+        pitch: pitch,
+        yaw: yaw,
+        head_pitch: head_pitch,
+        object_data: object_data,
+    }, p11)
+}
+
+/// Appends a `spawn_entity`.
+pub fn put_play_spawn_entity(mut out: Vec<u8>, value: PlaySpawnEntity) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_var_u32(mut out, value.entity_id)
+    let _ = put_play_uuid(mut out, value.object_uuid)
+    put_var_u32(mut out, value.entity_type)
+    put_f64(mut out, value.x)
+    put_f64(mut out, value.y)
+    put_f64(mut out, value.z)
+    let _ = put_play_lp_vec3(mut out, value.velocity)?
+    put_i8(mut out, value.pitch)
+    put_i8(mut out, value.yaw)
+    put_i8(mut out, value.head_pitch)
+    put_var_u32(mut out, value.object_data)
+    out.len() - start
+}
+
+/// Reads an `animation`.
+pub fn get_play_animation(input: [u8], at: u64) -> (PlayAnimation, u64) fails { PlayError } {
+    let (entity_id, p1) = play_get_var_u32(input, at)?
+    let (animation, p2) = play_get_u8(input, p1)?
+    (PlayAnimation { entity_id: entity_id, animation: animation }, p2)
+}
+
+/// Appends an `animation`.
+pub fn put_play_animation(mut out: Vec<u8>, value: PlayAnimation) -> u64 {
+    let start = out.len()
+    put_var_u32(mut out, value.entity_id)
+    put_u8(mut out, value.animation)
+    out.len() - start
+}
+
+/// Reads an `entity_status`.
+pub fn get_play_entity_status(input: [u8], at: u64) -> (PlayEntityStatus, u64) fails { PlayError } {
+    let (entity_id, p1) = play_get_i32(input, at)?
+    let (entity_status, p2) = play_get_i8(input, p1)?
+    (PlayEntityStatus { entity_id: entity_id, entity_status: entity_status }, p2)
+}
+
+/// Appends an `entity_status`.
+pub fn put_play_entity_status(mut out: Vec<u8>, value: PlayEntityStatus) -> u64 {
+    let start = out.len()
+    put_i32(mut out, value.entity_id)
+    put_i8(mut out, value.entity_status)
+    out.len() - start
+}
+
+/// Reads a `sync_entity_position`.
+pub fn get_play_sync_entity_position(input: [u8], at: u64) -> (PlaySyncEntityPosition, u64) fails { PlayError } {
+    let (entity_id, p1) = play_get_var_u32(input, at)?
+    let (x, p2) = play_get_f64(input, p1)?
+    let (y, p3) = play_get_f64(input, p2)?
+    let (z, p4) = play_get_f64(input, p3)?
+    let (dx, p5) = play_get_f64(input, p4)?
+    let (dy, p6) = play_get_f64(input, p5)?
+    let (dz, p7) = play_get_f64(input, p6)?
+    let (yaw, p8) = play_get_f32(input, p7)?
+    let (pitch, p9) = play_get_f32(input, p8)?
+    let (on_ground, p10) = play_get_bool(input, p9)?
+    (PlaySyncEntityPosition {
+        entity_id: entity_id,
+        x: x,
+        y: y,
+        z: z,
+        dx: dx,
+        dy: dy,
+        dz: dz,
+        yaw: yaw,
+        pitch: pitch,
+        on_ground: on_ground,
+    }, p10)
+}
+
+/// Appends a `sync_entity_position`.
+pub fn put_play_sync_entity_position(mut out: Vec<u8>, value: PlaySyncEntityPosition) -> u64 {
+    let start = out.len()
+    put_var_u32(mut out, value.entity_id)
+    put_f64(mut out, value.x)
+    put_f64(mut out, value.y)
+    put_f64(mut out, value.z)
+    put_f64(mut out, value.dx)
+    put_f64(mut out, value.dy)
+    put_f64(mut out, value.dz)
+    put_f32(mut out, value.yaw)
+    put_f32(mut out, value.pitch)
+    put_bool(mut out, value.on_ground)
+    out.len() - start
+}
+
+/// Reads an `entity_teleport`.
+pub fn get_play_entity_teleport(input: [u8], at: u64) -> (PlayEntityTeleport, u64) fails { PlayError } {
+    let (entity_id, p1) = play_get_var_u32(input, at)?
+    let (x, p2) = play_get_f64(input, p1)?
+    let (y, p3) = play_get_f64(input, p2)?
+    let (z, p4) = play_get_f64(input, p3)?
+    let (dx, p5) = play_get_f64(input, p4)?
+    let (dy, p6) = play_get_f64(input, p5)?
+    let (dz, p7) = play_get_f64(input, p6)?
+    let (yaw, p8) = play_get_f32(input, p7)?
+    let (pitch, p9) = play_get_f32(input, p8)?
+    let (flags, p10) = play_get_u32(input, p9)?
+    let (on_ground, p11) = play_get_bool(input, p10)?
+    (PlayEntityTeleport {
+        entity_id: entity_id,
+        x: x,
+        y: y,
+        z: z,
+        dx: dx,
+        dy: dy,
+        dz: dz,
+        yaw: yaw,
+        pitch: pitch,
+        flags: flags,
+        on_ground: on_ground,
+    }, p11)
+}
+
+/// Appends an `entity_teleport`.
+pub fn put_play_entity_teleport(mut out: Vec<u8>, value: PlayEntityTeleport) -> u64 {
+    let start = out.len()
+    put_var_u32(mut out, value.entity_id)
+    put_f64(mut out, value.x)
+    put_f64(mut out, value.y)
+    put_f64(mut out, value.z)
+    put_f64(mut out, value.dx)
+    put_f64(mut out, value.dy)
+    put_f64(mut out, value.dz)
+    put_f32(mut out, value.yaw)
+    put_f32(mut out, value.pitch)
+    put_u32(mut out, value.flags)
+    put_bool(mut out, value.on_ground)
+    out.len() - start
+}
+
+/// Reads a `rel_entity_move`.
+pub fn get_play_rel_entity_move(input: [u8], at: u64) -> (PlayRelEntityMove, u64) fails { PlayError } {
+    let (entity_id, p1) = play_get_var_u32(input, at)?
+    let (dx, p2) = play_get_i16(input, p1)?
+    let (dy, p3) = play_get_i16(input, p2)?
+    let (dz, p4) = play_get_i16(input, p3)?
+    let (on_ground, p5) = play_get_bool(input, p4)?
+    (PlayRelEntityMove { entity_id: entity_id, dx: dx, dy: dy, dz: dz, on_ground: on_ground }, p5)
+}
+
+/// Appends a `rel_entity_move`.
+pub fn put_play_rel_entity_move(mut out: Vec<u8>, value: PlayRelEntityMove) -> u64 {
+    let start = out.len()
+    put_var_u32(mut out, value.entity_id)
+    put_i16(mut out, value.dx)
+    put_i16(mut out, value.dy)
+    put_i16(mut out, value.dz)
+    put_bool(mut out, value.on_ground)
+    out.len() - start
+}
+
+/// Reads an `entity_move_look`.
+pub fn get_play_entity_move_look(input: [u8], at: u64) -> (PlayEntityMoveLook, u64) fails { PlayError } {
+    let (entity_id, p1) = play_get_var_u32(input, at)?
+    let (dx, p2) = play_get_i16(input, p1)?
+    let (dy, p3) = play_get_i16(input, p2)?
+    let (dz, p4) = play_get_i16(input, p3)?
+    let (yaw, p5) = play_get_i8(input, p4)?
+    let (pitch, p6) = play_get_i8(input, p5)?
+    let (on_ground, p7) = play_get_bool(input, p6)?
+    (PlayEntityMoveLook {
+        entity_id: entity_id,
+        dx: dx,
+        dy: dy,
+        dz: dz,
+        yaw: yaw,
+        pitch: pitch,
+        on_ground: on_ground,
+    }, p7)
+}
+
+/// Appends an `entity_move_look`.
+pub fn put_play_entity_move_look(mut out: Vec<u8>, value: PlayEntityMoveLook) -> u64 {
+    let start = out.len()
+    put_var_u32(mut out, value.entity_id)
+    put_i16(mut out, value.dx)
+    put_i16(mut out, value.dy)
+    put_i16(mut out, value.dz)
+    put_i8(mut out, value.yaw)
+    put_i8(mut out, value.pitch)
+    put_bool(mut out, value.on_ground)
+    out.len() - start
+}
+
+/// Reads an `entity_look`.
+pub fn get_play_entity_look(input: [u8], at: u64) -> (PlayEntityLook, u64) fails { PlayError } {
+    let (entity_id, p1) = play_get_var_u32(input, at)?
+    let (yaw, p2) = play_get_i8(input, p1)?
+    let (pitch, p3) = play_get_i8(input, p2)?
+    let (on_ground, p4) = play_get_bool(input, p3)?
+    (PlayEntityLook { entity_id: entity_id, yaw: yaw, pitch: pitch, on_ground: on_ground }, p4)
+}
+
+/// Appends an `entity_look`.
+pub fn put_play_entity_look(mut out: Vec<u8>, value: PlayEntityLook) -> u64 {
+    let start = out.len()
+    put_var_u32(mut out, value.entity_id)
+    put_i8(mut out, value.yaw)
+    put_i8(mut out, value.pitch)
+    put_bool(mut out, value.on_ground)
+    out.len() - start
+}
+
+/// Reads an `entity_destroy`.
+pub fn get_play_entity_destroy(input: [u8], at: u64) -> (PlayEntityDestroy, u64) fails { PlayError } {
+    let (count, p1) = play_count(input, at, PLAY_MAX_ENTITY_IDS)?
+    let ids = Vec.new<u32>()
+    let pos = p1
+    for i in 0..count {
+        let (id, q) = play_get_var_u32(input, pos)?
+        ids.push(id)
+        pos = q
+    }
+    (PlayEntityDestroy { entity_ids: ids }, pos)
+}
+
+/// Appends an `entity_destroy`.
+pub fn put_play_entity_destroy(mut out: Vec<u8>, value: PlayEntityDestroy) -> u64 fails { PlayError } {
+    let start = out.len()
+    let count = value.entity_ids.len()
+    let _ = play_check_len(out.len(), count, PLAY_MAX_ENTITY_IDS)?
+    put_var_u32(mut out, std.u64.to_u32(count))
+    for id in value.entity_ids {
+        put_var_u32(mut out, id)
+    }
+    out.len() - start
+}

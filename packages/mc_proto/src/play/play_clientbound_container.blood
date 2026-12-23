@@ -1,0 +1,109 @@
+namespace mc_proto
+
+/// `window_items` (play, clientbound): the whole contents of one container.
+pub struct PlayWindowItems {
+    pub window_id: u32
+    pub state_id: u32
+    pub items: Vec<Slot>
+    pub carried_item: Slot
+}
+
+/// `set_slot` (play, clientbound): one container slot changed.
+pub struct PlaySetSlot {
+    pub window_id: u32
+    pub state_id: u32
+    pub slot: i16
+    pub item: Slot
+}
+
+/// `close_window` (play, clientbound): the server closed a container.
+pub struct PlayCloseWindow {
+    pub window_id: u32
+}
+
+/// `acknowledge_player_digging` (play, clientbound): the server acknowledged
+/// a block-break sequence the client sent.
+pub struct PlayAckPlayerDigging {
+    pub sequence_id: u32
+}
+
+/// Reads a `window_items`.
+pub fn get_play_window_items(input: [u8], at: u64) -> (PlayWindowItems, u64) fails { PlayError } {
+    let (window_id, p1) = play_get_var_u32(input, at)?
+    let (state_id, p2) = play_get_var_u32(input, p1)?
+    let (count, p3) = play_count(input, p2, PLAY_MAX_WINDOW_SLOTS)?
+    let items = Vec.new<Slot>()
+    let pos = p3
+    for i in 0..count {
+        let (item, q) = play_get_slot(input, pos)?
+        items.push(item)
+        pos = q
+    }
+    let (carried_item, p4) = play_get_slot(input, pos)?
+    (PlayWindowItems {
+        window_id: window_id,
+        state_id: state_id,
+        items: items,
+        carried_item: carried_item,
+    }, p4)
+}
+
+/// Appends a `window_items`.
+pub fn put_play_window_items(mut out: Vec<u8>, value: PlayWindowItems) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_var_u32(mut out, value.window_id)
+    put_var_u32(mut out, value.state_id)
+    let count = value.items.len()
+    let _ = play_check_len(out.len(), count, PLAY_MAX_WINDOW_SLOTS)?
+    put_var_u32(mut out, std.u64.to_u32(count))
+    for item in value.items {
+        let _ = play_put_slot(mut out, item)?
+    }
+    let _ = play_put_slot(mut out, value.carried_item)?
+    out.len() - start
+}
+
+/// Reads a `set_slot`.
+pub fn get_play_set_slot(input: [u8], at: u64) -> (PlaySetSlot, u64) fails { PlayError } {
+    let (window_id, p1) = play_get_var_u32(input, at)?
+    let (state_id, p2) = play_get_var_u32(input, p1)?
+    let (slot, p3) = play_get_i16(input, p2)?
+    let (item, p4) = play_get_slot(input, p3)?
+    (PlaySetSlot { window_id: window_id, state_id: state_id, slot: slot, item: item }, p4)
+}
+
+/// Appends a `set_slot`.
+pub fn put_play_set_slot(mut out: Vec<u8>, value: PlaySetSlot) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_var_u32(mut out, value.window_id)
+    put_var_u32(mut out, value.state_id)
+    put_i16(mut out, value.slot)
+    let _ = play_put_slot(mut out, value.item)?
+    out.len() - start
+}
+
+/// Reads a clientbound `close_window`.
+pub fn get_play_close_window(input: [u8], at: u64) -> (PlayCloseWindow, u64) fails { PlayError } {
+    let (window_id, next) = play_get_var_u32(input, at)?
+    (PlayCloseWindow { window_id: window_id }, next)
+}
+
+/// Appends a clientbound `close_window`.
+pub fn put_play_close_window(mut out: Vec<u8>, value: PlayCloseWindow) -> u64 {
+    let start = out.len()
+    put_var_u32(mut out, value.window_id)
+    out.len() - start
+}
+
+/// Reads an `acknowledge_player_digging`.
+pub fn get_play_ack_player_digging(input: [u8], at: u64) -> (PlayAckPlayerDigging, u64) fails { PlayError } {
+    let (sequence_id, next) = play_get_var_u32(input, at)?
+    (PlayAckPlayerDigging { sequence_id: sequence_id }, next)
+}
+
+/// Appends an `acknowledge_player_digging`.
+pub fn put_play_ack_player_digging(mut out: Vec<u8>, value: PlayAckPlayerDigging) -> u64 {
+    let start = out.len()
+    put_var_u32(mut out, value.sequence_id)
+    out.len() - start
+}

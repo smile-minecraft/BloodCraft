@@ -1,0 +1,287 @@
+namespace mc_proto
+
+fn play_sb_bytes_are(have: [u8], want: [u8]) -> bool {
+    if have.len() != want.len() {
+        return false
+    }
+    for i in 0..have.len() {
+        if have[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn play_sb_f64_is(value: f64, want: f64) -> bool {
+    std.f64.to_bits(value) == std.f64.to_bits(want)
+}
+
+fn play_sb_f32_is(value: f32, want: f32) -> bool {
+    std.f32.to_bits(value) == std.f32.to_bits(want)
+}
+
+test "serverbound teleport_confirm and keep_alive fixed vectors" {
+    let tc_raw = [42u8]
+    let (tc, tc_next) = get_play_server_teleport_confirm(tc_raw, 0u64)?
+    assert tc_next == 1u64
+    assert tc.teleport_id == 42u32
+    let tc_out = Vec.new<u8>()
+    assert put_play_server_teleport_confirm(mut tc_out, tc) == 1u64
+    assert play_sb_bytes_are(tc_out, tc_raw)
+
+    let ka_raw = [255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 254u8]
+    let (ka, ka_next) = get_play_server_keep_alive(ka_raw, 0u64)?
+    assert ka_next == 8u64
+    assert ka.keep_alive_id == -2i64
+    let ka_out = Vec.new<u8>()
+    assert put_play_server_keep_alive(mut ka_out, ka) == 8u64
+    assert play_sb_bytes_are(ka_out, ka_raw)
+}
+
+test "serverbound movement packets fixed vectors" {
+    let pos_raw = [63u8, 248u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 192u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8]
+    let (pos, pos_next) = get_play_server_position(pos_raw, 0u64)?
+    assert pos_next == 25u64
+    assert play_sb_f64_is(pos.x, 1.5f64)
+    assert play_sb_f64_is(pos.y, 64.0f64)
+    assert play_sb_f64_is(pos.z, -3.25f64)
+    assert pos.flags == 3u8
+    let pos_out = Vec.new<u8>()
+    assert put_play_server_position(mut pos_out, pos) == 25u64
+    assert play_sb_bytes_are(pos_out, pos_raw)
+
+    let pl_raw = [63u8, 248u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 192u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 66u8, 180u8, 0u8, 0u8, 194u8, 52u8, 0u8, 0u8, 1u8]
+    let (pl, pl_next) = get_play_server_position_look(pl_raw, 0u64)?
+    assert pl_next == 33u64
+    assert play_sb_f64_is(pl.x, 1.5f64)
+    assert play_sb_f64_is(pl.y, 64.0f64)
+    assert play_sb_f64_is(pl.z, -3.25f64)
+    assert play_sb_f32_is(pl.yaw, 90.0f32)
+    assert play_sb_f32_is(pl.pitch, -45.0f32)
+    assert pl.flags == 1u8
+    let pl_out = Vec.new<u8>()
+    assert put_play_server_position_look(mut pl_out, pl) == 33u64
+    assert play_sb_bytes_are(pl_out, pl_raw)
+
+    let look_raw = [0u8, 0u8, 0u8, 0u8, 66u8, 52u8, 0u8, 0u8, 0u8]
+    let (lk, lk_next) = get_play_server_look(look_raw, 0u64)?
+    assert lk_next == 9u64
+    assert play_sb_f32_is(lk.yaw, 0.0f32)
+    assert play_sb_f32_is(lk.pitch, 45.0f32)
+    assert lk.flags == 0u8
+    let look_out = Vec.new<u8>()
+    assert put_play_server_look(mut look_out, lk) == 9u64
+    assert play_sb_bytes_are(look_out, look_raw)
+
+    let fly_raw = [2u8]
+    let (fl, fl_next) = get_play_server_flying(fly_raw, 0u64)?
+    assert fl_next == 1u64
+    assert fl.flags == 2u8
+    let fly_out = Vec.new<u8>()
+    assert put_play_server_flying(mut fly_out, fl) == 1u64
+    assert play_sb_bytes_are(fly_out, fly_raw)
+}
+
+test "serverbound tick_end and pong fixed vectors" {
+    let empty = [0u8]
+    assert get_play_server_tick_end(empty, 0u64) == 0u64
+    let tick_out = Vec.new<u8>()
+    assert put_play_server_tick_end(mut tick_out) == 0u64
+    assert tick_out.len() == 0u64
+
+    let pong_raw = [0u8, 0u8, 0u8, 7u8]
+    let (po, po_next) = get_play_server_pong(pong_raw, 0u64)?
+    assert po_next == 4u64
+    assert po.id == 7i32
+    let pong_out = Vec.new<u8>()
+    assert put_play_server_pong(mut pong_out, po) == 4u64
+    assert play_sb_bytes_are(pong_out, pong_raw)
+}
+
+test "serverbound block_dig fixed vector" {
+    let raw = [2u8, 0u8, 0u8, 2u8, 191u8, 255u8, 255u8, 176u8, 64u8, 1u8, 17u8]
+    let (v, next) = get_play_server_block_dig(raw, 0u64)?
+    assert next == 11u64
+    assert v.status == 2u32
+    assert v.location.x == 10i32
+    assert v.location.y == 64i32
+    assert v.location.z == -5i32
+    assert v.face == 1i8
+    assert v.sequence == 17u32
+    let out = Vec.new<u8>()
+    assert put_play_server_block_dig(mut out, v)? == 11u64
+    assert play_sb_bytes_are(out, raw)
+}
+
+test "serverbound chat_command and chat_message fixed vectors" {
+    let cmd_raw = [6u8, 115u8, 97u8, 121u8, 32u8, 104u8, 105u8]
+    let (cmd, cmd_next) = get_play_server_chat_command(cmd_raw, 0u64)?
+    assert cmd_next == 7u64
+    assert cmd.command == "say hi"
+    let cmd_out = Vec.new<u8>()
+    assert put_play_server_chat_command(mut cmd_out, cmd) == 7u64
+    assert play_sb_bytes_are(cmd_out, cmd_raw)
+
+    let msg_raw = [5u8, 104u8, 101u8, 108u8, 108u8, 111u8, 0u8, 0u8, 1u8, 139u8, 207u8, 229u8, 104u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 1u8, 2u8, 3u8, 171u8]
+    let (msg, msg_next) = get_play_server_chat_message(msg_raw, 0u64)?
+    assert msg_next == 28u64
+    assert msg.message == "hello"
+    assert msg.timestamp == 1700000000000i64
+    assert msg.salt == -1i64
+    match msg.signature {
+        Option.None => assert true,
+        Option.Some(_) => assert false,
+    }
+    assert msg.offset == 0u32
+    assert msg.acknowledged.len() == 3u64
+    assert msg.acknowledged[0u64] == 1u8
+    assert msg.acknowledged[1u64] == 2u8
+    assert msg.acknowledged[2u64] == 3u8
+    assert msg.checksum == 171u8
+    let msg_out = Vec.new<u8>()
+    assert put_play_server_chat_message(mut msg_out, msg)? == 28u64
+    assert play_sb_bytes_are(msg_out, msg_raw)
+}
+
+test "serverbound chat_message with signature fixed vector" {
+    let raw = Vec.new<u8>()
+    raw.push(2u8)
+    raw.push(104u8)
+    raw.push(105u8)
+    for i in 0..8u64 {
+        raw.push(0u8)
+    }
+    for i in 0..8u64 {
+        raw.push(0u8)
+    }
+    raw.push(1u8)
+    for i in 0..256u64 {
+        raw.push(90u8)
+    }
+    raw.push(0u8)
+    raw.push(1u8)
+    raw.push(2u8)
+    raw.push(3u8)
+    raw.push(7u8)
+    let (msg, next) = get_play_server_chat_message(raw, 0u64)?
+    assert next == 281u64
+    assert msg.message == "hi"
+    assert msg.timestamp == 0i64
+    assert msg.salt == 0i64
+    match msg.signature {
+        Option.None => assert false,
+        Option.Some(sig) => {
+            assert sig.len() == 256u64
+            assert sig[0u64] == 90u8
+            assert sig[255u64] == 90u8
+        },
+    }
+    assert msg.offset == 0u32
+    assert msg.checksum == 7u8
+    let out = Vec.new<u8>()
+    assert put_play_server_chat_message(mut out, msg)? == 281u64
+    assert play_sb_bytes_are(out, raw)
+}
+
+test "serverbound window_click fixed vector" {
+    let raw = [1u8, 9u8, 0u8, 36u8, 1u8, 0u8, 1u8, 0u8, 5u8, 1u8, 5u8, 2u8, 1u8, 3u8, 255u8, 255u8, 255u8, 249u8, 1u8, 4u8, 0u8]
+    let (v, next) = get_play_server_window_click(raw, 0u64)?
+    assert next == 21u64
+    assert v.window_id == 1u32
+    assert v.state_id == 9u32
+    assert v.slot == 36i16
+    assert v.mouse_button == 1i8
+    assert v.mode == 0u32
+    assert v.changed_slots.len() == 1u64
+    assert v.changed_slots[0u64].location == 5i16
+    match v.changed_slots[0u64].item {
+        Option.None => assert false,
+        Option.Some(slot) => {
+            assert slot.item_id == 5u32
+            assert slot.item_count == 2u32
+            assert slot.components.len() == 1u64
+            assert slot.components[0u64].kind == 3u32
+            assert slot.components[0u64].hash == -7i32
+            assert slot.removed_components.len() == 1u64
+            assert slot.removed_components[0u64] == 4u32
+        },
+    }
+    match v.cursor_item {
+        Option.None => assert true,
+        Option.Some(_) => assert false,
+    }
+    let out = Vec.new<u8>()
+    assert put_play_server_window_click(mut out, v)? == 21u64
+    assert play_sb_bytes_are(out, raw)
+}
+
+test "serverbound close_window, use_entity, use_item, ping_request, client_command vectors" {
+    let cw_raw = [3u8]
+    let (cw, cw_next) = get_play_server_close_window(cw_raw, 0u64)?
+    assert cw_next == 1u64
+    assert cw.window_id == 3u32
+    let cw_out = Vec.new<u8>()
+    assert put_play_server_close_window(mut cw_out, cw) == 1u64
+    assert play_sb_bytes_are(cw_out, cw_raw)
+
+    let ue_raw = [12u8, 1u8, 0u8, 1u8]
+    let (ue, ue_next) = get_play_server_use_entity(ue_raw, 0u64)?
+    assert ue_next == 4u64
+    assert ue.target == 12u32
+    assert ue.hand == PlayHand.OffHand
+    assert play_sb_f64_is(ue.location.x, 0.0f64)
+    assert ue.sneaking
+    let ue_out = Vec.new<u8>()
+    assert put_play_server_use_entity(mut ue_out, ue)? == 4u64
+    assert play_sb_bytes_are(ue_out, ue_raw)
+
+    let ui_raw = [0u8, 9u8, 66u8, 180u8, 0u8, 0u8, 194u8, 52u8, 0u8, 0u8]
+    let (ui, ui_next) = get_play_server_use_item(ui_raw, 0u64)?
+    assert ui_next == 10u64
+    assert ui.hand == PlayHand.MainHand
+    assert ui.sequence == 9u32
+    assert play_sb_f32_is(ui.rotation.x, 90.0f32)
+    assert play_sb_f32_is(ui.rotation.y, -45.0f32)
+    let ui_out = Vec.new<u8>()
+    assert put_play_server_use_item(mut ui_out, ui)? == 10u64
+    assert play_sb_bytes_are(ui_out, ui_raw)
+
+    let ping_raw = [0u8, 0u8, 0u8, 0u8, 73u8, 150u8, 2u8, 210u8]
+    let (pr, pr_next) = get_play_server_ping_request(ping_raw, 0u64)?
+    assert pr_next == 8u64
+    assert pr.id == 1234567890i64
+    let pr_out = Vec.new<u8>()
+    assert put_play_server_ping_request(mut pr_out, pr) == 8u64
+    assert play_sb_bytes_are(pr_out, ping_raw)
+
+    let cmd_raw = [2u8]
+    let (cc, cc_next) = get_play_server_client_command(cmd_raw, 0u64)?
+    assert cc_next == 1u64
+    match cc.action {
+        PlayClientCommand.RequestGameruleValues => assert true,
+        _ => assert false,
+    }
+    let cc_out = Vec.new<u8>()
+    assert put_play_server_client_command(mut cc_out, cc) == 1u64
+    assert play_sb_bytes_are(cc_out, cmd_raw)
+}
+
+test "serverbound block_place fixed vector" {
+    let raw = [0u8, 0u8, 0u8, 2u8, 191u8, 255u8, 255u8, 176u8, 64u8, 1u8, 63u8, 0u8, 0u8, 0u8, 62u8, 128u8, 0u8, 0u8, 63u8, 64u8, 0u8, 0u8, 0u8, 0u8, 5u8]
+    let (v, next) = get_play_server_block_place(raw, 0u64)?
+    assert next == 25u64
+    assert v.hand == PlayHand.MainHand
+    assert v.location.x == 10i32
+    assert v.location.y == 64i32
+    assert v.location.z == -5i32
+    assert v.direction == 1u32
+    assert play_sb_f32_is(v.cursor_x, 0.5f32)
+    assert play_sb_f32_is(v.cursor_y, 0.25f32)
+    assert play_sb_f32_is(v.cursor_z, 0.75f32)
+    assert !v.inside_block
+    assert !v.world_border_hit
+    assert v.sequence == 5u32
+    let out = Vec.new<u8>()
+    assert put_play_server_block_place(mut out, v)? == 25u64
+    assert play_sb_bytes_are(out, raw)
+}
