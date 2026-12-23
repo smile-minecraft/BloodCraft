@@ -91,8 +91,18 @@ pub fn main() -> u8 {
         let leading = if args.len() > 0u64 { args[0] } else { "" }
         if is_mode_flag(leading) {
             run_mode(args)
+        } else if leading == "record" {
+            // A recording is a simulation run: the synthetic feed stands in
+            // for a server and the virtual clock keeps it off the wall clock.
+            provide { SimulateLayers } {
+                emit(run(args))
+            }
         } else {
-            emit(run(args))
+            // Every other command that reaches the loop replays a recording,
+            // so the recorded words are the feed it reads.
+            provide { ReplayLayers } {
+                emit(run(args))
+            }
         }
     }
 }

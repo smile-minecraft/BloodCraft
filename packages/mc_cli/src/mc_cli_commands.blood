@@ -67,7 +67,7 @@ fn refuse(command: str, message: str, json: bool) -> Outcome {
 /// The text `mcbot --help` prints, and what a bare `mcbot` prints instead of
 /// guessing.
 pub fn usage_text() -> str {
-    "mcbot $VERSION -- Minecraft bot CLI\n\nUsage:\n  mcbot <command> [flags]\n  mcbot --version\n  mcbot --self-check\n  mcbot --shm-roundtrip <token>\n\nCommands:\n  connect         --host H [--port P] [--user U] [--auth offline|microsoft] [--shm] [--json]\n  daemon          [--socket PATH] [--max-bots N] [--render-plugin NAME] [--json]\n  mcp             [--transport stdio|sse] [--port P] [--json]\n  replay          --trace PATH [--verify-hash] [--json]\n  diff-test       --server-a HOST --server-b HOST --scenario NAME [--json]\n  render-selftest --out PATH [--json]\n\nExit codes:\n  0 ok\n  1 the operation failed\n  2 the arguments were refused\n  3 the backend is not implemented yet\n"
+    "mcbot $VERSION -- Minecraft bot CLI\n\nUsage:\n  mcbot <command> [flags]\n  mcbot --version\n  mcbot --self-check\n  mcbot --shm-roundtrip <token>\n\nCommands:\n  connect         --host H [--port P] [--user U] [--auth offline|microsoft] [--shm] [--json]\n  daemon          [--socket PATH] [--max-bots N] [--render-plugin NAME] [--json]\n  mcp             [--transport stdio|sse] [--port P] [--json]\n  record          --out PATH [--ticks N] [--seed S] [--json]\n  replay          --trace PATH [--verify-hash] [--json]\n  diff-test       --server-a HOST --server-b HOST --scenario NAME [--json]\n  render-selftest --out PATH [--json]\n\nExit codes:\n  0 ok\n  1 the operation failed\n  2 the arguments were refused\n  3 the backend is not implemented yet\n"
 }
 
 // ── connect ─────────────────────────────────────────────────────────────────
@@ -316,10 +316,138 @@ fn mcp_outcome(move parsed: McpArgs, json: bool) -> Outcome {
     }
 }
 
-// ── replay ──────────────────────────────────────────────────────────────────
+// ── record and replay ───────────────────────────────────────────────────────
 
-/// What `replay` reports while no trace backend exists.
-pub const REPLAY_MISSING: str = "trace replay backend is not implemented"
+/// The layers a recording runs on: virtual time, the synthetic in-memory
+/// feed and a sink that adds no work of its own, so a simulated minute costs
+/// CPU rather than wall time.
+pub bundle SimulateLayers = {
+    runtime.VirtualClock, runtime.MemoryNet, runtime.NullSink, std.tasks.Tasks.Deterministic,
+}
+
+/// The layers a replay runs on: the same virtual time and deterministic
+/// tasks, fed by the recorded words instead of the synthetic feed, and a sink
+/// that recomputes the digest of every tick it is handed.
+pub bundle ReplayLayers = {
+    runtime.VirtualClock, runtime.ReplayNet, runtime.CheckingSink, std.tasks.Tasks.Deterministic,
+}
+
+/// Defaults of `mcbot record`: a sixty second run at 20 TPS from seed 1.
+pub const RECORD_DEFAULT_TICKS: u64 = runtime.RECORD_TICKS
+pub const RECORD_DEFAULT_SEED: u64 = 1u64
+
+/// Flags of `mcbot record`.
+@derive(cli.Command)
+pub struct RecordArgs {
+    pub out: str,
+    pub ticks: std.Option<u64>,
+    pub seed: std.Option<u64>,
+    pub json: bool,
+}
+
+/// Structured answer of `mcbot record --json`.
+@derive(std.Json)
+pub struct RecordReport {
+    pub ok: bool,
+    pub command: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub message: str,
+    pub out: str,
+    pub ticks: u64,
+    pub seed: u64,
+    pub chain: u64,
+    pub bytes: u64,
+}
+
+/// `mcbot record --out PATH [--ticks N] [--seed S] [--json]`
+pub fn run_record(args: std.Vec<str>) -> Outcome
+    needs { std.sys.Fs, runtime.Clock, runtime.Network, runtime.StateSink, std.tasks.Tasks } {
+    let json = wants_flag(args, "--json")
+    let outcome = try {
+        let parsed: RecordArgs = cli.parse(args)?
+        record_outcome(move parsed, json)
+    } catch {
+        cli.Usage { message } => { refuse("record", message, json) }
+    }
+    outcome
+}
+
+fn record_outcome(move parsed: RecordArgs, json: bool) -> Outcome
+    needs { std.sys.Fs, runtime.Clock, runtime.Network, runtime.StateSink, std.tasks.Tasks } {
+    if parsed.out == "" {
+        return refuse("record", "record: --out must not be empty", json)
+    }
+    let out = parsed.out
+    let ticks = parsed.ticks.unwrap_or(RECORD_DEFAULT_TICKS)
+    if ticks == 0u64 {
+        return refuse("record", "record: --ticks must be at least 1", json)
+    }
+    let seed = parsed.seed.unwrap_or(RECORD_DEFAULT_SEED)
+    let summary = runtime.run(runtime.live_config(ticks, seed))
+    if summary.status != runtime.STATUS_OK || summary.ticks != ticks {
+        let stopped = summary.ticks
+        let chain_stopped = summary.chain
+        return record_answer(record_verdict(
+            false,
+            "record: the simulated run stopped at tick ${stopped}",
+            out, stopped, seed, chain_stopped, 0u64,
+        ), json)
+    }
+    let chain = summary.chain
+    let bytes = runtime.encode_record(runtime.recording_of(seed, summary))
+    let size = bytes.len()
+    let wrote = try {
+        std.sys.Fs.write(out, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        return record_answer(record_verdict(
+            false, "record: cannot write '${out}'", out, ticks, seed, chain, 0u64,
+        ), json)
+    }
+    record_answer(record_verdict(
+        true,
+        "record: ok out=${out} ticks=${ticks} seed=${seed} chain=${chain} bytes=${size}",
+        out, ticks, seed, chain, size,
+    ), json)
+}
+
+/// One answer of `record` before the JSON or text form is chosen: the numbers
+/// the run produced and the code the process would exit with.
+fn record_verdict(
+    ok: bool,
+    message: str,
+    out: str,
+    ticks: u64,
+    seed: u64,
+    chain: u64,
+    bytes: u64,
+) -> RecordReport {
+    RecordReport {
+        ok: ok,
+        command: "record",
+        status: if ok { STATUS_OK } else { STATUS_FAILED },
+        exit_code: if ok { EXIT_OK } else { EXIT_FAILED },
+        message: message.clone(),
+        out: out.clone(),
+        ticks: ticks,
+        seed: seed,
+        chain: chain,
+        bytes: bytes,
+    }
+}
+
+fn record_answer(report: RecordReport, json: bool) -> Outcome {
+    let code = report.exit_code
+    if json {
+        let text = std.json.encode(report)
+        return Outcome { code: code, text: "${text}\n" }
+    }
+    Outcome { code: code, text: "${report.message}\n" }
+}
 
 /// Flags of `mcbot replay`.
 @derive(cli.Command)
@@ -331,6 +459,9 @@ pub struct ReplayArgs {
 
 /// Structured answer of `mcbot replay --json`.
 @derive(std.Json)
+/// `chain` is the hash this replay ended on, `expected_chain` the one the
+/// recording carries, and `first_diff_tick` the first tick whose digest
+/// disagreed (the tick count itself when every tick agreed).
 pub struct ReplayReport {
     pub ok: bool,
     pub command: str,
@@ -339,10 +470,31 @@ pub struct ReplayReport {
     pub message: str,
     pub trace: str,
     pub verify_hash: bool,
+    pub version: u32,
+    pub seed: u64,
+    pub ticks: u64,
+    pub replayed_ticks: u64,
+    pub chain: u64,
+    pub expected_chain: u64,
+    pub chain_match: bool,
+    pub digests_match: bool,
+    pub first_diff_tick: u64,
+}
+
+/// The bytes read from `--trace`, or why they could not be read.
+priv struct TraceBytes {
+    ok: bool,
+    bytes: std.Vec<u8>,
 }
 
 /// `mcbot replay --trace PATH [--verify-hash] [--json]`
-pub fn run_replay(args: std.Vec<str>) -> Outcome {
+///
+/// The recording carries the seed, the tick count, the observation word of
+/// every tick, the digest every tick hashed to and the chain the run ended
+/// on. The replay runs those recorded words through the same loop and refuses
+/// to report success on a file that does not reproduce them.
+pub fn run_replay(args: std.Vec<str>) -> Outcome
+    needs { std.sys.Fs, runtime.Clock, runtime.Network, runtime.StateSink, std.tasks.Tasks } {
     let json = wants_flag(args, "--json")
     let outcome = try {
         let parsed: ReplayArgs = cli.parse(args)?
@@ -353,28 +505,154 @@ pub fn run_replay(args: std.Vec<str>) -> Outcome {
     outcome
 }
 
-fn replay_outcome(move parsed: ReplayArgs, json: bool) -> Outcome {
+fn replay_outcome(move parsed: ReplayArgs, json: bool) -> Outcome
+    needs { std.sys.Fs, runtime.Clock, runtime.Network, runtime.StateSink, std.tasks.Tasks } {
     if parsed.trace == "" {
         return refuse("replay", "replay: --trace must not be empty", json)
     }
-    if json {
-        let report = ReplayReport {
-            ok: false,
-            command: "replay",
-            status: STATUS_NOT_IMPLEMENTED,
-            exit_code: EXIT_NOT_IMPLEMENTED,
-            message: REPLAY_MISSING,
-            trace: parsed.trace,
-            verify_hash: parsed.verify_hash,
-        }
-        let text = std.json.encode(report)
-        Outcome { code: EXIT_NOT_IMPLEMENTED, text: "${text}\n" }
-    } else {
-        Outcome {
-            code: EXIT_NOT_IMPLEMENTED,
-            text: "replay: $REPLAY_MISSING trace=${parsed.trace} verify-hash=${parsed.verify_hash}\n",
-        }
+    let path = parsed.trace
+    let verify = parsed.verify_hash
+    let file = try {
+        TraceBytes { ok: true, bytes: std.sys.Fs.read(path)? }
+    } catch {
+        std.sys.IoError { .. } => { TraceBytes { ok: false, bytes: std.bytes.of_str("") } }
     }
+    if !file.ok {
+        return replay_answer(replay_verdict(
+            false, "replay: cannot read trace '${path}'", path, verify,
+            0u32, 0u64, 0u64, 0u64, 0u64, 0u64, false, false, 0u64,
+        ), json)
+    }
+    let load = runtime.decode_record(file.bytes.view_of())
+    if load.code != runtime.RECORD_OK {
+        let problem = record_problem(
+            load.code, load.found_version, load.found_bytes, load.ticks, load.expected_bytes, path,
+        )
+        return replay_answer(replay_verdict(
+            false, problem, path, verify,
+            load.version, load.seed, load.ticks, 0u64, 0u64, load.chain, false, false, 0u64,
+        ), json)
+    }
+    let version = load.version
+    let seed = load.seed
+    let ticks = load.ticks
+    let expected_chain = load.chain
+    let summary = runtime.run(runtime.replay_config(ticks, seed, load.trace.clone()))
+    let replayed = summary.ticks
+    let chain = summary.chain
+    let run_status = summary.status
+    let first_diff = runtime.first_difference(load.digests.view_of(), summary.digests.view_of())
+    let digests_match = summary.digests.len() == ticks && first_diff == ticks
+    let chain_match = chain == expected_chain
+    if run_status != runtime.STATUS_OK {
+        return replay_answer(replay_verdict(
+            false,
+            "replay: the replay stopped at tick ${replayed} with status ${run_status}",
+            path, verify, version, seed, ticks, replayed, chain, expected_chain,
+            chain_match, digests_match, first_diff,
+        ), json)
+    }
+    if !digests_match {
+        let recorded_digest = if first_diff < load.digests.len() { load.digests[first_diff] } else { 0u64 }
+        let replayed_digest = if first_diff < summary.digests.len() {
+            summary.digests[first_diff]
+        } else {
+            0u64
+        }
+        return replay_answer(replay_verdict(
+            false,
+            "replay: tick ${first_diff} digest mismatch: recorded ${recorded_digest} replayed ${replayed_digest}",
+            path, verify, version, seed, ticks, replayed, chain, expected_chain,
+            chain_match, digests_match, first_diff,
+        ), json)
+    }
+    if verify && !chain_match {
+        return replay_answer(replay_verdict(
+            false,
+            "replay: chain mismatch: recorded ${expected_chain} replayed ${chain}",
+            path, verify, version, seed, ticks, replayed, chain, expected_chain,
+            chain_match, digests_match, first_diff,
+        ), json)
+    }
+    let hash_note = if verify { "verified" } else { "not-checked" }
+    replay_answer(replay_verdict(
+        true,
+        "replay: ok trace=${path} ticks=${ticks} seed=${seed} chain=${chain} hash=${hash_note}",
+        path, verify, version, seed, ticks, replayed, chain, expected_chain,
+        chain_match, digests_match, first_diff,
+    ), json)
+}
+
+/// One answer of `replay` before the JSON or text form is chosen.
+fn replay_verdict(
+    ok: bool,
+    message: str,
+    trace: str,
+    verify_hash: bool,
+    version: u32,
+    seed: u64,
+    ticks: u64,
+    replayed_ticks: u64,
+    chain: u64,
+    expected_chain: u64,
+    chain_match: bool,
+    digests_match: bool,
+    first_diff_tick: u64,
+) -> ReplayReport {
+    ReplayReport {
+        ok: ok,
+        command: "replay",
+        status: if ok { STATUS_OK } else { STATUS_FAILED },
+        exit_code: if ok { EXIT_OK } else { EXIT_FAILED },
+        message: message.clone(),
+        trace: trace.clone(),
+        verify_hash: verify_hash,
+        version: version,
+        seed: seed,
+        ticks: ticks,
+        replayed_ticks: replayed_ticks,
+        chain: chain,
+        expected_chain: expected_chain,
+        chain_match: chain_match,
+        digests_match: digests_match,
+        first_diff_tick: first_diff_tick,
+    }
+}
+
+fn replay_answer(report: ReplayReport, json: bool) -> Outcome {
+    let code = report.exit_code
+    if json {
+        let text = std.json.encode(report)
+        return Outcome { code: code, text: "${text}\n" }
+    }
+    Outcome { code: code, text: "${report.message}\n" }
+}
+
+/// Why a recording could not be read, naming the number the reader refused.
+fn record_problem(
+    code: u8,
+    found_version: u32,
+    found_bytes: u64,
+    ticks: u64,
+    expected_bytes: u64,
+    path: str,
+) -> str {
+    if code == runtime.RECORD_EMPTY {
+        return "replay: trace '${path}' is empty"
+    }
+    if code == runtime.RECORD_TRUNCATED {
+        return "replay: trace '${path}' is truncated: ${found_bytes} bytes is shorter than the ${expected_bytes} byte header"
+    }
+    if code == runtime.RECORD_BAD_MAGIC {
+        return "replay: trace '${path}' is not a recording (bad magic)"
+    }
+    if code == runtime.RECORD_BAD_VERSION {
+        return "replay: trace '${path}' has version ${found_version}, this build reads version ${runtime.RECORD_VERSION}"
+    }
+    if code == runtime.RECORD_BAD_LENGTH {
+        return "replay: trace '${path}' holds ${found_bytes} bytes but declares ${ticks} ticks (${expected_bytes} bytes expected)"
+    }
+    ""
 }
 
 // ── diff-test ───────────────────────────────────────────────────────────────
@@ -696,7 +974,10 @@ fn render_selftest_answer(
 /// exits: the exit code and the text come back to the caller, which is what
 /// lets the tests drive every command.
 pub fn run(args: std.Vec<str>) -> Outcome
-    needs { std.sys.Fs, mc_render.World, mc_render.Entities, ServerSession } {
+    needs {
+        std.sys.Fs, mc_render.World, mc_render.Entities, ServerSession,
+        runtime.Clock, runtime.Network, runtime.StateSink, std.tasks.Tasks,
+    } {
     let command = if args.len() > 0u64 { args[0] } else { "" }
     if command == "--help" || command == "-h" || command == "help" {
         return Outcome { code: EXIT_OK, text: usage_text() }
@@ -713,6 +994,9 @@ pub fn run(args: std.Vec<str>) -> Outcome
     }
     if command == "mcp" {
         return run_mcp(tail)
+    }
+    if command == "record" {
+        return run_record(tail)
     }
     if command == "replay" {
         return run_replay(tail)

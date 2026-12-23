@@ -5,13 +5,14 @@ test "the reported version matches the package version" {
 }
 
 test "help lists every command and exits clean" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["--help"]
         let outcome = run(args)
         assert outcome.code == EXIT_OK
         assert outcome.text.contains("connect")
         assert outcome.text.contains("daemon")
         assert outcome.text.contains("mcp")
+        assert outcome.text.contains("record")
         assert outcome.text.contains("replay")
         assert outcome.text.contains("diff-test")
         assert outcome.text.contains("render-selftest")
@@ -20,7 +21,7 @@ test "help lists every command and exits clean" {
 }
 
 test "a bare invocation refuses instead of guessing" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = []
         let outcome = run(args)
         assert outcome.code == EXIT_USAGE
@@ -29,7 +30,7 @@ test "a bare invocation refuses instead of guessing" {
 }
 
 test "an unknown command is refused with JSON when asked" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["nope", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_USAGE
@@ -43,7 +44,7 @@ test "an unknown command is refused with JSON when asked" {
 }
 
 test "connect reports the session backend as missing" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["connect", "--host", "example.com", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -62,7 +63,7 @@ test "connect reports the session backend as missing" {
 }
 
 test "connect echoes every flag it was handed" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = [
             "connect", "--host", "mc.example.org", "--port", "1234", "--user", "bot7",
             "--auth", "microsoft", "--shm", "--json",
@@ -79,7 +80,7 @@ test "connect echoes every flag it was handed" {
 }
 
 test "connect refuses a missing host" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["connect", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_USAGE
@@ -91,7 +92,7 @@ test "connect refuses a missing host" {
 }
 
 test "connect refuses an auth mode it cannot use" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["connect", "--host", "h", "--auth", "mojang", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_USAGE
@@ -101,7 +102,7 @@ test "connect refuses an auth mode it cannot use" {
 }
 
 test "connect refuses an empty host and a zero port" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let empty_host: std.Vec<str> = ["connect", "--host", ""]
         assert run(empty_host).code == EXIT_USAGE
         let zero_port: std.Vec<str> = ["connect", "--host", "h", "--port", "0"]
@@ -110,7 +111,7 @@ test "connect refuses an empty host and a zero port" {
 }
 
 test "connect explains itself in text mode too" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["connect", "--host", "example.com"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -121,7 +122,7 @@ test "connect explains itself in text mode too" {
 }
 
 test "daemon honours --max-bots and shuts its fleet down" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["daemon", "--max-bots", "3", "--socket", "/tmp/x.sock", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -138,7 +139,7 @@ test "daemon honours --max-bots and shuts its fleet down" {
 }
 
 test "daemon defaults to one bot and the default socket" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["daemon", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -152,7 +153,7 @@ test "daemon defaults to one bot and the default socket" {
 }
 
 test "daemon refuses a fleet of zero bots or an empty socket" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let zero: std.Vec<str> = ["daemon", "--max-bots", "0"]
         assert run(zero).code == EXIT_USAGE
         let empty_socket: std.Vec<str> = ["daemon", "--socket", ""]
@@ -205,7 +206,7 @@ test "a service refuses to start without a session backend" {
 }
 
 test "mcp reports the transport backend as missing" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["mcp", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -218,7 +219,7 @@ test "mcp reports the transport backend as missing" {
 }
 
 test "mcp echoes an sse transport and its port" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["mcp", "--transport", "sse", "--port", "9000", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -229,7 +230,7 @@ test "mcp echoes an sse transport and its port" {
 }
 
 test "mcp refuses a transport it does not have and a zero port" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let bogus: std.Vec<str> = ["mcp", "--transport", "websocket"]
         let refused = run(bogus)
         assert refused.code == EXIT_USAGE
@@ -239,29 +240,193 @@ test "mcp refuses a transport it does not have and a zero port" {
     }
 }
 
-test "replay reports the trace backend as missing" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
-        let args: std.Vec<str> = ["replay", "--trace", "scratch/trace.jsonl", "--verify-hash", "--json"]
+test "record writes a recording that replay verifies" {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+        provide { runtime.MemoryNet, runtime.NullSink } {
+            let args: std.Vec<str> = [
+                "record", "--out", "/run.trace", "--ticks", "12", "--seed", "7", "--json",
+            ]
+            let outcome = run(args)
+            assert outcome.code == EXIT_OK
+            let report = std.json.decode<RecordReport>(outcome.text)?
+            assert report.ok == true
+            assert report.command == "record"
+            assert report.status == STATUS_OK
+            assert report.exit_code == EXIT_OK
+            assert report.out == "/run.trace"
+            assert report.ticks == 12u64
+            assert report.seed == 7u64
+            assert report.bytes == runtime.RECORD_HEADER_BYTES + 12u64 * runtime.RECORD_TICK_BYTES
+            assert report.message.contains("chain=")
+        }
+        // The file the command wrote is a recording the runtime reads back.
+        let stored = std.sys.Fs.read("/run.trace")?
+        let load = runtime.decode_record(stored.view_of())
+        assert load.code == runtime.RECORD_OK
+        assert load.version == runtime.RECORD_VERSION
+        assert load.seed == 7u64
+        assert load.ticks == 12u64
+        assert load.trace.len() == 12u64
+        assert load.digests.len() == 12u64
+        let args: std.Vec<str> = ["replay", "--trace", "/run.trace", "--verify-hash", "--json"]
         let outcome = run(args)
-        assert outcome.code == EXIT_NOT_IMPLEMENTED
+        assert outcome.code == EXIT_OK
         let report = std.json.decode<ReplayReport>(outcome.text)?
-        assert report.trace == "scratch/trace.jsonl"
+        assert report.ok == true
+        assert report.command == "replay"
+        assert report.status == STATUS_OK
+        assert report.exit_code == EXIT_OK
+        assert report.trace == "/run.trace"
         assert report.verify_hash == true
-        assert report.message == REPLAY_MISSING
+        assert report.version == runtime.RECORD_VERSION
+        assert report.seed == 7u64
+        assert report.ticks == 12u64
+        assert report.replayed_ticks == 12u64
+        assert report.chain == load.chain
+        assert report.expected_chain == load.chain
+        assert report.chain_match == true
+        assert report.digests_match == true
+        assert report.first_diff_tick == 12u64
+        assert report.message.contains("hash=verified")
     }
 }
 
-test "replay refuses a missing or empty trace" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+test "replay names the tick a tampered recording word changed" {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+        provide { runtime.MemoryNet, runtime.NullSink } {
+            let args: std.Vec<str> = [
+                "record", "--out", "/tampered.trace", "--ticks", "6", "--seed", "3", "--json",
+            ]
+            assert run(args).code == EXIT_OK
+        }
+        let whole = std.sys.Fs.read("/tampered.trace")?
+        // Tick 3's record starts at the header plus three tick records, and
+        // the low byte of its observation word is the movement impulse, so
+        // flipping it changes the state that tick publishes.
+        let at = runtime.RECORD_HEADER_BYTES + 3u64 * runtime.RECORD_TICK_BYTES
+        std.sys.Fs.write("/tampered.trace", runtime.tamper_byte(whole, at, 0xFFu8))?
+        let args: std.Vec<str> = ["replay", "--trace", "/tampered.trace", "--verify-hash", "--json"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_FAILED
+        let report = std.json.decode<ReplayReport>(outcome.text)?
+        assert report.ok == false
+        assert report.status == STATUS_FAILED
+        assert report.exit_code == EXIT_FAILED
+        assert report.digests_match == false
+        assert report.first_diff_tick == 3u64
+        assert report.message.contains("tick 3 digest mismatch")
+    }
+}
+
+test "replay refuses an empty, cut, short, foreign or re-versioned recording" {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+        provide { runtime.MemoryNet, runtime.NullSink } {
+            let args: std.Vec<str> = [
+                "record", "--out", "/whole.trace", "--ticks", "4", "--seed", "2", "--json",
+            ]
+            assert run(args).code == EXIT_OK
+        }
+        let whole = std.sys.Fs.read("/whole.trace")?
+        std.sys.Fs.write("/empty.trace", std.bytes.of_str(""))?
+        std.sys.Fs.write("/cut.trace", whole.slice(0u64, 10u64))?
+        std.sys.Fs.write(
+            "/short.trace",
+            whole.slice(0u64, runtime.RECORD_HEADER_BYTES + runtime.RECORD_TICK_BYTES),
+        )?
+        std.sys.Fs.write("/foreign.trace", runtime.tamper_byte(whole.clone(), 0u64, 0xFFu8))?
+        std.sys.Fs.write("/future.trace", runtime.tamper_byte(whole.clone(), 4u64, 0x02u8))?
+        let empty: std.Vec<str> = ["replay", "--trace", "/empty.trace", "--verify-hash", "--json"]
+        let empty_outcome = run(empty)
+        assert empty_outcome.code == EXIT_FAILED
+        let empty_report = std.json.decode<ReplayReport>(empty_outcome.text)?
+        assert empty_report.ok == false
+        assert empty_report.message.contains("is empty")
+        let cut: std.Vec<str> = ["replay", "--trace", "/cut.trace", "--verify-hash", "--json"]
+        let cut_outcome = run(cut)
+        assert cut_outcome.code == EXIT_FAILED
+        let cut_report = std.json.decode<ReplayReport>(cut_outcome.text)?
+        assert cut_report.message.contains("truncated")
+        let short: std.Vec<str> = ["replay", "--trace", "/short.trace", "--verify-hash", "--json"]
+        let short_outcome = run(short)
+        assert short_outcome.code == EXIT_FAILED
+        let short_report = std.json.decode<ReplayReport>(short_outcome.text)?
+        assert short_report.message.contains("declares 4 ticks")
+        let foreign: std.Vec<str> = ["replay", "--trace", "/foreign.trace", "--verify-hash", "--json"]
+        let foreign_outcome = run(foreign)
+        assert foreign_outcome.code == EXIT_FAILED
+        let foreign_report = std.json.decode<ReplayReport>(foreign_outcome.text)?
+        assert foreign_report.message.contains("bad magic")
+        let future: std.Vec<str> = ["replay", "--trace", "/future.trace", "--verify-hash", "--json"]
+        let future_outcome = run(future)
+        assert future_outcome.code == EXIT_FAILED
+        let future_report = std.json.decode<ReplayReport>(future_outcome.text)?
+        assert future_report.message.contains("has version 3")
+        // None of the refused recordings claimed a replayed run.
+        assert empty_report.replayed_ticks == 0u64
+        assert future_report.replayed_ticks == 0u64
+    }
+}
+
+test "replay checks the recorded chain only when --verify-hash is passed" {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+        provide { runtime.MemoryNet, runtime.NullSink } {
+            let args: std.Vec<str> = [
+                "record", "--out", "/chain.trace", "--ticks", "4", "--seed", "9", "--json",
+            ]
+            assert run(args).code == EXIT_OK
+        }
+        let whole = std.sys.Fs.read("/chain.trace")?
+        // Byte 24 is the first byte of the chain the header records, so the
+        // recorded words and digests still replay while the hash disagrees.
+        std.sys.Fs.write("/chain.trace", runtime.tamper_byte(whole, 24u64, 0xFFu8))?
+        let unchecked: std.Vec<str> = ["replay", "--trace", "/chain.trace", "--json"]
+        let unchecked_outcome = run(unchecked)
+        assert unchecked_outcome.code == EXIT_OK
+        let unchecked_report = std.json.decode<ReplayReport>(unchecked_outcome.text)?
+        assert unchecked_report.ok == true
+        assert unchecked_report.digests_match == true
+        assert unchecked_report.chain_match == false
+        assert unchecked_report.message.contains("hash=not-checked")
+        let checked: std.Vec<str> = ["replay", "--trace", "/chain.trace", "--verify-hash", "--json"]
+        let checked_outcome = run(checked)
+        assert checked_outcome.code == EXIT_FAILED
+        let checked_report = std.json.decode<ReplayReport>(checked_outcome.text)?
+        assert checked_report.ok == false
+        assert checked_report.chain_match == false
+        assert checked_report.digests_match == true
+        assert checked_report.first_diff_tick == 4u64
+        assert checked_report.message.contains("chain mismatch")
+    }
+}
+
+test "replay refuses a missing trace file and bad arguments" {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let missing: std.Vec<str> = ["replay"]
         assert run(missing).code == EXIT_USAGE
         let empty: std.Vec<str> = ["replay", "--trace", ""]
         assert run(empty).code == EXIT_USAGE
+        let absent: std.Vec<str> = ["replay", "--trace", "/absent.trace", "--json"]
+        let absent_outcome = run(absent)
+        assert absent_outcome.code == EXIT_FAILED
+        let absent_report = std.json.decode<ReplayReport>(absent_outcome.text)?
+        assert absent_report.ok == false
+        assert absent_report.message.contains("cannot read trace")
+    }
+}
+
+test "record refuses a missing output or a zero tick count" {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+        let no_out: std.Vec<str> = ["record"]
+        assert run(no_out).code == EXIT_USAGE
+        let empty_out: std.Vec<str> = ["record", "--out", ""]
+        assert run(empty_out).code == EXIT_USAGE
+        let zero_ticks: std.Vec<str> = ["record", "--out", "/zero.trace", "--ticks", "0"]
+        assert run(zero_ticks).code == EXIT_USAGE
     }
 }
 
 test "diff-test reports the server diff backend as missing" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         std.sys.Fs.write(
             "/join.scenario",
             std.bytes.of_str("version 1\nname join\nstep join user=bot1\n"),
@@ -288,7 +453,7 @@ test "diff-test reports the server diff backend as missing" {
 }
 
 test "diff-test refuses a missing server or scenario" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let no_scenario: std.Vec<str> = ["diff-test", "--server-a", "a", "--server-b", "b"]
         assert run(no_scenario).code == EXIT_USAGE
         let empty_scenario: std.Vec<str> = [
@@ -311,7 +476,7 @@ test "the built-in scene answers blocks on negative coordinates" {
 }
 
 test "render-selftest writes a PNG that fills every channel" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["render-selftest", "--out", "/selftest.png", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_OK
@@ -341,7 +506,7 @@ test "render-selftest writes a PNG that fills every channel" {
 }
 
 test "render-selftest reports a refused write as exit code 1" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["render-selftest", "--out", "/missing/selftest.png", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_FAILED
@@ -356,7 +521,7 @@ test "render-selftest reports a refused write as exit code 1" {
 }
 
 test "render-selftest prints one text line with the size and the counts" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["render-selftest", "--out", "/plain.png"]
         let outcome = run(args)
         assert outcome.code == EXIT_OK
@@ -369,7 +534,7 @@ test "render-selftest prints one text line with the size and the counts" {
 }
 
 test "render-selftest prints a failed text line when the write is refused" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["render-selftest", "--out", "/missing/plain.png"]
         let outcome = run(args)
         assert outcome.code == EXIT_FAILED
@@ -379,7 +544,7 @@ test "render-selftest prints a failed text line when the write is refused" {
 }
 
 test "render-selftest refuses a missing or empty output path" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let missing: std.Vec<str> = ["render-selftest"]
         assert run(missing).code == EXIT_USAGE
         let empty: std.Vec<str> = ["render-selftest", "--out", ""]
@@ -388,7 +553,7 @@ test "render-selftest refuses a missing or empty output path" {
 }
 
 test "text mode prints one line per command and never claims success" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let cases: std.Vec<str> = ["daemon", "mcp", "diff-test", "render-selftest"]
         for name in cases {
             let args: std.Vec<str> = [name.clone()]
@@ -640,7 +805,7 @@ test "the scenario parser refuses values an action cannot use" {
 }
 
 test "diff-test reports a scenario file it cannot read as a failed run" {
-    provide { std.sys.MemFs, ServerSession.Missing } {
+    provide { std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = [
             "--server-a", "a.example", "--server-b", "b.example",
             "--scenario", "/missing.scenario", "--json",
@@ -660,7 +825,7 @@ test "diff-test reports a scenario file it cannot read as a failed run" {
 }
 
 test "diff-test refuses an invalid scenario as a usage error" {
-    provide { std.sys.MemFs, ServerSession.Missing } {
+    provide { std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
         std.sys.Fs.write(
             "/bad.scenario",
             std.bytes.of_str("version 1\nstep move x=1 y=2\n"),
@@ -683,7 +848,7 @@ test "diff-test refuses an invalid scenario as a usage error" {
 test "diff-test reports no differences when both fake servers agree" {
     let same_a = recording_of(5u16, 3u32, 64u16, 0.5f64)
     let same_b = recording_of(5u16, 3u32, 64u16, 0.5f64)
-    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", same_a, same_b) } {
+    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", same_a, same_b), ReplayLayers } {
         std.sys.Fs.write(
             "/agree.scenario",
             std.bytes.of_str("version 1\nname agree\nstep break x=1 y=64 z=2\n"),
@@ -725,7 +890,7 @@ test "diff-test reports no differences when both fake servers agree" {
 test "diff-test points at the block, inventory and particle that differ" {
     let left = recording_of(5u16, 3u32, 64u16, 0.5f64)
     let right = recording_of(3u16, 4u32, 61u16, 0.5f64)
-    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", left, right) } {
+    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", left, right), ReplayLayers } {
         std.sys.Fs.write(
             "/delta.scenario",
             std.bytes.of_str("version 1\nname delta\nstep break x=1 y=64 z=2\n"),
@@ -790,7 +955,7 @@ test "diff-test reports a position difference at the step it happened" {
     ]
     let left = Recording { status: RECORD_OK, message: "", snapshots: snapshots_a }
     let right = Recording { status: RECORD_OK, message: "", snapshots: snapshots_b }
-    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", left, right) } {
+    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", left, right), ReplayLayers } {
         std.sys.Fs.write(
             "/walk.scenario",
             std.bytes.of_str("version 1\nname walk\nstep move x=0.5 y=64 z=0.5\nstep move x=1.5 y=64 z=0.5\n"),
@@ -825,7 +990,7 @@ test "diff-test reports a step one server never answered" {
     let snapshots_b: std.Vec<Snapshot> = [bare_snapshot(0.5f64, 64.0f64, 0.5f64)]
     let left = Recording { status: RECORD_OK, message: "", snapshots: snapshots_a }
     let right = Recording { status: RECORD_OK, message: "", snapshots: snapshots_b }
-    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", left, right) } {
+    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", left, right), ReplayLayers } {
         std.sys.Fs.write(
             "/short.scenario",
             std.bytes.of_str("version 1\nname short\nstep move x=0.5 y=64 z=0.5\nstep observe\n"),
