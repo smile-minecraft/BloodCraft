@@ -1,0 +1,298 @@
+namespace mc_render
+
+/// Hard cap on DDA cell steps for one ray. A ray that has not hit anything
+/// after this many voxels is reported as a miss, so a malformed or unbounded
+/// world can never spin the renderer forever.
+pub const MAX_DDA_STEPS: u64 = 4096u64
+
+/// Radius of a particle marker in world blocks when ray-sphere testing the
+/// particle mask channel.
+pub const PARTICLE_RADIUS: f64 = 0.25
+
+/// Pinhole camera over world block coordinates. `f` is the unit forward
+/// vector, `r` the unit right vector and `u` the unit up vector; `tan_x`
+/// and `tan_y` are the half-frustum tangents across and down the image.
+pub struct Camera {
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    fx: f64,
+    fy: f64,
+    fz: f64,
+    rx: f64,
+    ry: f64,
+    rz: f64,
+    ux: f64,
+    uy: f64,
+    uz: f64,
+    tan_x: f64,
+    tan_y: f64,
+}
+
+/// A camera at `(ox, oy, oz)` turned by `yaw` (around +Y, `0` looks along
+/// +Z) and `pitch` (up positive), both in radians, with a vertical field of
+/// view `fov_y` and `aspect = width / height`.
+pub fn Camera.look(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    yaw: f64,
+    pitch: f64,
+    fov_y: f64,
+    aspect: f64,
+) -> Camera {
+    let cp = std.f64.cos(pitch)
+    let fx = cp * std.f64.sin(yaw)
+    let fy = std.f64.sin(pitch)
+    let fz = cp * std.f64.cos(yaw)
+    let rx0 = fz
+    let rz0 = -fx
+    let rlen = std.f64.sqrt(rx0 * rx0 + rz0 * rz0)
+    let rx = if rlen > 0.000000001f64 { rx0 / rlen } else { 1.0f64 }
+    let ry = 0.0f64
+    let rz = if rlen > 0.000000001f64 { rz0 / rlen } else { 0.0f64 }
+    let ux = fy * rz - fz * ry
+    let uy = fz * rx - fx * rz
+    let uz = fx * ry - fy * rx
+    let tan_y = std.f64.tan(fov_y * 0.5f64)
+    Camera {
+        ox: ox, oy: oy, oz: oz,
+        fx: fx, fy: fy, fz: fz,
+        rx: rx, ry: ry, rz: rz,
+        ux: ux, uy: uy, uz: uz,
+        tan_x: tan_y * aspect,
+        tan_y: tan_y,
+    }
+}
+
+/// Unit ray direction through the centre of pixel `(px, py)`; `py == 0` is
+/// the top row.
+pub fn pixel_direction(camera: Camera, px: u32, py: u32, width: u32, height: u32) -> (f64, f64, f64) {
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let ndc_x = 2.0f64 * ((px.to_f64() + 0.5f64) / w) - 1.0f64
+    let ndc_y = 1.0f64 - 2.0f64 * ((py.to_f64() + 0.5f64) / h)
+    let sx = ndc_x * camera.tan_x
+    let sy = ndc_y * camera.tan_y
+    let dx = camera.fx + sx * camera.rx + sy * camera.ux
+    let dy = camera.fy + sx * camera.ry + sy * camera.uy
+    let dz = camera.fz + sx * camera.rz + sy * camera.uz
+    let len = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if len > 0.0f64 { (dx / len, dy / len, dz / len) } else { (camera.fx, camera.fy, camera.fz) }
+}
+
+/// Where a world ray first enters a solid block. `distance` is measured along
+/// the (assumed unit) direction, `normal` points back toward the ray and is
+/// zero when the ray started inside the solid cell.
+@derive(Copy)
+pub struct RayHit {
+    hit: bool,
+    distance: f64,
+    x: i32,
+    y: i32,
+    z: i32,
+    normal_x: i32,
+    normal_y: i32,
+    normal_z: i32,
+}
+
+/// CPU voxel DDA (Amanatides & Woo): walk cell boundaries in order of the
+/// three axis crossings until a solid (`block != 0`) voxel is entered or
+/// `max_distance` is passed. Works identically across negative coordinates
+/// and chunk borders because it only uses the floored cell index.
+pub fn trace_world(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_distance: f64,
+) -> RayHit needs { World } {
+    let fx0 = std.f64.floor(ox)
+    let fy0 = std.f64.floor(oy)
+    let fz0 = std.f64.floor(oz)
+    let ix = fx0.to_i32()
+    let iy = fy0.to_i32()
+    let iz = fz0.to_i32()
+    if World.block(ix, iy, iz) != 0u16 {
+        return RayHit {
+            hit: true, distance: 0.0f64,
+            x: ix, y: iy, z: iz,
+            normal_x: 0i32, normal_y: 0i32, normal_z: 0i32,
+        }
+    }
+    let step_x: i32 = if dx > 0.0f64 { 1i32 } else if dx < 0.0f64 { -1i32 } else { 0i32 }
+    let step_y: i32 = if dy > 0.0f64 { 1i32 } else if dy < 0.0f64 { -1i32 } else { 0i32 }
+    let step_z: i32 = if dz > 0.0f64 { 1i32 } else if dz < 0.0f64 { -1i32 } else { 0i32 }
+    let adx = std.f64.abs(dx)
+    let ady = std.f64.abs(dy)
+    let adz = std.f64.abs(dz)
+    let t_delta_x = if adx > 0.0f64 { 1.0f64 / adx } else { std.f64.INFINITY }
+    let t_delta_y = if ady > 0.0f64 { 1.0f64 / ady } else { std.f64.INFINITY }
+    let t_delta_z = if adz > 0.0f64 { 1.0f64 / adz } else { std.f64.INFINITY }
+    let t_max_x = if step_x > 0i32 {
+        (fx0 + 1.0f64 - ox) / adx
+    } else if step_x < 0i32 {
+        (ox - fx0) / adx
+    } else {
+        std.f64.INFINITY
+    }
+    let t_max_y = if step_y > 0i32 {
+        (fy0 + 1.0f64 - oy) / ady
+    } else if step_y < 0i32 {
+        (oy - fy0) / ady
+    } else {
+        std.f64.INFINITY
+    }
+    let t_max_z = if step_z > 0i32 {
+        (fz0 + 1.0f64 - oz) / adz
+    } else if step_z < 0i32 {
+        (oz - fz0) / adz
+    } else {
+        std.f64.INFINITY
+    }
+    let nx = 0i32
+    let ny = 0i32
+    let nz = 0i32
+    let distance = 0.0f64
+    let steps = 0u64
+    while steps < MAX_DDA_STEPS {
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            distance = t_max_x
+            if distance > max_distance { break }
+            ix = ix + step_x
+            t_max_x = t_max_x + t_delta_x
+            nx = -step_x
+            ny = 0i32
+            nz = 0i32
+        } else if t_max_y <= t_max_z {
+            distance = t_max_y
+            if distance > max_distance { break }
+            iy = iy + step_y
+            t_max_y = t_max_y + t_delta_y
+            nx = 0i32
+            ny = -step_y
+            nz = 0i32
+        } else {
+            distance = t_max_z
+            if distance > max_distance { break }
+            iz = iz + step_z
+            t_max_z = t_max_z + t_delta_z
+            nx = 0i32
+            ny = 0i32
+            nz = -step_z
+        }
+        if World.block(ix, iy, iz) != 0u16 {
+            return RayHit {
+                hit: true, distance: distance,
+                x: ix, y: iy, z: iz,
+                normal_x: nx, normal_y: ny, normal_z: nz,
+            }
+        }
+        steps = steps + 1u64
+    }
+    RayHit {
+        hit: false, distance: max_distance,
+        x: ix, y: iy, z: iz,
+        normal_x: 0i32, normal_y: 0i32, normal_z: 0i32,
+    }
+}
+
+/// Nearest entity whose box the ray enters before `max_distance`.
+@derive(Copy)
+pub struct EntityHit {
+    id: u32,
+    distance: f64,
+}
+
+fn axis_slab(o: f64, d: f64, lo: f64, hi: f64) -> (f64, f64) {
+    if d == 0.0f64 {
+        if o < lo || o > hi {
+            (std.f64.INFINITY, -std.f64.INFINITY)
+        } else {
+            (-std.f64.INFINITY, std.f64.INFINITY)
+        }
+    } else {
+        let t0 = (lo - o) / d
+        let t1 = (hi - o) / d
+        if t0 <= t1 { (t0, t1) } else { (t1, t0) }
+    }
+}
+
+/// Ray/AABB slab test for every reported entity, nearest entry wins. An
+/// entity whose box already contains the origin is hit at distance `0`.
+pub fn trace_entities(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_distance: f64,
+) -> EntityHit needs { Entities } {
+    let best_id = 0u32
+    let best_distance = std.f64.INFINITY
+    let count = Entities.entity_count()
+    let i = 0u64
+    while i < count {
+        let box = Entities.entity(i)
+        let b = box.bounds
+        let (tx0, tx1) = axis_slab(ox, dx, b.min_x, b.max_x)
+        let (ty0, ty1) = axis_slab(oy, dy, b.min_y, b.max_y)
+        let (tz0, tz1) = axis_slab(oz, dz, b.min_z, b.max_z)
+        let enter = std.num.max(std.num.max(tx0, ty0), tz0)
+        let exit = std.num.min(std.num.min(tx1, ty1), tz1)
+        if exit >= enter && exit >= 0.0f64 && enter <= max_distance && box.id != 0u32 {
+            let at = if enter < 0.0f64 { 0.0f64 } else { enter }
+            if at < best_distance {
+                best_distance = at
+                best_id = box.id
+            }
+        }
+        i = i + 1u64
+    }
+    EntityHit { id: best_id, distance: best_distance }
+}
+
+/// Distance to the nearest particle sphere entered by the ray, or infinity
+/// when no particle lies near it.
+pub fn trace_particles(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_distance: f64,
+) -> f64 needs { Entities } {
+    let best = std.f64.INFINITY
+    let r2 = PARTICLE_RADIUS * PARTICLE_RADIUS
+    let count = Entities.particle_count()
+    let i = 0u64
+    while i < count {
+        let p = Entities.particle(i)
+        let ox2 = ox - p.x
+        let oy2 = oy - p.y
+        let oz2 = oz - p.z
+        let c = ox2 * ox2 + oy2 * oy2 + oz2 * oz2 - r2
+        if c <= 0.0f64 {
+            if 0.0f64 < best {
+                best = 0.0f64
+            }
+        } else {
+            let b = ox2 * dx + oy2 * dy + oz2 * dz
+            if b < 0.0f64 {
+                let disc = b * b - c
+                if disc >= 0.0f64 {
+                    let t = -b - std.f64.sqrt(disc)
+                    if t >= 0.0f64 && t <= max_distance && t < best {
+                        best = t
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    best
+}

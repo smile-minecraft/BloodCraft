@@ -1,0 +1,49 @@
+namespace mc_render
+
+/// A read-only view of the world at one moment. The renderer never mutates
+/// terrain and never loads a level itself: everything it knows about blocks
+/// and block light comes through this service, so a live snapshot, a replay
+/// tape or an in-memory test scene are interchangeable providers.
+///
+/// Coordinates are block coordinates and may be negative; `0` as a block id
+/// means air. Light levels follow the 0..15 block-light scale.
+pub service World {
+    fn block(x: i32, y: i32, z: i32) -> u16
+    fn light(x: i32, y: i32, z: i32) -> u8
+}
+
+/// Axis-aligned box in world space (block coordinates).
+@derive(Copy)
+pub struct Aabb {
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+}
+
+/// One entity as the read-only entity service reports it.
+@derive(Copy)
+pub struct EntityBox {
+    id: u32,
+    bounds: Aabb,
+}
+
+/// One particle position in world space.
+@derive(Copy)
+pub struct Particle {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+/// A read-only view of the entities and particles near the camera. Ids are
+/// whatever the provider uses (usually the network entity id); `0` is
+/// reserved for "no entity" in the rendered channel.
+pub service Entities {
+    fn entity_count() -> u64
+    fn entity(i: u64) -> EntityBox
+    fn particle_count() -> u64
+    fn particle(i: u64) -> Particle
+}

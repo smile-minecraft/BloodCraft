@@ -1,0 +1,89 @@
+namespace mc_render
+
+/// 8-bit signature every PNG stream starts with (RFC 2083 section 3.1).
+const PNG_SIGNATURE: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+
+const PNG_COLOR_GRAY: u8 = 0u8
+const PNG_COLOR_RGB: u8 = 2u8
+
+/// Length (big endian), type, data and CRC-32 over type+data, as one chunk.
+fn append_chunk(mut out: Vec<u8>, kind: [u8], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let body = Vec.with_capacity<u8>(kind.len() + data.len())
+    body.push_bytes(kind)
+    body.push_bytes(data)
+    out.push_bytes(body.view_of())
+    out.push_u32_be(std.hash.crc32(body.view_of()))
+}
+
+/// One filter byte (`0`, None) followed by the pixel bytes of each row.
+fn build_scanlines(width: u32, height: u32, pixels: [u8], stride: u32) -> Vec<u8> {
+    let raw = Vec.with_capacity<u8>((stride.to_u64() + 1u64) * height.to_u64())
+    let y = 0u32
+    while y < height {
+        raw.push(0u8)
+        let row = y.to_u64() * stride.to_u64()
+        let c = 0u32
+        while c < stride {
+            let at = row + c.to_u64()
+            raw.push(if at < pixels.len() { pixels[at] } else { 0u8 })
+            c = c + 1u32
+        }
+        y = y + 1u32
+    }
+    raw
+}
+
+/// Wraps already filtered scanlines into a PNG: IHDR, one zlib `IDAT` from
+/// `std.compress.deflate` and `IEND`, each with a CRC-32 from
+/// `std.hash.crc32`.
+fn encode_scanlines(width: u32, height: u32, raw: [u8], color_type: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(raw.len() + 128u64)
+    out.push_bytes(PNG_SIGNATURE)
+    let header = Vec.with_capacity<u8>(13u64)
+    header.push_u32_be(width)
+    header.push_u32_be(height)
+    header.push(8u8)
+    header.push(color_type)
+    header.push(0u8)
+    header.push(0u8)
+    header.push(0u8)
+    append_chunk(mut out, b"IHDR", header.view_of())
+    let compressed = std.compress.deflate.deflate_zlib(raw)
+    append_chunk(mut out, b"IDAT", compressed.view_of())
+    append_chunk(mut out, b"IEND", b"")
+    out
+}
+
+/// Encodes `width` x `height` 8-bit grayscale pixels (row-major) as PNG.
+/// `pixels` should hold `width * height` bytes; missing ones read as `0`.
+pub fn encode_gray_png(width: u32, height: u32, pixels: [u8]) -> Vec<u8> {
+    let raw = build_scanlines(width, height, pixels, width)
+    encode_scanlines(width, height, raw.view_of(), PNG_COLOR_GRAY)
+}
+
+/// Encodes `width` x `height` 8-bit RGB pixels (row-major, 3 bytes each) as
+/// PNG. `pixels` should hold `width * height * 3` bytes.
+pub fn encode_rgb_png(width: u32, height: u32, pixels: [u8]) -> Vec<u8> {
+    let raw = build_scanlines(width, height, pixels, width * 3u32)
+    encode_scanlines(width, height, raw.view_of(), PNG_COLOR_RGB)
+}
+
+/// Encodes the semantic preview of a ::SemanticImage (see
+/// `SemanticImage.rgb`) as a truecolour PNG.
+pub fn encode_png(img: SemanticImage) -> Vec<u8> {
+    let rgb = Vec.with_capacity<u8>(img.width.to_u64() * img.height.to_u64() * 3u64)
+    let y = 0u32
+    while y < img.height {
+        let x = 0u32
+        while x < img.width {
+            let (r, g, b) = img.rgb(x, y)
+            rgb.push(r)
+            rgb.push(g)
+            rgb.push(b)
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    encode_rgb_png(img.width, img.height, rgb.view_of())
+}

@@ -1,0 +1,598 @@
+namespace mc_render
+
+// ---------------------------------------------------------------------------
+// In-memory fake scene providers. Nothing here touches a real level: the
+// renderer only ever sees the read-only ::World and ::Entities services.
+// ---------------------------------------------------------------------------
+
+const NO_SLOT: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+fn grid_index(
+    x: i32,
+    y: i32,
+    z: i32,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+) -> u64 {
+    let lx = x - min_x
+    let ly = y - min_y
+    let lz = z - min_z
+    if lx < 0i32 || ly < 0i32 || lz < 0i32 || lx >= nx || ly >= ny || lz >= nz {
+        return NO_SLOT
+    }
+    ((ly.to_u64() * nx.to_u64()) + lx.to_u64()) * nz.to_u64() + lz.to_u64()
+}
+
+fn grid_slots(nx: i32, ny: i32, nz: i32) -> u64 {
+    nx.to_u64() * ny.to_u64() * nz.to_u64()
+}
+
+fn empty_blocks(slots: u64) -> Vec<u16> {
+    let v = Vec.with_capacity<u16>(slots)
+    let i = 0u64
+    while i < slots {
+        v.push(0u16)
+        i = i + 1u64
+    }
+    v
+}
+
+fn empty_lights(slots: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(slots)
+    let i = 0u64
+    while i < slots {
+        v.push(0u8)
+        i = i + 1u64
+    }
+    v
+}
+
+fn put_block(mut blocks: Vec<u16>, mut lights: Vec<u8>, i: u64, id: u16, light: u8) {
+    if i < blocks.len() && i < lights.len() {
+        blocks[i] = id
+        lights[i] = light
+    }
+}
+
+layer GridScene(
+    blocks: Vec<u16>,
+    lights: Vec<u8>,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+): World {
+    fn block(x: i32, y: i32, z: i32) -> u16 {
+        let i = grid_index(x, y, z, min_x, min_y, min_z, nx, ny, nz)
+        if i < blocks.len() { blocks[i] } else { 0u16 }
+    }
+    fn light(x: i32, y: i32, z: i32) -> u8 {
+        let i = grid_index(x, y, z, min_x, min_y, min_z, nx, ny, nz)
+        if i < lights.len() { lights[i] } else { 0u8 }
+    }
+}
+
+layer FakeEntities(items: Vec<EntityBox>, dots: Vec<Particle>): Entities {
+    fn entity_count() -> u64 {
+        items.len()
+    }
+    fn entity(i: u64) -> EntityBox {
+        items.get(i) ?? EntityBox {
+            id: 0u32,
+            bounds: Aabb {
+                min_x: 0.0f64, min_y: 0.0f64, min_z: 0.0f64,
+                max_x: 0.0f64, max_y: 0.0f64, max_z: 0.0f64,
+            },
+        }
+    }
+    fn particle_count() -> u64 {
+        dots.len()
+    }
+    fn particle(i: u64) -> Particle {
+        dots.get(i) ?? Particle { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    }
+}
+
+fn box_at(id: u32, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> EntityBox {
+    EntityBox {
+        id: id,
+        bounds: Aabb {
+            min_x: x0, min_y: y0, min_z: z0,
+            max_x: x1, max_y: y1, max_z: z1,
+        },
+    }
+}
+
+fn dot_at(x: f64, y: f64, z: f64) -> Particle {
+    Particle { x: x, y: y, z: z }
+}
+
+// ---------------------------------------------------------------------------
+// PNG inspection helpers (a tiny independent reader of the bytes we emit).
+// ---------------------------------------------------------------------------
+
+fn read_u32_be(d: [u8], at: u64) -> u32 {
+    let r = std.bytes.Reader.new(d[at..])
+    r.u32_be() ?? 0u32
+}
+
+struct PngParts {
+    width: u32,
+    height: u32,
+    depth: u8,
+    color: u8,
+    idat: Vec<u8>,
+    chunks: u64,
+}
+
+fn parse_png(d: [u8]) -> PngParts {
+    assert d.len() >= 8u64
+    assert d[0] == 137u8
+    assert d[1] == 80u8
+    assert d[2] == 78u8
+    assert d[3] == 71u8
+    assert d[4] == 13u8
+    assert d[5] == 10u8
+    assert d[6] == 26u8
+    assert d[7] == 10u8
+    let width = 0u32
+    let height = 0u32
+    let depth = 0u8
+    let color = 0u8
+    let idat = Vec.new<u8>()
+    let chunks = 0u64
+    let saw_ihdr = false
+    let saw_idat = false
+    let saw_iend = false
+    let at = 8u64
+    while at < d.len() {
+        let len = read_u32_be(d, at).to_u64()
+        assert at + 12u64 + len <= d.len()
+        let body_start = at + 4u64
+        let data_start = at + 8u64
+        let crc_at = data_start + len
+        let stored = read_u32_be(d, crc_at)
+        let computed = std.hash.crc32(d[body_start..crc_at])
+        assert stored == computed
+        let is_ihdr = d[body_start] == 73u8 && d[body_start + 1u64] == 72u8
+            && d[body_start + 2u64] == 68u8 && d[body_start + 3u64] == 82u8
+        let is_idat = d[body_start] == 73u8 && d[body_start + 1u64] == 68u8
+            && d[body_start + 2u64] == 65u8 && d[body_start + 3u64] == 84u8
+        let is_iend = d[body_start] == 73u8 && d[body_start + 1u64] == 69u8
+            && d[body_start + 2u64] == 78u8 && d[body_start + 3u64] == 68u8
+        if is_ihdr {
+            assert len == 13u64
+            assert !saw_ihdr
+            width = read_u32_be(d, data_start)
+            height = read_u32_be(d, data_start + 4u64)
+            depth = d[data_start + 8u64]
+            color = d[data_start + 9u64]
+            assert d[data_start + 10u64] == 0u8
+            assert d[data_start + 11u64] == 0u8
+            assert d[data_start + 12u64] == 0u8
+            saw_ihdr = true
+        }
+        if is_idat {
+            idat.push_bytes(d[data_start..crc_at])
+            saw_idat = true
+        }
+        if is_iend {
+            assert len == 0u64
+            saw_iend = true
+        }
+        at = at + 12u64 + len
+        chunks = chunks + 1u64
+    }
+    assert saw_ihdr
+    assert saw_idat
+    assert saw_iend
+    PngParts { width: width, height: height, depth: depth, color: color, idat: idat, chunks: chunks }
+}
+
+// ---------------------------------------------------------------------------
+// DDA
+// ---------------------------------------------------------------------------
+
+test "dda reaches the first solid voxel along the view ray" {
+    let blocks = empty_blocks(grid_slots(2, 2, 2))
+    let lights = empty_lights(grid_slots(2, 2, 2))
+    put_block(mut blocks, mut lights, grid_index(0, 0, 1, 0, 0, 0, 2, 2, 2), 7u16, 9u8)
+    let boxes = Vec.new<EntityBox>()
+    let dots = Vec.new<Particle>()
+    provide {
+        World = GridScene(blocks, lights, 0i32, 0i32, 0i32, 2i32, 2i32, 2i32),
+        Entities = FakeEntities(boxes, dots)
+    } {
+        let hit = trace_world(0.5f64, 0.5f64, 0.5f64, 0.0f64, 0.0f64, 1.0f64, 16.0f64)
+        assert hit.hit
+        assert hit.x == 0i32
+        assert hit.y == 0i32
+        assert hit.z == 1i32
+        assert std.f64.abs(hit.distance - 0.5f64) < 0.000001f64
+        assert hit.normal_x == 0i32
+        assert hit.normal_y == 0i32
+        assert hit.normal_z == -1i32
+        assert World.block(hit.x, hit.y, hit.z) == 7u16
+        assert World.light(hit.x, hit.y, hit.z) == 9u8
+    }
+}
+
+test "dda reports distance zero when the ray starts inside a solid voxel" {
+    let blocks = empty_blocks(grid_slots(2, 2, 2))
+    let lights = empty_lights(grid_slots(2, 2, 2))
+    put_block(mut blocks, mut lights, grid_index(0, 0, 0, 0, 0, 0, 2, 2, 2), 3u16, 4u8)
+    let boxes = Vec.new<EntityBox>()
+    let dots = Vec.new<Particle>()
+    provide {
+        World = GridScene(blocks, lights, 0i32, 0i32, 0i32, 2i32, 2i32, 2i32),
+        Entities = FakeEntities(boxes, dots)
+    } {
+        let hit = trace_world(0.5f64, 0.5f64, 0.5f64, 0.0f64, 0.0f64, -1.0f64, 16.0f64)
+        assert hit.hit
+        assert hit.distance == 0.0f64
+        assert hit.x == 0i32
+        assert hit.y == 0i32
+        assert hit.z == 0i32
+        assert hit.normal_x == 0i32
+        assert hit.normal_y == 0i32
+        assert hit.normal_z == 0i32
+    }
+}
+
+test "dda handles negative coordinates on both sides of the origin" {
+    let blocks = empty_blocks(grid_slots(8, 8, 8))
+    let lights = empty_lights(grid_slots(8, 8, 8))
+    put_block(mut blocks, mut lights, grid_index(-2, -1, -1, -4, -4, -4, 8, 8, 8), 11u16, 5u8)
+    put_block(mut blocks, mut lights, grid_index(0, 0, 0, -4, -4, -4, 8, 8, 8), 4u16, 6u8)
+    let boxes = Vec.new<EntityBox>()
+    let dots = Vec.new<Particle>()
+    provide {
+        World = GridScene(blocks, lights, -4i32, -4i32, -4i32, 8i32, 8i32, 8i32),
+        Entities = FakeEntities(boxes, dots)
+    } {
+        let backward = trace_world(-0.5f64, -0.5f64, -0.5f64, -1.0f64, 0.0f64, 0.0f64, 16.0f64)
+        assert backward.hit
+        assert backward.x == -2i32
+        assert backward.y == -1i32
+        assert backward.z == -1i32
+        assert std.f64.abs(backward.distance - 0.5f64) < 0.000001f64
+        assert backward.normal_x == 1i32
+        assert backward.normal_y == 0i32
+        assert backward.normal_z == 0i32
+        assert World.block(backward.x, backward.y, backward.z) == 11u16
+
+        let forward = trace_world(-1.5f64, 0.5f64, 0.5f64, 1.0f64, 0.0f64, 0.0f64, 16.0f64)
+        assert forward.hit
+        assert forward.x == 0i32
+        assert forward.y == 0i32
+        assert forward.z == 0i32
+        assert std.f64.abs(forward.distance - 1.5f64) < 0.000001f64
+        assert forward.normal_x == -1i32
+        assert World.block(forward.x, forward.y, forward.z) == 4u16
+    }
+}
+
+test "dda crosses chunk borders in both directions" {
+    let blocks = empty_blocks(grid_slots(24, 1, 1))
+    let lights = empty_lights(grid_slots(24, 1, 1))
+    put_block(mut blocks, mut lights, grid_index(18, 0, 0, 0, 0, 0, 24, 1, 1), 21u16, 3u8)
+    let boxes = Vec.new<EntityBox>()
+    let dots = Vec.new<Particle>()
+    provide {
+        World = GridScene(blocks, lights, 0i32, 0i32, 0i32, 24i32, 1i32, 1i32),
+        Entities = FakeEntities(boxes, dots)
+    } {
+        let across = trace_world(1.5f64, 0.5f64, 0.5f64, 1.0f64, 0.0f64, 0.0f64, 64.0f64)
+        assert across.hit
+        assert across.x == 18i32
+        assert across.y == 0i32
+        assert across.z == 0i32
+        assert std.f64.abs(across.distance - 16.5f64) < 0.000001f64
+        assert across.normal_x == -1i32
+        assert World.block(across.x, across.y, across.z) == 21u16
+    }
+    put_block(mut blocks, mut lights, grid_index(15, 0, 0, 0, 0, 0, 24, 1, 1), 17u16, 2u8)
+    provide {
+        World = GridScene(blocks, lights, 0i32, 0i32, 0i32, 24i32, 1i32, 1i32),
+        Entities = FakeEntities(boxes, dots)
+    } {
+        let nearer = trace_world(1.5f64, 0.5f64, 0.5f64, 1.0f64, 0.0f64, 0.0f64, 64.0f64)
+        assert nearer.hit
+        assert nearer.x == 15i32
+        assert std.f64.abs(nearer.distance - 13.5f64) < 0.000001f64
+    }
+    let back_blocks = empty_blocks(grid_slots(24, 1, 1))
+    let back_lights = empty_lights(grid_slots(24, 1, 1))
+    put_block(mut back_blocks, mut back_lights, grid_index(-17, 0, 0, -24, 0, 0, 24, 1, 1), 31u16, 1u8)
+    provide {
+        World = GridScene(back_blocks, back_lights, -24i32, 0i32, 0i32, 24i32, 1i32, 1i32),
+        Entities = FakeEntities(boxes, dots)
+    } {
+        let back = trace_world(-0.5f64, 0.5f64, 0.5f64, -1.0f64, 0.0f64, 0.0f64, 64.0f64)
+        assert back.hit
+        assert back.x == -17i32
+        assert back.y == 0i32
+        assert back.z == 0i32
+        assert std.f64.abs(back.distance - 15.5f64) < 0.000001f64
+        assert back.normal_x == 1i32
+        assert World.block(back.x, back.y, back.z) == 31u16
+    }
+}
+
+test "dda stops at max distance without a hit" {
+    let blocks = empty_blocks(grid_slots(2, 2, 2))
+    let lights = empty_lights(grid_slots(2, 2, 2))
+    put_block(mut blocks, mut lights, grid_index(0, 0, 1, 0, 0, 0, 2, 2, 2), 7u16, 0u8)
+    let boxes = Vec.new<EntityBox>()
+    let dots = Vec.new<Particle>()
+    provide {
+        World = GridScene(blocks, lights, 0i32, 0i32, 0i32, 2i32, 2i32, 2i32),
+        Entities = FakeEntities(boxes, dots)
+    } {
+        let short = trace_world(0.5f64, 0.5f64, 0.5f64, 0.0f64, 0.0f64, 1.0f64, 0.25f64)
+        assert !short.hit
+        assert short.distance == 0.25f64
+        let away = trace_world(0.5f64, 0.5f64, 0.5f64, 0.0f64, 0.0f64, -1.0f64, 8.0f64)
+        assert !away.hit
+        assert away.distance == 8.0f64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// render_view: the five semantic channels
+// ---------------------------------------------------------------------------
+
+fn wall_scene() -> (Vec<u16>, Vec<u8>) {
+    let blocks = empty_blocks(grid_slots(3, 3, 5))
+    let lights = empty_lights(grid_slots(3, 3, 5))
+    put_block(mut blocks, mut lights, grid_index(0, 0, 4, -1, -1, 0, 3, 3, 5), 5u16, 12u8)
+    (blocks, lights)
+}
+
+fn flat_camera() -> Camera {
+    Camera.look(0.5f64, 0.5f64, 0.5f64, 0.0f64, 0.0f64, 1.5707963267948966f64, 1.0f64)
+}
+
+test "render_view fills depth, block, light and entity channels" {
+    let (blocks, lights) = wall_scene()
+    let boxes = Vec.new<EntityBox>()
+    boxes.push(box_at(0u32, 0.25f64, 0.25f64, 0.75f64, 0.75f64, 0.75f64, 1.25f64))
+    boxes.push(box_at(42u32, 0.25f64, 0.25f64, 1.0f64, 0.75f64, 0.75f64, 2.0f64))
+    boxes.push(box_at(43u32, 0.25f64, 0.25f64, 5.0f64, 0.75f64, 0.75f64, 6.0f64))
+    let dots = Vec.new<Particle>()
+    provide {
+        World = GridScene(blocks, lights, -1i32, -1i32, 0i32, 3i32, 3i32, 5i32),
+        Entities = FakeEntities(boxes, dots)
+    } {
+        let img = render_view(1u32, 1u32, flat_camera(), 8.0f64)
+        assert img.pixel_count() == 1u64
+        let p = img.at(0u32, 0u32)
+        assert std.f64.abs(p.depth - 3.5f64) < 0.000001f64
+        assert p.block == 5u16
+        assert p.light == 12u8
+        assert p.entity == 42u32
+        assert p.particle == 0u8
+        let (r, g, b) = img.rgb(0u32, 0u32)
+        assert r == 230u8
+        assert g == 40u8
+        assert b == 60u8
+    }
+}
+
+test "an entity behind the wall does not show and the block colour is shaded by light" {
+    let (blocks, lights) = wall_scene()
+    let boxes = Vec.new<EntityBox>()
+    boxes.push(box_at(43u32, 0.25f64, 0.25f64, 5.0f64, 0.75f64, 0.75f64, 6.0f64))
+    let dots = Vec.new<Particle>()
+    provide {
+        World = GridScene(blocks, lights, -1i32, -1i32, 0i32, 3i32, 3i32, 5i32),
+        Entities = FakeEntities(boxes, dots)
+    } {
+        let img = render_view(1u32, 1u32, flat_camera(), 8.0f64)
+        let p = img.at(0u32, 0u32)
+        assert p.entity == 0u32
+        assert p.block == 5u16
+        assert p.light == 12u8
+        let (r, g, b) = img.rgb(0u32, 0u32)
+        assert r == 138u8
+        assert g == 54u8
+        assert b == 172u8
+    }
+}
+
+test "a miss leaves the world channels empty and still reports entities in the sky" {
+    let blocks = empty_blocks(grid_slots(3, 3, 5))
+    let lights = empty_lights(grid_slots(3, 3, 5))
+    let boxes = Vec.new<EntityBox>()
+    boxes.push(box_at(7u32, 0.25f64, 0.25f64, 1.0f64, 0.75f64, 0.75f64, 2.0f64))
+    let dots = Vec.new<Particle>()
+    provide {
+        World = GridScene(blocks, lights, -1i32, -1i32, 0i32, 3i32, 3i32, 5i32),
+        Entities = FakeEntities(boxes, dots)
+    } {
+        let img = render_view(1u32, 1u32, flat_camera(), 8.0f64)
+        let p = img.at(0u32, 0u32)
+        assert p.depth == 0.0f64
+        assert p.block == 0u16
+        assert p.light == 0u8
+        assert p.entity == 7u32
+        assert p.particle == 0u8
+        let (r, g, b) = img.rgb(0u32, 0u32)
+        assert r == 230u8
+        assert g == 40u8
+        assert b == 60u8
+    }
+}
+
+test "an empty sky without entities renders as the sky colour" {
+    let blocks = empty_blocks(grid_slots(3, 3, 5))
+    let lights = empty_lights(grid_slots(3, 3, 5))
+    let boxes = Vec.new<EntityBox>()
+    let dots = Vec.new<Particle>()
+    provide {
+        World = GridScene(blocks, lights, -1i32, -1i32, 0i32, 3i32, 3i32, 5i32),
+        Entities = FakeEntities(boxes, dots)
+    } {
+        let img = render_view(1u32, 1u32, flat_camera(), 8.0f64)
+        let p = img.at(0u32, 0u32)
+        assert p.entity == 0u32
+        assert p.block == 0u16
+        let (r, g, b) = img.rgb(0u32, 0u32)
+        assert r == 12u8
+        assert g == 16u8
+        assert b == 32u8
+    }
+}
+
+test "particle mask shows particles in front of the surface and hides the rest" {
+    let (blocks, lights) = wall_scene()
+    let boxes = Vec.new<EntityBox>()
+    let front = Vec.new<Particle>()
+    front.push(dot_at(0.5f64, 0.5f64, 1.5f64))
+    provide {
+        World = GridScene(blocks, lights, -1i32, -1i32, 0i32, 3i32, 3i32, 5i32),
+        Entities = FakeEntities(boxes, front)
+    } {
+        let img = render_view(1u32, 1u32, flat_camera(), 8.0f64)
+        let p = img.at(0u32, 0u32)
+        assert p.particle == 1u8
+        assert p.block == 5u16
+        let (r, g, b) = img.rgb(0u32, 0u32)
+        assert r == 255u8
+        assert g == 255u8
+        assert b == 255u8
+    }
+    let behind = Vec.new<Particle>()
+    behind.push(dot_at(0.5f64, 0.5f64, 6.5f64))
+    provide {
+        World = GridScene(blocks, lights, -1i32, -1i32, 0i32, 3i32, 3i32, 5i32),
+        Entities = FakeEntities(boxes, behind)
+    } {
+        let img = render_view(1u32, 1u32, flat_camera(), 8.0f64)
+        assert img.at(0u32, 0u32).particle == 0u8
+    }
+    let aside = Vec.new<Particle>()
+    aside.push(dot_at(1.5f64, 0.5f64, 1.5f64))
+    provide {
+        World = GridScene(blocks, lights, -1i32, -1i32, 0i32, 3i32, 3i32, 5i32),
+        Entities = FakeEntities(boxes, aside)
+    } {
+        let img = render_view(1u32, 1u32, flat_camera(), 8.0f64)
+        assert img.at(0u32, 0u32).particle == 0u8
+    }
+    let inside = Vec.new<Particle>()
+    inside.push(dot_at(0.5f64, 0.5f64, 0.5f64))
+    provide {
+        World = GridScene(blocks, lights, -1i32, -1i32, 0i32, 3i32, 3i32, 5i32),
+        Entities = FakeEntities(boxes, inside)
+    } {
+        let img = render_view(1u32, 1u32, flat_camera(), 8.0f64)
+        assert img.at(0u32, 0u32).particle == 1u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-pixel rendering and PNG output
+// ---------------------------------------------------------------------------
+
+fn wide_wall_scene() -> (Vec<u16>, Vec<u8>) {
+    let blocks = empty_blocks(grid_slots(9, 3, 5))
+    let lights = empty_lights(grid_slots(9, 3, 5))
+    let ly = 0i32
+    while ly < 3i32 {
+        let lx = 0i32
+        while lx < 9i32 {
+            put_block(
+                mut blocks,
+                mut lights,
+                grid_index(lx - 4i32, ly - 1i32, 4i32, -4i32, -1i32, 0i32, 9i32, 3i32, 5i32),
+                9u16,
+                7u8,
+            )
+            lx = lx + 1i32
+        }
+        ly = ly + 1i32
+    }
+    (blocks, lights)
+}
+
+test "render_view shades every pixel of a row and encodes a valid png" {
+    let (blocks, lights) = wide_wall_scene()
+    let boxes = Vec.new<EntityBox>()
+    let dots = Vec.new<Particle>()
+    provide {
+        World = GridScene(blocks, lights, -4i32, -1i32, 0i32, 9i32, 3i32, 5i32),
+        Entities = FakeEntities(boxes, dots)
+    } {
+        let img = render_view(3u32, 1u32, flat_camera(), 32.0f64)
+        assert img.pixel_count() == 3u64
+        assert img.index(2u32, 0u32) == 2u64
+        let left = img.at(0u32, 0u32)
+        let centre = img.at(1u32, 0u32)
+        let right = img.at(2u32, 0u32)
+        assert centre.block == 9u16
+        assert centre.light == 7u8
+        assert std.f64.abs(centre.depth - 3.5f64) < 0.000001f64
+        assert left.block == 9u16
+        assert right.block == 9u16
+        assert left.depth > centre.depth + 0.5f64
+        assert right.depth > centre.depth + 0.5f64
+        assert std.f64.abs(left.depth - right.depth) < 0.000001f64
+
+        let png = encode_png(img)
+        let parts = parse_png(png.view_of())
+        assert parts.width == 3u32
+        assert parts.height == 1u32
+        assert parts.depth == 8u8
+        assert parts.color == 2u8
+        assert parts.chunks == 3u64
+        let raw = std.compress.deflate.inflate_zlib(
+            parts.idat.view_of(),
+            std.compress.deflate.Options.default(),
+        )?
+        assert raw.len() == 10u64
+        assert raw[0] == 0u8
+        let px = 0u32
+        while px < 3u32 {
+            let (r, g, b) = img.rgb(px, 0u32)
+            let at = 1u64 + px.to_u64() * 3u64
+            assert raw[at] == r
+            assert raw[at + 1u64] == g
+            assert raw[at + 2u64] == b
+            px = px + 1u32
+        }
+
+        let direct = render_png(3u32, 1u32, flat_camera(), 32.0f64)
+        assert direct.len() == png.len()
+    }
+}
+
+test "gray png round trips its pixels through inflate" {
+    let png = encode_gray_png(2u32, 2u32, [1u8, 2u8, 3u8, 4u8])
+    let parts = parse_png(png.view_of())
+    assert parts.width == 2u32
+    assert parts.height == 2u32
+    assert parts.depth == 8u8
+    assert parts.color == 0u8
+    let raw = std.compress.deflate.inflate_zlib(
+        parts.idat.view_of(),
+        std.compress.deflate.Options.default(),
+    )?
+    assert raw.len() == 6u64
+    assert raw[0] == 0u8
+    assert raw[1] == 1u8
+    assert raw[2] == 2u8
+    assert raw[3] == 0u8
+    assert raw[4] == 3u8
+    assert raw[5] == 4u8
+}
+
+test "crc32 matches the png specification vector" {
+    assert std.hash.crc32(b"123456789") == 0xCBF43926u32
+}

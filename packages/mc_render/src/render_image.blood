@@ -1,0 +1,155 @@
+namespace mc_render
+
+/// One rendered semantic view: five parallel channels, row-major, pixel
+/// `(0, 0)` at the top-left. `depth`, `block` and `light` describe the
+/// world surface the pixel's ray reached (`depth` and `block` are `0` on a
+/// miss); `entity` is the nearest entity id in front of that surface (`0`
+/// when none); `particle` is `1` when a particle sphere covers the pixel.
+pub struct SemanticImage {
+    width: u32,
+    height: u32,
+    depth: Vec<f64>,
+    block: Vec<u16>,
+    light: Vec<u8>,
+    entity: Vec<u32>,
+    particle: Vec<u8>,
+}
+
+/// One pixel read out of a ::SemanticImage.
+@derive(Copy)
+pub struct PixelSample {
+    depth: f64,
+    block: u16,
+    light: u8,
+    entity: u32,
+    particle: u8,
+}
+
+/// Number of pixels in the image.
+pub fn SemanticImage.pixel_count(img: SemanticImage) -> u64 {
+    img.width.to_u64() * img.height.to_u64()
+}
+
+/// Row-major channel index of pixel `(x, y)`.
+pub fn SemanticImage.index(img: SemanticImage, x: u32, y: u32) -> u64 {
+    y.to_u64() * img.width.to_u64() + x.to_u64()
+}
+
+/// The five channel values at pixel `(x, y)`; out-of-range pixels read as
+/// an empty sky pixel.
+pub fn SemanticImage.at(img: SemanticImage, x: u32, y: u32) -> PixelSample {
+    if x >= img.width || y >= img.height {
+        return PixelSample { depth: 0.0f64, block: 0u16, light: 0u8, entity: 0u32, particle: 0u8 }
+    }
+    let i = img.index(x, y)
+    PixelSample {
+        depth: img.depth.get(i) ?? 0.0f64,
+        block: img.block.get(i) ?? 0u16,
+        light: img.light.get(i) ?? 0u8,
+        entity: img.entity.get(i) ?? 0u32,
+        particle: img.particle.get(i) ?? 0u8,
+    }
+}
+
+/// Casts one ray through every pixel of a `width` x `height` view: DDA for
+/// the world surface, slab tests for entities and sphere tests for particles.
+/// Nothing here uses a GPU or a game asset; the only inputs are the camera,
+/// the read-only ::World and ::Entities services, and `max_distance`, the
+/// farthest distance in blocks that still counts as a hit.
+pub fn render_view(
+    width: u32,
+    height: u32,
+    camera: Camera,
+    max_distance: f64,
+) -> SemanticImage needs { World, Entities } {
+    let total = width.to_u64() * height.to_u64()
+    let depth = Vec.with_capacity<f64>(total)
+    let blocks = Vec.with_capacity<u16>(total)
+    let lights = Vec.with_capacity<u8>(total)
+    let entities = Vec.with_capacity<u32>(total)
+    let particles = Vec.with_capacity<u8>(total)
+    let reach = if max_distance > 0.0f64 { max_distance } else { 0.0f64 }
+    let py = 0u32
+    while py < height {
+        let px = 0u32
+        while px < width {
+            let (dx, dy, dz) = pixel_direction(camera, px, py, width, height)
+            let hit = trace_world(camera.ox, camera.oy, camera.oz, dx, dy, dz, reach)
+            let surface = if hit.hit { hit.distance } else { reach }
+            let limit = if hit.hit { hit.distance } else { reach + 1.0f64 }
+            if hit.hit {
+                depth.push(hit.distance)
+                blocks.push(World.block(hit.x, hit.y, hit.z))
+                lights.push(World.light(hit.x, hit.y, hit.z))
+            } else {
+                depth.push(0.0f64)
+                blocks.push(0u16)
+                lights.push(0u8)
+            }
+            let visible_entity = if hit.hit {
+                let e = trace_entities(camera.ox, camera.oy, camera.oz, dx, dy, dz, surface)
+                if e.id != 0u32 && e.distance < surface { e.id } else { 0u32 }
+            } else {
+                let e = trace_entities(camera.ox, camera.oy, camera.oz, dx, dy, dz, reach)
+                e.id
+            }
+            entities.push(visible_entity)
+            let particle_distance = trace_particles(
+                camera.ox, camera.oy, camera.oz, dx, dy, dz, reach,
+            )
+            if particle_distance < limit {
+                particles.push(1u8)
+            } else {
+                particles.push(0u8)
+            }
+            px = px + 1u32
+        }
+        py = py + 1u32
+    }
+    SemanticImage {
+        width: width,
+        height: height,
+        depth: depth,
+        block: blocks,
+        light: lights,
+        entity: entities,
+        particle: particles,
+    }
+}
+
+/// Deterministic preview colour for a pixel: particles paint white, entities
+/// red, world blocks a hash of their id shaded by block light, and a missed
+/// ray the sky. Used for the verification PNG, not for the game's final art.
+pub fn SemanticImage.rgb(img: SemanticImage, x: u32, y: u32) -> (u8, u8, u8) {
+    let sample = img.at(x, y)
+    if sample.particle != 0u8 {
+        return (255u8, 255u8, 255u8)
+    }
+    if sample.entity != 0u32 {
+        return (230u8, 40u8, 60u8)
+    }
+    if sample.block == 0u16 {
+        return (12u8, 16u8, 32u8)
+    }
+    let id = sample.block.to_u32()
+    let base_r = 60u32 + (id * 53u32) % 160u32
+    let base_g = 60u32 + (id * 97u32) % 160u32
+    let base_b = 60u32 + (id * 29u32) % 160u32
+    let shade = sample.light.to_u32() + 4u32
+    (
+        ((base_r * shade) / 19u32).to_u8(),
+        ((base_g * shade) / 19u32).to_u8(),
+        ((base_b * shade) / 19u32).to_u8(),
+    )
+}
+
+/// Renders the view and encodes the semantic preview as a PNG byte stream.
+pub fn render_png(
+    width: u32,
+    height: u32,
+    camera: Camera,
+    max_distance: f64,
+) -> Vec<u8> needs { World, Entities } {
+    let view = render_view(width, height, camera, max_distance)
+    encode_png(view)
+}
