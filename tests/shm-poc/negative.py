@@ -37,6 +37,13 @@ DEAD_OWNER_CHILD = (
     "print('child', handle, lib.last_error(), flush=True)\n"
 )
 
+# One racer: it creates once and then holds its channel until the harness has
+# read every racer's answer and closed stdin. A creator that has already exited
+# leaves an abandoned segment that the next racer legitimately reclaims
+# (create() replaces a name whose recorded owner is provably gone), so a racer
+# that exits right after create() turns one concurrent round into a chain of
+# successive creators. Holding the channel is what makes "exactly one winner"
+# the right assertion for a round.
 RACER = (
     "import sys, time, shm_client as sc\n"
     "lib = sc.load_library()\n"
@@ -46,6 +53,7 @@ RACER = (
     "    time.sleep(0.0002)\n"
     "handle = lib.create(token, 4, 4)\n"
     "print('racer', handle, lib.last_error(), flush=True)\n"
+    "sys.stdin.readline()\n"
 )
 
 
@@ -429,9 +437,16 @@ def case_orphan_unlink(library: shm.Shm):
 
 
 def case_concurrent_create(library: shm.Shm):
-    """N processes race to create over one dead segment: exactly one may win."""
+    """N processes race to create over one dead segment: exactly one may win.
+
+    The racers keep their channel (and themselves) alive until every one of
+    them has reported, so the round is decided while all of its creators
+    exist. Letting a racer exit first would hand its segment back as an
+    abandoned name that a later racer reclaims, which is one creator after
+    another and not two concurrent winners.
+    """
     token = fresh_token(library, 112)
-    double_wins = []
+    problems = []
     rounds = RACE_ROUNDS
     for round_index in range(rounds):
         try:
@@ -442,6 +457,7 @@ def case_concurrent_create(library: shm.Shm):
         racers = [
             subprocess.Popen(
                 [sys.executable, "-c", RACER, str(token), repr(start)],
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -451,22 +467,43 @@ def case_concurrent_create(library: shm.Shm):
         ]
         winners = 0
         codes = []
-        for racer in racers:
-            out, err = racer.communicate(timeout=60)
-            if racer.returncode != 0 or not out.startswith("racer"):
-                return False, f"racer failed: {out!r} {err!r}"
-            fields = out.split()
-            handle = int(fields[1])
-            code = int(fields[2])
-            codes.append(shm.code_name(code))
-            if handle != 0:
-                winners += 1
+        try:
+            for racer in racers:
+                out = racer.stdout.readline()
+                fields = out.split()
+                if len(fields) < 3 or fields[0] != "racer":
+                    problems.append(f"round {round_index}: racer said {out.strip()!r}")
+                    continue
+                handle = int(fields[1])
+                code = int(fields[2])
+                codes.append(shm.code_name(code))
+                if handle != 0:
+                    winners += 1
+                elif code != shm.BUSY:
+                    problems.append(f"round {round_index}: refused creator -> {shm.code_name(code)} not BUSY")
+        finally:
+            for racer in racers:
+                try:
+                    racer.stdin.write("\n")
+                    racer.stdin.flush()
+                    racer.stdin.close()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+            for racer in racers:
+                try:
+                    racer.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    racer.kill()
+                    racer.wait(timeout=5)
+                    problems.append(f"round {round_index}: a racer did not exit")
+                racer.stdout.close()
+                racer.stderr.close()
         library.unlink(token)
         if winners != 1:
-            double_wins.append(f"round {round_index}: {winners} winners ({','.join(codes)})")
-    if double_wins:
-        return False, "; ".join(double_wins[:3])
-    return True, f"{rounds} rounds of {RACERS} racers, one winner each"
+            problems.append(f"round {round_index}: {winners} winners ({','.join(codes)})")
+    if problems:
+        return False, "; ".join(problems[:3])
+    return True, f"{rounds} rounds of {RACERS} live racers, one winner each"
 
 
 CASES = (

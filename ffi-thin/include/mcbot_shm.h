@@ -45,7 +45,9 @@
  *       24     8     -  obs_offset        byte offset of the obs ring payload
  *       32     8     -  act_offset        byte offset of the act ring payload
  *       40     4     -  flags             reserved, 0 today
- *       44     4     -  owner_pid         _Atomic uint32_t, creator pid
+ *       44     4     -  owner_pid         _Atomic uint32_t, creator pid; a
+ *                                           reclaiming create() holds it
+ *                                           with its own pid until it unlinks
  *       48     8     -  reserved1
  *       56     8     -  reserved2
  *       64    64     -  obs_head          _Atomic u64 on its own line
@@ -222,6 +224,15 @@
  *     a stale segment only when the recorded creator is provably gone, with an
  *     atomic claim on owner_pid so two concurrent create() calls cannot both
  *     win; a live or unknown owner is MCBOT_SHM_BUSY, never a silent takeover.
+ *     The claim writes the claimer's own pid into owner_pid, so a claimer that
+ *     dies before its unlink leaves a recorded owner a later create() can
+ *     claim in turn rather than an unknown value that blocks the name forever;
+ *     the unlink itself runs only while the name still carries that claim
+ *     marker, so a reclaim can never remove a segment another creator
+ *     published under the same name. A creator that created a segment and then
+ *     exited has left an abandoned name like any other: the next create()
+ *     claims and replaces it, which is one creator after another, not two at
+ *     once.
  *     owner_pid is read as untrusted input and used only inside 1..INT32_MAX:
  *     0, a value that would be a negative pid_t, or anything above the range is
  *     treated as a live owner - no kill() is issued for it and the segment is

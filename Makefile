@@ -90,7 +90,7 @@ export CFLAGS MCBOT_CFLAGS MACOSX_DEPLOYMENT_TARGET SHM_LIBS RELEASE_CFLAGS SHAR
 .PHONY: all verify dirs toolchain ffi-thin-lib ffi-thin-dylib ffi-thin-release \
         codegen codegen-check unittest \
         c-warnings dep-matrix blood-check blood-warnings blood-test build smoke \
-        incremental shm-contract shm-roundtrip shm-asan session-timeout \
+        incremental shm-contract shm-roundtrip shm-asan session-timeout shm-create-race \
         build-mcp-e2e mcp-e2e clean
 
 all: verify
@@ -359,7 +359,7 @@ mcp-e2e: build-mcp-e2e
 # --- cross-process shared-memory round trip (phase 0 acceptance) ------------
 # These gates add themselves to verify as a second prerequisite list, so the
 # verify rule above keeps its own line untouched.
-verify: shm-contract shm-roundtrip shm-asan session-timeout mcp-e2e
+verify: shm-contract shm-roundtrip shm-asan session-timeout shm-create-race mcp-e2e
 
 # The layout contract needs no shared memory: it compares the numbers Python
 # mirrors with the ones this build was compiled with.
@@ -383,6 +383,19 @@ shm-asan: dirs
 # heartbeat budget nor `--duration-s` may leave the process waiting on it.
 session-timeout: dirs build
 	@$(PYTHON) tests/session-timeout/silent_server.py --mcbot $(MCBOT)
+
+# Concurrent create() over one abandoned segment: a barrier starts N creators
+# on the same dead-owner name in the same instant, then the same race with the
+# creators arriving milliseconds apart. Both rounds are decided while every
+# creator is still alive, so the claim on the dead owner has to leave exactly
+# one of them with a channel.
+shm-create-race: dirs
+	@mkdir -p $(BUILD)/ffi-thin
+	@$(CC) $(CFLAGS) $(MCBOT_CFLAGS) -I$(ROOT)/ffi-thin/include \
+		$(ROOT)/tests/shm/create_race.c $(ROOT)/ffi-thin/src/mcbot_shm.c $(SHM_LIBS) -o $(BUILD)/ffi-thin/shm_create_race
+	@$(BUILD)/ffi-thin/shm_create_race
+	@$(BUILD)/ffi-thin/shm_create_race --rounds 20 --racers 6 --stagger-us 8000
+	@printf 'shm-create-race: one creator per round across concurrent creates\n'
 
 # --- Python SDK (mcbot-sdk, phase 3) -----------------------------------------
 # SDK_PYTHON must be an interpreter with numpy, torch and gymnasium installed.

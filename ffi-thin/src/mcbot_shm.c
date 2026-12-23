@@ -332,15 +332,12 @@ uint64_t mcbot_shm_process_token(uint32_t salt) {
     return ((uint64_t)(uint32_t)getpid() << 32) | (uint64_t)salt;
 }
 
-/*
- * Claims a segment whose creator is provably gone, so create() may unlink it
- * and build a fresh one. The claim is one atomic compare-and-exchange of
- * owner_pid from the dead pid to 0: exactly one creator can win it, and any
- * other creator sees either the claimed 0 (unknown -> busy) or, after the
- * unlink, the name either absent or owned by the winner. That closes the
- * check-then-unlink race two concurrent create() calls used to lose.
- */
-static int32_t mcbot_shm_claim_dead(const char *name) {
+/* Maps the header of whatever object the name resolves to right now, after the
+ * size checks every owner probe needs: an absent name, an object shorter than a
+ * header or one past the platform cap is not a segment anyone may act on.
+ * `writable` asks for the mapping the claim's compare-exchange writes through.
+ * Returns 1 and fills fd/base, or 0 when the name cannot be inspected. */
+static int32_t mcbot_shm_map_header(const char *name, int32_t writable, int32_t *out_fd, void **out_base) {
     int fd = shm_open(name, O_RDWR, 0);
     if (fd < 0) {
         return 0;
@@ -351,9 +348,41 @@ static int32_t mcbot_shm_claim_dead(const char *name) {
         (void)close(fd);
         return 0;
     }
-    void *base = mmap(NULL, (size_t)MCBOT_SHM_HEADER_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *base = mmap(NULL, (size_t)MCBOT_SHM_HEADER_BYTES, writable ? (PROT_READ | PROT_WRITE) : PROT_READ,
+                      MAP_SHARED, fd, 0);
     if (base == MAP_FAILED) {
         (void)close(fd);
+        return 0;
+    }
+    *out_fd = fd;
+    *out_base = base;
+    return 1;
+}
+
+static void mcbot_shm_unmap_header(int32_t fd, void *base) {
+    (void)munmap(base, (size_t)MCBOT_SHM_HEADER_BYTES);
+    (void)close(fd);
+}
+
+/*
+ * Claims a segment whose creator is provably gone, so create() may unlink it
+ * and build a fresh one. The claim is one atomic compare-and-exchange of
+ * owner_pid from the dead pid to this process's pid: exactly one creator can
+ * win it, and any other creator sees a live owner (the claimer) or, after the
+ * unlink, a name that is absent or owned by the winner.
+ *
+ * The marker is a real pid on purpose rather than 0. It is what makes the
+ * claim an ownership record a third creator has to respect, it makes the
+ * marker an identity for the object that was claimed (see
+ * mcbot_shm_claim_holds), and it keeps the name reclaimable: a claimer that
+ * dies between the claim and the unlink leaves the dead pid of the claimer
+ * behind, which the next creator claims in turn, instead of the unknown 0 that
+ * no creator may touch.
+ */
+static int32_t mcbot_shm_claim_dead(const char *name) {
+    int32_t fd = -1;
+    void *base = NULL;
+    if (!mcbot_shm_map_header(name, 1, &fd, &base)) {
         return 0;
     }
     struct mcbot_shm_channel *header = (struct mcbot_shm_channel *)base;
@@ -361,38 +390,44 @@ static int32_t mcbot_shm_claim_dead(const char *name) {
     int32_t claimed = 0;
     if (mcbot_shm_pid_is_valid(owner) && !mcbot_shm_pid_alive(owner)) {
         uint32_t expected = owner;
-        if (atomic_compare_exchange_strong_explicit(&header->owner_pid, &expected, 0u, memory_order_acq_rel,
-                                                    memory_order_acquire)) {
+        if (atomic_compare_exchange_strong_explicit(&header->owner_pid, &expected, (uint32_t)getpid(),
+                                                    memory_order_acq_rel, memory_order_acquire)) {
             claimed = 1;
         }
     }
-    (void)munmap(base, (size_t)MCBOT_SHM_HEADER_BYTES);
-    (void)close(fd);
+    mcbot_shm_unmap_header(fd, base);
     return claimed;
+}
+
+/* True when the name still resolves to the object that carries this process's
+ * claim marker. The claim is a compare-exchange in a mapped header while the
+ * unlink is a name operation, so the two are not one step: reading the name
+ * again is what keeps the unlink from removing a successor. A segment any
+ * creator published under the same name after the claim records its own pid
+ * there and is left alone. */
+static int32_t mcbot_shm_claim_holds(const char *name) {
+    int32_t fd = -1;
+    void *base = NULL;
+    if (!mcbot_shm_map_header(name, 0, &fd, &base)) {
+        return 0;
+    }
+    const struct mcbot_shm_channel *header = (const struct mcbot_shm_channel *)base;
+    uint32_t owner = atomic_load_explicit(&header->owner_pid, memory_order_acquire);
+    mcbot_shm_unmap_header(fd, base);
+    return owner == (uint32_t)getpid();
 }
 
 /* The recorded creator pid of a named segment, or 0 when the object is absent,
  * too small to hold a header, or records something that is not a valid pid. */
 static uint32_t mcbot_shm_owner_of(const char *name) {
-    int fd = shm_open(name, O_RDWR, 0);
-    if (fd < 0) {
-        return 0u;
-    }
-    struct stat info;
-    if (fstat(fd, &info) != 0 || info.st_size < (off_t)MCBOT_SHM_HEADER_BYTES ||
-        (uint64_t)info.st_size > mcbot_shm_object_limit()) {
-        (void)close(fd);
-        return 0u;
-    }
-    void *base = mmap(NULL, (size_t)MCBOT_SHM_HEADER_BYTES, PROT_READ, MAP_SHARED, fd, 0);
-    if (base == MAP_FAILED) {
-        (void)close(fd);
+    int32_t fd = -1;
+    void *base = NULL;
+    if (!mcbot_shm_map_header(name, 0, &fd, &base)) {
         return 0u;
     }
     const struct mcbot_shm_channel *header = (const struct mcbot_shm_channel *)base;
     uint32_t owner = atomic_load_explicit(&header->owner_pid, memory_order_acquire);
-    (void)munmap(base, (size_t)MCBOT_SHM_HEADER_BYTES);
-    (void)close(fd);
+    mcbot_shm_unmap_header(fd, base);
     return mcbot_shm_pid_is_valid(owner) ? owner : 0u;
 }
 
@@ -445,6 +480,15 @@ uint64_t mcbot_shm_create(uint64_t token, uint64_t obs_slots, uint64_t act_slots
         if (!mcbot_shm_claim_dead(name)) {
             (void)fail(MCBOT_SHM_BUSY);
             return 0u;
+        }
+        /* The claim was taken on the object mapped above, but the unlink runs
+         * against the name, which is not the same thing: only a name that
+         * still answers with our claim marker is the object we are entitled
+         * to remove. A successor published under the same name in the
+         * meantime is left where it is and the retry below meets a live
+         * owner, which is MCBOT_SHM_BUSY and not a second creator. */
+        if (!mcbot_shm_claim_holds(name)) {
+            continue;
         }
         if (shm_unlink(name) != 0 && errno != ENOENT) {
             (void)fail(MCBOT_SHM_IO);
