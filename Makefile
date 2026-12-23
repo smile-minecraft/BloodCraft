@@ -13,6 +13,11 @@
 #   make blood-test      run the Blood tests of every workspace member
 #   make build           build build/bin/mcbot
 #   make smoke           run the built binary's --version and --self-check
+#   make package         build the release artifacts under dist/: libmcbot +
+#                        mcbot.h, the Blood engine library + header and the
+#                        py3-none-<platform> wheel, then audit every one
+#   make package-check   re-audit dist/ without rebuilding (wheel content,
+#                        image contents, artifact markers)
 #   make clean           drop build outputs, scratch space, the store and native/ archives
 
 SHELL := /bin/sh
@@ -41,13 +46,37 @@ BUILD := $(ROOT)/build
 BIN := $(BUILD)/bin
 MCBOT := $(BIN)/mcbot
 
+# Release artifacts. `make package` fills DIST and never leaves build/ behind:
+# the C ABI library is compiled release-only (no -g, so no build-host paths in
+# debug info) into the same directory.
+DIST := $(ROOT)/dist
+PACKAGE_BUILD := $(BUILD)/package
+DIST_LIB := $(DIST)/lib
+DIST_INCLUDE := $(DIST)/include
+
 UNAME_S := $(shell uname -s)
 MACOSX_DEPLOYMENT_TARGET ?= 15.0
 CFLAGS ?= -std=c11 -O2 -g
+
+# Release flags for anything that ships. -g is deliberately absent: a debug
+# build records the build host's absolute source paths in the object, and those
+# paths would then travel inside the wheel and the container image.
+RELEASE_CFLAGS := -std=c11 -O2 -DNDEBUG
+
+# The CPU baseline a published binary targets. `generic` keeps a release
+# artifact usable on older servers than the machine that built it; developers
+# who want their own machine's ISA set BLOOD_CPU themselves.
+BLOOD_CPU_PACKAGE ?= generic
 ifeq ($(UNAME_S),Darwin)
 MCBOT_CFLAGS ?= -Wall -Wextra -Werror -fPIC -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
+SHARED_LIB := libmcbot.dylib
+SHARED_FLAG := -dynamiclib
+SHARED_INSTALL_NAME := -install_name @rpath/libmcbot.dylib
 else
 MCBOT_CFLAGS ?= -Wall -Wextra -Werror -fPIC
+SHARED_LIB := libmcbot.so
+SHARED_FLAG := -shared
+SHARED_INSTALL_NAME :=
 endif
 # glibc before 2.34 keeps shm_open/shm_unlink in librt, so every link this
 # Makefile drives needs -lrt on Linux (see docs/blood-notes.md).
@@ -56,17 +85,19 @@ SHM_LIBS ?= -lrt
 else
 SHM_LIBS ?=
 endif
-export CFLAGS MCBOT_CFLAGS MACOSX_DEPLOYMENT_TARGET SHM_LIBS
+export CFLAGS MCBOT_CFLAGS MACOSX_DEPLOYMENT_TARGET SHM_LIBS RELEASE_CFLAGS SHARED_LIB
 
-.PHONY: all verify dirs toolchain ffi-thin-lib ffi-thin-dylib codegen codegen-check unittest \
+.PHONY: all verify dirs toolchain ffi-thin-lib ffi-thin-dylib ffi-thin-release \
+        codegen codegen-check unittest \
         c-warnings dep-matrix blood-check blood-warnings blood-test build smoke \
         incremental shm-contract shm-roundtrip shm-asan build-mcp-e2e mcp-e2e clean
 
 all: verify
 
 verify: dirs toolchain codegen codegen-check unittest c-warnings dep-matrix \
-        ffi-thin-lib blood-check blood-warnings blood-test build smoke incremental
-	@printf '\nverify: every Phase 0 gate passed\n'
+        ffi-thin-lib blood-check blood-warnings blood-test build smoke incremental \
+        package-self-test package package-verify image-smoke
+	@printf '\nverify: every Phase 0 gate passed (including the packaging artifacts)\n'
 
 dirs:
 	@mkdir -p $(BIN) $(BLOOD_CACHE_DIR) $(TMPDIR)
@@ -85,8 +116,6 @@ FFI_THIN_LIB := $(BUILD)/ffi-thin/libmcbot.a
 FFI_THIN_SRC := $(wildcard $(ROOT)/ffi-thin/src/*.c)
 FFI_THIN_OBJ := $(patsubst $(ROOT)/ffi-thin/src/%.c,$(BUILD)/ffi-thin/obj/%.o,$(FFI_THIN_SRC))
 
-ffi-thin-lib: $(FFI_THIN_LIB)
-
 # The same objects as a shared library, so a second process without C11 atomics
 # (the Python peer) reaches the ordering code through ctypes instead of
 # inventing its own ordering on the counters.
@@ -100,17 +129,55 @@ endif
 
 ffi-thin-dylib: $(FFI_THIN_SO)
 
+# Release archive for anything published. Two facts make this a separate
+# object set rather than a flag on the developer one:
+#
+#   - `-g` records the build host's absolute source paths in the object, and
+#     Blood links those objects into the binary and the cdylib, so a published
+#     artifact would carry /Users/... or /Volumes/... strings;
+#   - the developer archive is deliberately debuggable, and `make verify`
+#     measures that build.
+#
+# The archive is still published into packages/*/native/ because Blood only
+# links archives that live inside the package declaring the ffi block; only the
+# contents differ.
+FFI_THIN_RELEASE_OBJ := $(patsubst $(ROOT)/ffi-thin/src/%.c,$(PACKAGE_BUILD)/ffi-thin/obj/%.o,$(FFI_THIN_SRC))
+FFI_THIN_RELEASE_LIB := $(PACKAGE_BUILD)/ffi-thin/libmcbot.a
+
+# The publish step is its own phony target rather than part of the archive's
+# recipe. Both archives are published to the same packages/*/native/libmcbot.a,
+# so whichever ran last wins; if publishing only happened when the archive was
+# stale, a `make verify` (which builds the debug archive) followed by
+# `make package` would leave the debug archive in place and the engine library
+# would be linked against it.
+ffi-thin-release: $(FFI_THIN_RELEASE_LIB)
+	@for pkg in $(FFI_LINK_PACKAGES); do \
+		mkdir -p $(ROOT)/$$pkg/native && cp $(FFI_THIN_RELEASE_LIB) $(ROOT)/$$pkg/native/libmcbot.a; \
+	done
+	@printf 'ffi-thin-release: %s -> %s/native/libmcbot.a\n' "$(FFI_THIN_RELEASE_LIB)" "$(FFI_LINK_PACKAGES)"
+
+$(PACKAGE_BUILD)/ffi-thin/obj/%.o: $(ROOT)/ffi-thin/src/%.c | dirs
+	@mkdir -p $(dir $@)
+	@$(CC) $(RELEASE_CFLAGS) $(MCBOT_CFLAGS) -I$(ROOT)/ffi-thin/include -c $< -o $@
+
+$(FFI_THIN_RELEASE_LIB): $(FFI_THIN_RELEASE_OBJ)
+	@mkdir -p $(dir $@)
+	@rm -f $@
+	@ar rcs $@ $(FFI_THIN_RELEASE_OBJ)
+
 $(FFI_THIN_SO): $(FFI_THIN_OBJ)
 	@$(CC) $(FFI_THIN_SO_FLAGS) -o $@ $(FFI_THIN_OBJ) $(SHM_LIBS)
 	@printf 'ffi-thin: $@ (the ctypes peer loads this)\n'
 
+ffi-thin-lib: $(FFI_THIN_LIB)
+	@for pkg in $(FFI_LINK_PACKAGES); do \
+		mkdir -p $(ROOT)/$$pkg/native && cp $(FFI_THIN_LIB) $(ROOT)/$$pkg/native/libmcbot.a; \
+	done
+	@printf 'ffi-thin: %s -> %s/native/libmcbot.a\n' "$(FFI_THIN_LIB)" "$(FFI_LINK_PACKAGES)"
+
 $(FFI_THIN_LIB): $(FFI_THIN_OBJ)
 	@rm -f $@
 	@ar rcs $@ $(FFI_THIN_OBJ)
-	@for pkg in $(FFI_LINK_PACKAGES); do \
-		mkdir -p $(ROOT)/$$pkg/native && cp $@ $(ROOT)/$$pkg/native/libmcbot.a; \
-	done
-	@printf 'ffi-thin: %s -> %s/native/libmcbot.a\n' "$(FFI_THIN_LIB)" "$(FFI_LINK_PACKAGES)"
 
 $(BUILD)/ffi-thin/obj/%.o: $(ROOT)/ffi-thin/src/%.c | dirs
 	@mkdir -p $(dir $@)
@@ -162,9 +229,120 @@ smoke: build
 incremental: ffi-thin-lib
 	@$(PYTHON) scripts/check-incremental.py
 
+# --- release packaging ------------------------------------------------------
+# `make package` is what a release job runs. It produces the same artifacts on
+# every platform, so the wheel and the images are auditable before anything is
+# published:
+#
+#   dist/lib/libmcbot.<ext>            ffi-thin's C ABI library, release-only
+#   dist/include/mcbot.h               the two public headers
+#   dist/include/mcbot_shm.h
+#   dist/lib/libmcbot_engine.<ext>     the Blood half of the C ABI (@export)
+#   dist/include/mcbot_engine.h        generated by --emit-header
+#   dist/mcbot                         the CLI binary
+#   dist/mcbot_sdk-<v>-py3-none-*.whl  the SDK wheel carrying libmcbot + headers
+#
+# Nothing here builds a container image: `make package` only produces the
+# artifacts the images copy in, so a release machine never needs a Docker
+# daemon and this checkout never fills a system disk with layers.
+PACKAGE_PLATFORM ?=
+PACKAGE_TAG ?= $(if $(PACKAGE_PLATFORM),--platform-tag $(PACKAGE_PLATFORM),)
+
+.PHONY: package package-libs package-engine package-wheel package-cli package-check \
+        package-audit package-self-test package-verify image-smoke docker-context
+
+package: package-libs package-engine package-wheel package-cli package-check
+	@printf 'package: %s\n' "$$(cd $(DIST) && ls -1 lib/* include/* *.whl mcbot 2>/dev/null | tr '\n' ' ')"
+
+package-libs: dirs
+	@mkdir -p $(DIST_LIB) $(DIST_INCLUDE) $(PACKAGE_BUILD)
+	@$(CC) $(RELEASE_CFLAGS) $(MCBOT_CFLAGS) -I$(ROOT)/ffi-thin/include \
+		$(SHARED_FLAG) $(SHARED_INSTALL_NAME) \
+		-o $(DIST_LIB)/$(SHARED_LIB) \
+		$(ROOT)/ffi-thin/src/mcbot_shm.c $(ROOT)/ffi-thin/src/mcbot_version.c $(SHM_LIBS)
+	@cp $(ROOT)/ffi-thin/include/mcbot.h $(ROOT)/ffi-thin/include/mcbot_shm.h $(DIST_INCLUDE)/
+	@printf 'package-libs: %s + headers\n' "$(DIST_LIB)/$(SHARED_LIB)"
+
+# The Blood half. `--emit cdylib` exports exactly the @export functions and
+# hides the runtime, so a C or Python consumer gets the wire ABI revision, the
+# frame table and the cross-process self check without a Blood toolchain.
+package-engine: dirs ffi-thin-release
+	@mkdir -p $(DIST_LIB) $(DIST_INCLUDE) $(PACKAGE_BUILD)
+	@BLOOD_CPU=$(BLOOD_CPU_PACKAGE) $(BLOOD) build mc_cli --release --emit cdylib \
+		--emit-header $(DIST_INCLUDE)/mcbot_engine.h \
+		-o $(DIST_LIB)/libmcbot_engine$$( [ '$(UNAME_S)' = Darwin ] && printf .dylib || printf .so )
+	@printf 'package-engine: %s/libmcbot_engine + mcbot_engine.h\n' "$(DIST_LIB)"
+
+package-wheel: package-libs
+	@$(PYTHON) packaging/build-wheel.py \
+		--package $(ROOT)/sdk/python/src/mcbot_sdk \
+		--library $(DIST_LIB)/$(SHARED_LIB) \
+		--header $(DIST_INCLUDE)/mcbot.h \
+		--header $(DIST_INCLUDE)/mcbot_shm.h \
+		--pyproject $(ROOT)/sdk/python/pyproject.toml \
+		--readme $(ROOT)/sdk/python/README.md \
+		--out $(DIST) $(PACKAGE_TAG)
+
+# The CLI binary the slim image runs. Built with the same CPU baseline as the
+# libraries so one image is reproducible from another machine.
+package-cli: dirs ffi-thin-release
+	@BLOOD_CPU=$(BLOOD_CPU_PACKAGE) $(BLOOD) build mc_cli.main --release -o $(DIST)/mcbot
+	@printf 'package-cli: %s\n' "$(DIST)/mcbot"
+
+# The audit is two gates: the wheel's own content, and the images' contexts.
+# Both refuse toolchain, internal documents, Mojang assets and host paths, and
+# both prove they refuse them before they accept anything.
+package-check: package-audit package-self-test
+
+# Install the wheel into a throwaway venv and call the C ABI from it. Both the
+# exported PYTHONPATH and $MCBOT_LIBRARY are removed for the run, so the only
+# mcbot_sdk the interpreter can reach is the installed wheel and the only
+# library is the one inside it. Reinstalling over a fresh venv keeps the check
+# honest: nothing from a previous run or from build/ can satisfy it.
+PACKAGE_VENV_ROOT ?= $(ROOT)/build/package-venv
+
+package-verify: package-wheel
+	@rm -rf $(PACKAGE_VENV_ROOT)
+	@mkdir -p $(PACKAGE_VENV_ROOT)
+	@$(PYTHON) -m venv $(PACKAGE_VENV_ROOT)/venv
+	@# The wheel path is resolved here, not with $(wildcard): make expands a
+	@# wildcard when it parses this file, which is before package-wheel writes
+	@# dist/, so a clean run would install nothing and pip would refuse.
+	@wheel=$$(ls $(DIST)/*.whl 2>/dev/null | head -1); \
+	if [ -z "$$wheel" ]; then echo 'package-verify: no wheel in $(DIST)' >&2; exit 1; fi; \
+	env -u PYTHONPATH $(PACKAGE_VENV_ROOT)/venv/bin/python -m pip install \
+		--quiet --no-index --no-deps --disable-pip-version-check "$$wheel"
+	@env -u PYTHONPATH -u MCBOT_LIBRARY \
+		$(PACKAGE_VENV_ROOT)/venv/bin/python $(ROOT)/packaging/wheel-abi-check.py \
+		--require-packaged
+
+# The four scripts under docker/ are what the images run at build time, so they
+# are the container acceptance path. This target runs them here, without Docker:
+# a script that only executes inside `docker build` is a script nothing checks,
+# and a wrong `consume_ready` comparison in one of them failed both image builds
+# while every gate stayed green. Each script takes its artifact as an argument,
+# so the image and this target exercise the same code.
+image-smoke: package
+	@$(PYTHON) $(ROOT)/packaging/image-smoke.py --dist $(DIST)
+
+package-audit:
+	@$(PYTHON) packaging/check-wheel.py $(DIST)/*.whl
+	@$(PYTHON) packaging/check-artifacts.py --dist $(DIST) \
+		--docker $(ROOT)/docker
+
+package-self-test:
+	@$(PYTHON) packaging/check-wheel.py --self-test
+	@$(PYTHON) packaging/check-artifacts.py --self-test
+
+# Prints the docker build context each image needs, so `docker buildx` in CI
+# copies only what the image installs (never a checkout, never the store).
+docker-context:
+	@printf 'docker: build with -f docker/Dockerfile  (slim: dist artifacts only)\n'
+	@printf 'docker: build with -f docker/Dockerfile.render (slim + mesa lavapipe)\n'
+
 clean:
-	@rm -rf $(BUILD) $(ROOT)/.tmp $(ROOT)/.blood $(ROOT)/packages/*/native
-	@printf 'clean: removed build, .tmp, .blood and packages/*/native\n'
+	@rm -rf $(BUILD) $(DIST) $(ROOT)/.tmp $(ROOT)/.blood $(ROOT)/packages/*/native
+	@printf 'clean: removed build, dist, .tmp, .blood and packages/*/native\n'
 
 # --- MCP transport end-to-end tests (phase 6) -------------------------------
 # A dedicated server binary runs the real stdio and SSE transports against a

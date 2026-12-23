@@ -9,7 +9,7 @@ Package {
         Dep { name: "mc_render" }
     ]
     ffi: Ffi {
-        symbols: ["mcbot_*"]
+        symbols: ["mcbot_*", "mcbot_engine_*"]
         common: Link {
             libs: ["mcbot"]
             lib_dirs: ["native"]

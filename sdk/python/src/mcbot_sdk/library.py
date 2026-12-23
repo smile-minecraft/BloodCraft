@@ -29,20 +29,51 @@ class ShmTimeoutError(TimeoutError):
     """A bounded wait expired before the ring or the peer produced anything."""
 
 
+def library_name() -> str:
+    """The file name ffi-thin's shared library has on this platform."""
+    if sys.platform == "darwin":
+        suffix = ".dylib"
+    elif sys.platform.startswith("win"):
+        suffix = ".dll"
+    else:
+        suffix = ".so"
+    return "libmcbot" + suffix
+
+
+def bundled_library_path() -> pathlib.Path | None:
+    """The library a wheel installs inside the package, if this is one.
+
+    `make package` puts libmcbot under `mcbot_sdk/lib/`, so an installed wheel
+    needs no environment variable, no build directory and no C toolchain to
+    reach the ABI.
+    """
+    candidate = pathlib.Path(__file__).resolve().parent / "lib" / library_name()
+    return candidate if candidate.is_file() else None
+
+
 def default_library_path() -> pathlib.Path:
-    """Locate libmcbot: $MCBOT_LIBRARY, then build/ffi-thin above this file."""
+    """Locate libmcbot: $MCBOT_LIBRARY, then the wheel, then build/ffi-thin.
+
+    Every answer is absolute. A relative `$MCBOT_LIBRARY` is resolved here
+    rather than left to the loader: `ctypes.CDLL` treats a string without a
+    slash as a library name and searches the system paths, so the file this
+    function checks and the file that would be loaded could differ.
+    """
     override = os.environ.get("MCBOT_LIBRARY")
     if override:
-        return pathlib.Path(override)
-    suffix = ".dylib" if sys.platform == "darwin" else ".so"
-    name = "libmcbot" + suffix
+        return pathlib.Path(override).expanduser().resolve()
+    bundled = bundled_library_path()
+    if bundled is not None:
+        return bundled
+    name = library_name()
     current = pathlib.Path(__file__).resolve()
     for candidate in [current.parent, *current.parents]:
         library = candidate / "build" / "ffi-thin" / name
         if library.is_file():
             return library
     raise FileNotFoundError(
-        "libmcbot shared library not found; run 'make ffi-thin-dylib' or set MCBOT_LIBRARY"
+        "libmcbot shared library not found; install the mcbot_sdk wheel, "
+        "run 'make ffi-thin-dylib' in a checkout, or set MCBOT_LIBRARY"
     )
 
 
@@ -50,7 +81,14 @@ class ShmLibrary:
     """Every mcbot_shm_* entry point, bound on one loaded library."""
 
     def __init__(self, path: pathlib.Path | str | None = None):
-        self.path = pathlib.Path(path) if path is not None else default_library_path()
+        # resolve() so the file that is checked with is_file() is the file that
+        # ctypes loads: a bare name would go through the loader's search path,
+        # where a different libmcbot of the same name could answer instead.
+        self.path = (
+            pathlib.Path(path).expanduser().resolve()
+            if path is not None
+            else default_library_path().resolve()
+        )
         if not self.path.is_file():
             raise ShmError("load " + str(self.path), abi.IO)
         self.lib = ctypes.CDLL(str(self.path))

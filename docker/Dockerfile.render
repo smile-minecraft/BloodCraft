@@ -1,0 +1,91 @@
+# syntax=docker/dockerfile:1
+#
+# The render image: the slim image plus Mesa's software Vulkan driver, so a
+# machine with no GPU still has a real Vulkan device (Lavapipe) for the optional
+# render plugin. That is the arrangement the specification's acceptance
+# criterion describes: "no GPU container, Mesa Lavapipe, passes render-selftest".
+#
+# It is a separate file rather than a build flag because the difference is one
+# apt package: the slim image stays small for people who only drive the bot,
+# and this one is explicit about carrying a software rasteriser.
+#
+# Honest scope: the Tier 2 plugin (`libmcbot_render`) is separate work and is
+# not in this image yet. What this image does prove is that the Tier 1 CPU
+# raycaster works in a container that has nothing but glibc and Python, and
+# that a software Vulkan device is present and discoverable for the plugin to
+# load when it lands. Nothing here fetches a Mojang asset at build or run time.
+# The index digest, not the floating tag: a tag moves under a release and
+# would make two builds of the same commit install different interpreters.
+FROM python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7
+
+LABEL org.opencontainers.image.title="mcbot-render" \
+      org.opencontainers.image.description="Headless Minecraft bot engine with Mesa Lavapipe software Vulkan" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.source="https://github.com/smile-minecraft/BloodCraft"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH=/usr/local/bin:$PATH \
+    # Keep rendering deterministic on a host that happens to have a GPU: the
+    # frame CI produces must not depend on which driver the kernel picked. The
+    # Vulkan loader is deliberately NOT pinned to a file name, because Mesa's
+    # ICD file has been renamed across versions; with only Lavapipe installed it
+    # is the only driver the loader can find, and smoke-render.sh asserts that.
+    MESA_LOADER_DRIVER_OVERRIDE=llvmpipe \
+    LIBGL_ALWAYS_SOFTWARE=1
+
+# mesa-vulkan-drivers brings Lavapipe (a Vulkan ICD) and llvmpipe (the GL
+# rasteriser); libvulkan1 is the loader both are reached through. No compiler,
+# no git, no Blood: apt installs no build-dependency here.
+# Both versions are the bookworm candidates of the pinned base image (checked
+# with `apt-cache policy` inside that digest). Pinning them is what makes the
+# layer reproducible; a security update then shows up as an explicit bump
+# instead of silently changing the image.
+RUN set -eu; \
+    apt-get update; \
+    apt-get install --yes --no-install-recommends \
+        mesa-vulkan-drivers=22.3.6-1+deb12u2 \
+        libvulkan1=1.3.239.0-1; \
+    rm -rf /var/lib/apt/lists/*
+
+COPY dist/lib/libmcbot.so /usr/local/lib/mcbot/libmcbot.so
+COPY dist/lib/libmcbot_engine.so /usr/local/lib/mcbot/libmcbot_engine.so
+COPY dist/include/mcbot.h /usr/local/include/mcbot/mcbot.h
+COPY dist/include/mcbot_shm.h /usr/local/include/mcbot/mcbot_shm.h
+COPY dist/include/mcbot_engine.h /usr/local/include/mcbot/mcbot_engine.h
+COPY dist/mcbot /usr/local/bin/mcbot
+
+COPY dist/*.whl /tmp/wheels/
+RUN set -eu; \
+    pip install --no-index --no-deps --disable-pip-version-check /tmp/wheels/*.whl; \
+    rm -rf /tmp/wheels /root/.cache/pip
+
+COPY docker/entrypoint.sh /usr/local/bin/mcbot-entry
+COPY docker/smoke-cli.sh /usr/local/bin/mcbot-smoke-cli
+COPY docker/smoke-wheel.py /usr/local/bin/mcbot-smoke-wheel
+COPY docker/smoke-engine.py /usr/local/bin/mcbot-smoke-engine
+COPY docker/smoke-render.sh /usr/local/bin/mcbot-smoke-render
+
+RUN set -eu; \
+    chmod 0755 /usr/local/bin/mcbot /usr/local/bin/mcbot-entry \
+        /usr/local/bin/mcbot-smoke-cli /usr/local/bin/mcbot-smoke-wheel \
+        /usr/local/bin/mcbot-smoke-engine /usr/local/bin/mcbot-smoke-render; \
+    chmod 0644 /usr/local/lib/mcbot/libmcbot.so /usr/local/lib/mcbot/libmcbot_engine.so \
+        /usr/local/include/mcbot/mcbot.h /usr/local/include/mcbot/mcbot_shm.h \
+        /usr/local/include/mcbot/mcbot_engine.h
+
+# The same acceptance as the slim image, plus the render-specific one: the
+# software Vulkan device is discoverable and the built-in CPU raycaster writes a
+# valid PNG with no GPU and no Mojang assets. MCBOT_REQUIRE_VULKAN=1 is what makes
+# a missing Lavapipe fail this build instead of skipping the check.
+RUN set -eu; \
+    /usr/local/bin/mcbot-smoke-cli; \
+    python3 /usr/local/bin/mcbot-smoke-wheel; \
+    python3 /usr/local/bin/mcbot-smoke-engine; \
+    MCBOT_REQUIRE_VULKAN=1 /usr/local/bin/mcbot-smoke-render
+
+USER 65532:65532
+WORKDIR /work
+
+ENTRYPOINT ["/usr/local/bin/mcbot-entry"]
+CMD ["--version"]

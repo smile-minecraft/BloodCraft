@@ -62,10 +62,41 @@ The gated six-phase roadmap:
 ## Building and verifying
 
 ```sh
-make verify     # every Phase 0 gate; scripts/verify.sh is what CI calls
+make verify     # every Phase 0 gate plus the packaging artifacts; scripts/verify.sh is what CI calls
 make codegen    # regenerate packages/mc_proto/src/generated.blood
 make build      # build/bin/mcbot
 make smoke      # run the binary's --version and --self-check
+make package     # release artifacts in dist/: libraries, headers, CLI, wheel
+make package-verify  # install the wheel in a clean venv and call the C ABI
+make image-smoke     # run the four image smoke scripts here, without Docker
 ```
 
-`make verify` covers: the toolchain pin (`scripts/toolchain.lock`), codegen freshness, the Python unit tests, a zero-warning gate for both C and Blood (each with a negative self-test), the one-way dependency matrix (with a negative self-test), `blood check`, `blood test`, a CLI smoke test, and an incrementality check that the second run is served from the compiler's store and cache. Three of those gates cover the shared-memory channel: `make shm-contract` compares the Python mirror of the header layout against the compiled build, `make shm-roundtrip` runs the 100,000 Blood <-> Python round trips plus the header-tampering negative cases, and `make shm-asan` runs the same C code under AddressSanitizer. They use real POSIX shared memory (`shm_open`), so a sandbox that refuses it fails them with the returned code rather than skipping them.
+`make verify` covers: the toolchain pin (`scripts/toolchain.lock`), codegen freshness, the Python unit tests, a zero-warning gate for both C and Blood (each with a negative self-test), the one-way dependency matrix (with a negative self-test), `blood check`, `blood test`, a CLI smoke test, an incrementality check that the second run is served from the compiler's store and cache, and the packaging gates below. Three of those gates cover the shared-memory channel: `make shm-contract` compares the Python mirror of the header layout against the compiled build, `make shm-roundtrip` runs the 100,000 Blood <-> Python round trips plus the header-tampering negative cases, and `make shm-asan` runs the same C code under AddressSanitizer. They use real POSIX shared memory (`shm_open`), so a sandbox that refuses it fails them with the returned code rather than skipping them.
+
+## Packaging
+
+`make package` builds everything a release publishes, and audits it before anything can be pushed:
+
+| artifact | what it is |
+| --- | --- |
+| `dist/lib/libmcbot.{dylib,so}` + `dist/include/mcbot.h`, `mcbot_shm.h` | ffi-thin's audited C ABI, compiled release-only |
+| `dist/lib/libmcbot_engine.{dylib,so}` + `dist/include/mcbot_engine.h` | the Blood half of the C ABI, from `--emit cdylib --emit-header` |
+| `dist/mcbot` | the CLI binary, built with `BLOOD_CPU=generic` |
+| `dist/mcbot_sdk-<v>-py3-none-<platform>.whl` | the SDK wheel, carrying its own `libmcbot` |
+| `docker/Dockerfile`, `docker/Dockerfile.render` | the slim and software-Vulkan images |
+
+The wheel is `py3-none-<platform>`: one artifact per platform that any Python 3.11+ interpreter can install, because the SDK reaches the native library through `ctypes` and never through the CPython ABI. It is assembled by `packaging/build-wheel.py` rather than `bdist_wheel`, so its payload is a fixed list rather than whatever a package tree happens to contain, and it is byte-for-byte reproducible (fixed timestamps, sorted entries, normalised modes).
+
+`make package-verify` is the acceptance check for it: it creates a throwaway venv, installs the wheel with `--no-index --no-deps`, and calls the C ABI from it with `PYTHONPATH` and `MCBOT_LIBRARY` removed, so the only library reachable is the one inside the wheel.
+
+Three properties are enforced, and each one has a negative self-test that proves the gate rejects what it claims to:
+
+- **No toolchain, internal documents, Mojang assets or build-host paths** in the wheel (`packaging/check-wheel.py`, 17 cases) or in `dist/`, the Dockerfiles and their build contexts (`packaging/check-artifacts.py`, 18 cases). Both gates read bytes, so a marker in a string table is found whether or not it is printable. The base images are digest-pinned and every `apt-get install` names a version, so two builds of one commit install the same interpreter and the same driver.
+- **The wheel's member list is a contract**, not a copy of a directory: the SDK modules, `mcbot_sdk/lib/libmcbot.<ext>`, the two public headers and `dist-info`. A stray `.blood` source, a C file, a `native/` archive or a `.project-doc` page is a failure rather than a warning.
+- **An image installs artifacts, never a checkout.** Every `COPY` source starts with `dist/` or `docker/`, and each Dockerfile's `.dockerignore` excludes everything first and re-includes only those two directories, so the daemon never receives the compiler, the build store or the repository's history.
+
+Both images run their acceptance test at build time, so a broken image fails `docker build` rather than a user's first run: the CLI's `--version`, `--self-check` and `render-selftest`, the installed wheel loading its own library and completing a real channel round trip, and the Blood engine library's three exports. The render image adds Mesa's Lavapipe: it asserts that a Vulkan ICD is discoverable (and fails the build if `MCBOT_REQUIRE_VULKAN=1` and none is) and validates the PNG the CPU raycaster writes by its own signature and `IHDR`. Neither image carries a compiler, and no Mojang asset is fetched at build or run time.
+
+`make image-smoke` runs all four of those scripts on the build host, without Docker, against `dist/`. They are the container acceptance path, and a script that only ever executes inside a `docker build` is a script nobody checks — the `consume_ready` comparison that failed both image builds was exactly that. Each script takes its artifact as an argument, so the image and the host exercise the same code, and the harness drops the inherited `PYTHONPATH` and `MCBOT_LIBRARY` so the wheel step behaves as it does in a container.
+
+Honest gap: the Tier 2 `libmcbot_render` plugin is separate work. The render image installs the software Vulkan device the plugin will load into and proves the Tier 1 CPU path there, but it does not yet ship the plugin itself.

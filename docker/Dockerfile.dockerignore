@@ -1,0 +1,21 @@
+# Build context for this image: dist/ (the artifacts `make package` wrote) and
+# docker/ (the entry point and the smoke tests), and nothing else.
+#
+# An image installs artifacts, never a checkout. Excluding everything first and
+# re-including two directories makes that true at the transport layer: the build
+# daemon never receives the compiler, the Blood store, the repository's history
+# or its internal documents, so no COPY instruction could reach them even if one
+# were added. That is the second half of the guarantee
+# packaging/check-artifacts.py checks in the Dockerfile itself (every
+# COPY source must start with dist/ or docker/).
+*
+!dist/
+!docker/
+
+# Inside the allow list, still nothing that must not ship or that would make a
+# layer non-reproducible.
+dist/**/.DS_Store
+dist/**/*.dSYM
+**/__pycache__
+**/*.pyc
+**/.DS_Store

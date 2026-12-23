@@ -1,0 +1,36 @@
+namespace mc_cli
+
+// The engine C ABI: the Blood half of the shared library `make package`
+// ships next to ffi-thin's own `libmcbot`.
+//
+// ffi-thin is the audited boundary and stays the only place that touches OS
+// symbols; these three functions are the part a C or Python consumer cannot
+// get from it, because the answers live in Blood (the wire ABI revision, the
+// frame table and the cross-process self check). They are exported with
+// `--emit cdylib --emit-header`, and the only types on the boundary are
+// fixed-width integers, so nothing about layout or allocation crosses it.
+//
+// Services are provided inside each function because an export is a root:
+// nothing above it could provide them.
+
+@export("mcbot_engine_abi_version")
+pub fn engine_abi_version() -> u32 {
+    provide { mc_core.HostAbi } {
+        mc_core.abi()
+    }
+}
+
+@export("mcbot_engine_frame_count")
+pub fn engine_frame_count() -> u32 {
+    mc_core.frame_count()
+}
+
+/// 0 when the whole channel round trip holds in this process: create, publish
+/// one observation, consume it, answer on the action ring, destroy. Any other
+/// value is mc_core.self_check's stage code and is reported as-is.
+@export("mcbot_engine_self_check")
+pub fn engine_self_check() -> i32 {
+    provide { mc_core.Shm, mc_core.HostAbi } {
+        mc_core.self_check()
+    }
+}

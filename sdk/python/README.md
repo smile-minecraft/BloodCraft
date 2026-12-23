@@ -19,6 +19,26 @@ structs cannot drift independently.
 python -m pip install ./sdk/python            # or: uv pip install ./sdk/python
 ```
 
+From a built wheel (the release artifact, which carries `libmcbot` inside the
+package so nothing else has to be installed):
+
+```sh
+python -m pip install dist/mcbot_sdk-<version>-py3-none-<platform>.whl
+```
+
+A wheel install needs no checkout, no build directory and no C toolchain.
+`default_library_path()` resolves in this order:
+
+1. `$MCBOT_LIBRARY`, when set - an explicit decision always wins;
+2. the wheel's own `mcbot_sdk/lib/libmcbot.<ext>`, which is why an installed
+   wheel needs nothing else;
+3. `build/ffi-thin/libmcbot.<ext>` above the package, for a checkout.
+
+Because the bundled copy is checked before the checkout, a machine that has
+both a wheel and a checkout never runs the checkout's library by accident. The
+wheel also carries `mcbot.h` and `mcbot_shm.h` under `mcbot_sdk/include/`, so
+the ABI the SDK mirrors travels with it.
+
 Runtime dependencies are `numpy`, `torch` and `gymnasium`. Importing
 `mcbot_sdk` for the ABI constants still needs only the standard library: the
 numpy/torch/gymnasium pieces are re-exported lazily.
