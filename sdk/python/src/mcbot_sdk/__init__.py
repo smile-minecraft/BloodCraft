@@ -1,28 +1,18 @@
 """mcbot-sdk: the Python view of BloodCraft's ffi-thin ABI.
 
-Phase 0 keeps this module deliberately empty of behaviour. It mirrors the two
-values the native side owns - the ABI revision in `mcbot.h` and the shared
-memory ABI revision in `mcbot_shm.h` - so a mismatch is a failing test rather
-than a runtime surprise.
-
-The headers are the single source of truth; `sdk/python/tests/test_abi_contract.py`
-reads them out of the checkout and compares.
+The headers are the single source of truth: this package mirrors the ABI
+revision in mcbot.h and the shared-memory ABI revision in mcbot_shm.h so a
+mismatch is a failing test rather than a runtime surprise. The shared-memory
+SDK (ctypes binding, channel wrapper, zero-copy numpy/torch views and the
+gymnasium environments) lives in the submodules and is re-exported lazily, so
+importing mcbot_sdk for the headers and constants never pulls in numpy, torch
+or gymnasium and stays importable with the standard library alone.
 """
 
 from __future__ import annotations
 
 import pathlib
 import re
-
-__all__ = [
-    "ABI_HEADER_NAME",
-    "ABI_VERSION",
-    "SHM_ABI_HEADER_NAME",
-    "SHM_ABI_VERSION",
-    "SHM_MAX_SLOTS",
-    "find_checkout",
-    "read_macro",
-]
 
 ABI_HEADER_NAME = "mcbot.h"
 SHM_ABI_HEADER_NAME = "mcbot_shm.h"
@@ -53,3 +43,50 @@ def read_macro(header: pathlib.Path, name: str) -> int:
     if match is None:
         raise KeyError(f"{header} does not define {name}")
     return int(match.group(1))
+
+
+#: Heavy symbols resolved on first access so the stdlib-only import stays intact.
+_LAZY_EXPORTS = {
+    "ShmLibrary": ("mcbot_sdk.library", "ShmLibrary"),
+    "ShmError": ("mcbot_sdk.library", "ShmError"),
+    "ShmTimeoutError": ("mcbot_sdk.library", "ShmTimeoutError"),
+    "load_library": ("mcbot_sdk.library", "load_library"),
+    "default_library_path": ("mcbot_sdk.library", "default_library_path"),
+    "ShmChannel": ("mcbot_sdk.channel", "ShmChannel"),
+    "ObservationView": ("mcbot_sdk.observation", "ObservationView"),
+    "FEATURE_DIM": ("mcbot_sdk.observation", "FEATURE_DIM"),
+    "Action": ("mcbot_sdk.action", "Action"),
+    "McBotEnv": ("mcbot_sdk.env", "McBotEnv"),
+    "McBotVectorEnv": ("mcbot_sdk.env", "McBotVectorEnv"),
+    "make_action_space": ("mcbot_sdk.env", "make_action_space"),
+    "make_observation_space": ("mcbot_sdk.env", "make_observation_space"),
+    "default_action": ("mcbot_sdk.env", "default_action"),
+    "LIVE": ("mcbot_sdk.env", "LIVE"),
+    "TRAIN": ("mcbot_sdk.env", "TRAIN"),
+}
+
+__all__ = [
+    "ABI_HEADER_NAME",
+    "ABI_VERSION",
+    "SHM_ABI_HEADER_NAME",
+    "SHM_ABI_VERSION",
+    "SHM_MAX_SLOTS",
+    "find_checkout",
+    "read_macro",
+    *_LAZY_EXPORTS.keys(),
+]
+
+
+def __getattr__(name: str):
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attribute = target
+    module = __import__(module_name, fromlist=[attribute])
+    value = getattr(module, attribute)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))

@@ -15,8 +15,9 @@ Every module below may use exactly what its row allows, and nothing else:
                       mc_cli
   packages/mc_cli     mc_core, mc_mcp, mc_render and ffi-thin (crypto wiring);
                       never the SDK
-  sdk/python          ffi-thin/include/mcbot.h and mcbot_shm.h only; never any
-                      Blood source and never libmcbot itself
+  sdk/python          ffi-thin's ABI only (mcbot.h, mcbot_shm.h and the C
+                      library built from them), plus numpy, torch and
+                      gymnasium as the spec requires; never any Blood source
   tools/codegen       the Python standard library only
 
 The scan looks at real reference syntax, not at directory names: Blood
@@ -72,6 +73,8 @@ PY_MODULE_OWNER = {
 }
 
 SDK_ALLOWED_HEADERS = {"mcbot.h", "mcbot_shm.h"}
+# The third-party packages the specification names for the SDK; nothing else.
+SDK_THIRD_PARTY = {"numpy", "torch", "gymnasium"}
 STDLIB = set(sys.stdlib_module_names)
 
 
@@ -140,6 +143,7 @@ def module_table() -> dict[str, dict[str, object]]:
             "root": "sdk/python",
             "paths": {"ffi-thin"},
             "allowed_headers": SDK_ALLOWED_HEADERS,
+            "third_party": SDK_THIRD_PARTY,
         },
         "tools/codegen": {**common, "root": "tools/codegen", "python": {"codegen"}},
     }
@@ -187,6 +191,7 @@ def scan(root: pathlib.Path, modules: dict[str, dict[str, object]] | None = None
         allowed_libs = set(spec.get("libs") or ())
         allowed_python = set(spec.get("python") or ())
         allowed_headers = set(spec.get("allowed_headers") or ())
+        third_party = set(spec.get("third_party") or ())
         allowed_deps = set(spec.get("deps") or ())
 
         own_headers = {
@@ -257,16 +262,15 @@ def scan(root: pathlib.Path, modules: dict[str, dict[str, object]] | None = None
                             findings.append(
                                 violation(name, f"{rel}: imports Python module {candidate} from {owner}")
                             )
-                        elif candidate not in STDLIB:
+                        elif candidate not in STDLIB and candidate not in third_party:
                             findings.append(
                                 violation(name, f"{rel}: imports {candidate}, which is not in the Python standard library")
                             )
                 if name == "sdk/python":
-                    for token in ("libmcbot", ".blood"):
-                        if token in text:
-                            findings.append(
-                                violation(name, f"{rel}: mentions {token}; the SDK may only use the ABI headers")
-                            )
+                    if ".blood" in text:
+                        findings.append(
+                            violation(name, f"{rel}: mentions .blood; the SDK may only use the C ABI")
+                        )
                     for mention in sorted(set(HEADER_MENTION.findall(text))):
                         if pathlib.PurePosixPath(mention).name not in allowed_headers:
                             findings.append(
@@ -388,6 +392,10 @@ def base_tree() -> dict[str, str]:
             'SHM_HEADER = "ffi-thin/include/mcbot_shm.h"\n'
             "ABI_VERSION = 1\n"
         ),
+        "sdk/python/src/mcbot_sdk/runtime.py": (
+            "import gymnasium\nimport numpy\nimport torch\n\n"
+            'LIBRARY = "libmcbot.so"\n'
+        ),
         "tools/codegen/codegen/__init__.py": '"""Frame generator."""\n\nimport json\nimport pathlib\n',
     }
 
@@ -490,9 +498,19 @@ def self_test() -> int:
         "imports Python module mcbot_sdk",
     )
     expect(
-        "the SDK cannot use libmcbot",
-        {"sdk/python/src/mcbot_sdk/leak.py": 'LIB = "libmcbot"\n'},
-        "mentions libmcbot",
+        "the SDK cannot reach Blood source",
+        {"sdk/python/src/mcbot_sdk/leak.py": 'SOURCE = "mc_core.blood"\n'},
+        "mentions .blood",
+    )
+    expect(
+        "the SDK cannot import an unlisted third-party package",
+        {"sdk/python/src/mcbot_sdk/leak.py": "import requests\n"},
+        "imports requests",
+    )
+    expect(
+        "codegen cannot import the SDK's third-party packages",
+        {"tools/codegen/codegen/leak.py": "import numpy\n"},
+        "imports numpy",
     )
     expect(
         "the SDK cannot include a non-ABI header",

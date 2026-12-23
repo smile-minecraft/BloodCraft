@@ -188,3 +188,23 @@ shm-asan: dirs
 		$(ROOT)/tests/shm-poc/asan_driver.c $(ROOT)/ffi-thin/src/mcbot_shm.c $(SHM_LIBS) -o $(BUILD)/ffi-thin/shm_asan
 	@$(BUILD)/ffi-thin/shm_asan
 	@printf 'shm-asan: clean under AddressSanitizer\n'
+
+# --- Python SDK (mcbot-sdk, phase 3) -----------------------------------------
+# SDK_PYTHON must be an interpreter with numpy, torch and gymnasium installed.
+SDK_PYTHON ?= $(PYTHON)
+
+.PHONY: sdk-check sdk-test sdk-bench
+
+# Layout contract against mcbot_shm.h and libmcbot; needs no shared memory.
+sdk-check: dirs ffi-thin-dylib
+	@$(SDK_PYTHON) -m unittest discover -s tests/phase3-sdk -t tests/phase3-sdk -p 'test_header_contract.py'
+
+# Zero-copy address proof, decoder/action tests and live/train end-to-end
+# tests. Shared memory must be available (MCBOT_REQUIRE_SHM=1 turns an
+# unavailable shm_open into a failure instead of a skip).
+sdk-test: dirs ffi-thin-dylib
+	@MCBOT_REQUIRE_SHM=1 $(SDK_PYTHON) -m unittest discover -s tests/phase3-sdk -t tests/phase3-sdk
+
+# Rerunnable 20 Hz round-trip latency measurement; fails if p95 >= 1 ms.
+sdk-bench: dirs ffi-thin-dylib
+	@$(SDK_PYTHON) tests/phase3-sdk/bench_latency.py --ticks 200 --hz 20 --threshold-us 1000
