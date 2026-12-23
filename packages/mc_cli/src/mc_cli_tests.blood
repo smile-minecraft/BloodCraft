@@ -102,6 +102,17 @@ test "connect refuses --shm instead of claiming a channel it never made" {
     }
 }
 
+test "connect usage text lists no flag the command refuses" {
+    // The usage line is the contract a reader checks before typing anything:
+    // `connect` refuses `--shm`, so advertising it would send every reader
+    // into a guaranteed error.
+    let usage = usage_text()
+    assert !usage.contains("--shm]")
+    assert !usage.contains(CONNECT_SHM_UNSUPPORTED)
+    assert usage.contains("--duration-s N")
+    assert usage.contains("--query x,y,z")
+}
+
 test "connect accepts repeated --query points and refuses a malformed one" {
     provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let bad: std.Vec<str> = [

@@ -68,4 +68,4 @@ make build      # 建置 build/bin/mcbot
 make smoke      # 執行執行檔的 --version 與 --self-check
 ```
 
-`make verify` 涵蓋：工具鏈釘選（`scripts/toolchain.lock`）、codegen 是否最新、Python 單元測試、C 與 Blood 的零警告閘門（各自含負向自測）、單向依賴矩陣（含負向自測）、`blood check`、`blood test`、CLI 煙霧測試，以及確認第二次執行由編譯器 store 與快取服務的增量驗證。其中三道閘門針對共享記憶體通道：`make shm-contract` 比對 Python 端鏡射的表頭佈局與編譯出的函式庫、`make shm-roundtrip` 執行 100,000 次 Blood ↔ Python 往返與表頭竄改負向測試、`make shm-asan` 以 AddressSanitizer 執行同一份 C 程式碼。這三者使用真實的 POSIX 共享記憶體（`shm_open`），沙箱若拒絕便會帶著回傳的錯誤碼失敗，不會跳過。
+`make verify` 涵蓋：工具鏈釘選（`scripts/toolchain.lock`）、codegen 是否最新、Python 單元測試、C 與 Blood 的零警告閘門（各自含負向自測）、單向依賴矩陣（含負向自測）、`blood check`、`blood test`、CLI 煙霧測試，以及確認第二次執行由編譯器 store 與快取服務的增量驗證。其中三道閘門針對共享記憶體通道：`make shm-contract` 比對 Python 端鏡射的表頭佈局與編譯出的函式庫、`make shm-roundtrip` 執行 100,000 次 Blood ↔ Python 往返與表頭竄改負向測試、`make shm-asan` 以 AddressSanitizer 執行同一份 C 程式碼。這三者使用真實的 POSIX 共享記憶體（`shm_open`），沙箱若拒絕便會帶著回傳的錯誤碼失敗，不會跳過。另有一道閘門守住連線的逾時：`make session-timeout` 會開真實的 TCP listener，要求 `mcbot connect` 在預算附近帶著具名錯誤結束：一個對端接受連線後一個位元組都不送，另一個送出半包資料後每次只滴一個位元組；只在接收逾時才扣預算的寫法，在後者永遠不會到期。

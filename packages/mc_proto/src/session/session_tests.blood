@@ -421,6 +421,135 @@ test "silence past the heartbeat budget fails with a structured HeartbeatTimeout
         release_memory(move keep)
     }
 }
+
+/// A link whose every receive reports `Timeout` after spending its slice: a
+/// peer that accepted the connection and then said nothing, which is what a
+/// half-open socket looks like to the session layer.
+pub layer SilentWire: Wire needs { std.sys.Clock } {
+    fn send(_link: WireLink, _bytes: [u8]) -> WireSend {
+        WireSend.Sent
+    }
+    fn recv(_link: WireLink, timeout_ns: u64, mut _into: Vec<u8>) -> WireRecv {
+        std.sys.Clock.sleep(std.time.nanos(timeout_ns))
+        WireRecv.Timeout
+    }
+    // The test link owns no operating-system descriptor of its own: the
+    // endpoint value is consumed here so it stays linear without reaching a
+    // socket, exactly as the memory layer does with its channels.
+    fn close(move link: WireLink) -> () {
+        match link {
+            .Tcp { fd } => {
+                let raw = std.os.into_raw(move fd)
+                let _leaked = raw
+            },
+            .Memory { tx, rx } => {
+                std.sync.Sink.close(tx)
+                std.sync.Sink.release(move tx)
+                std.sync.Receiver.release(move rx)
+            },
+        }
+    }
+}
+
+test "a read budget expires under a scheduler that cannot run two arms at once" {
+    // The regression this pins: the heartbeat budget used to be a second arm
+    // of a `race`, which only wins when the scheduler can run the arms side by
+    // side. `Tasks.Deterministic` answers `width() == 1` and the CLI runs
+    // `connect` under it, so the read arm blocked first and the timer never
+    // ran: a silent peer held the session open forever. The budget lives in
+    // the read loop now, so it holds whatever the scheduler can do.
+    provide { std.sys.Clock = std.sys.Clock.Live, std.tasks.Tasks.Deterministic, Wire = SilentWire } {
+        let idle: Vec<u8> = Vec.new<u8>()
+        let link = WireLink.Tcp { fd: std.os.from_raw(0i32) }
+        let start = std.sys.Clock.now()
+        let read = read_frame(link, idle.slice(0u64, idle.len()), CompressionMode.Off, 20_000_000u64, 1_000_000u64)
+        Wire.close(move link)
+        let elapsed = std.sys.Clock.now() - start
+        match read {
+            .Idle { .. } => (),
+            _ => assert false,
+        }
+        // The budget is a floor (it may only be spent on whole slices), and the
+        // ceiling is loose enough to ignore scheduling noise while a hang, which
+        // never returns at all, still fails.
+        assert elapsed >= 20_000_000u64
+        assert elapsed < 2_000_000_000u64
+    }
+}
+
+/// A link that keeps delivering one byte of a never-completing frame: the
+/// length prefix of a large body followed by body bytes that never add up.
+/// Every receive returns `Data`, so nothing ever times out.
+pub layer TrickleWire: Wire needs { std.sys.Clock } {
+    fn send(_link: WireLink, _bytes: [u8]) -> WireSend {
+        WireSend.Sent
+    }
+    fn recv(_link: WireLink, timeout_ns: u64, mut into: Vec<u8>) -> WireRecv {
+        // One body byte per slice, spent before it is handed over: a peer that
+        // never lets a receive time out.
+        std.sys.Clock.sleep(std.time.nanos(timeout_ns))
+        into.push_bytes([0u8])
+        WireRecv.Data
+    }
+    fn close(move link: WireLink) -> () {
+        match link {
+            .Tcp { fd } => {
+                let raw = std.os.into_raw(move fd)
+                let _leaked = raw
+            },
+            .Memory { tx, rx } => {
+                std.sync.Sink.close(tx)
+                std.sync.Sink.release(move tx)
+                std.sync.Receiver.release(move rx)
+            },
+        }
+    }
+}
+
+test "a trickling peer cannot postpone the read budget" {
+    // The second half of the same bug: a budget that is only charged when a
+    // receive *times out* never decreases while bytes keep arriving. A peer
+    // that sends the header of a large frame and then one byte at a time kept
+    // `Wire.recv` returning `Data` forever, so `read_frame` never returned and
+    // neither the heartbeat nor the session deadline behind it could fire.
+    // The budget is now a wall-clock deadline checked on every pass.
+    provide { std.sys.Clock = std.sys.Clock.Live, std.tasks.Tasks.Deterministic, Wire = TrickleWire } {
+        let buffered: Vec<u8> = Vec.new<u8>()
+        buffered.push_bytes([0xC0u8, 0x84u8, 0x3Du8])
+        let link = WireLink.Tcp { fd: std.os.from_raw(0i32) }
+        let start = std.sys.Clock.now()
+        let read = read_frame(link, buffered.slice(0u64, buffered.len()), CompressionMode.Off, 20_000_000u64, 1_000_000u64)
+        Wire.close(move link)
+        let elapsed = std.sys.Clock.now() - start
+        // Every partial byte is held in `rest`, never dropped.
+        match read {
+            .Idle { rest } => {
+                let held = rest.len()
+                assert held > 3u64
+            },
+            _ => assert false,
+        }
+        assert elapsed >= 20_000_000u64
+        assert elapsed < 2_000_000_000u64
+    }
+}
+
+test "a frozen clock still spends the read budget" {
+    // `std.sys.Clock.Fixed` always reads zero, so a wall-clock deadline alone
+    // would never arrive. The slices a receive was given are charged in that
+    // case, which is what keeps the memory-pair tests (and any other fixed
+    // clock caller) from hanging on a timeout they can never reach.
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, Wire = SilentWire } {
+        let idle: Vec<u8> = Vec.new<u8>()
+        let link = WireLink.Tcp { fd: std.os.from_raw(0i32) }
+        let read = read_frame(link, idle.slice(0u64, idle.len()), CompressionMode.Off, 5_000_000u64, 1_000_000u64)
+        Wire.close(move link)
+        // The reading never moves, so only the charged slices can have ended
+        // this read: anything but `Idle` means the deadline was never reached.
+        assert read is .Idle { .. }
+    }
+}
+
 /// A `map_chunk` frame for chunk (cx, cz) carrying `data` as its chunk data
 /// and no heightmaps, block entities or light.
 fn map_chunk_frame(cx: i32, cz: i32, move data: Vec<u8>) -> Vec<u8> {

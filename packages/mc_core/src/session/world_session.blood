@@ -323,8 +323,9 @@ fn reached_play(report: mc_proto.SessionReport) -> bool {
 }
 
 /// Drives one offline session over an already connected link and fills the
-/// world from every play event the session hands over. The link is closed by
-/// the session; a chunk that does not decode stops the run with ChunkDecode.
+/// world from every play event the session hands over. The caller keeps
+/// ownership of `link` and closes it; a chunk that does not decode stops the
+/// run with ChunkDecode.
 pub fn run_on_link(
     link: mc_proto.WireLink, host: str, port: u16, user: str,
     heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>

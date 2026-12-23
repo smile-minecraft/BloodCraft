@@ -90,7 +90,8 @@ export CFLAGS MCBOT_CFLAGS MACOSX_DEPLOYMENT_TARGET SHM_LIBS RELEASE_CFLAGS SHAR
 .PHONY: all verify dirs toolchain ffi-thin-lib ffi-thin-dylib ffi-thin-release \
         codegen codegen-check unittest \
         c-warnings dep-matrix blood-check blood-warnings blood-test build smoke \
-        incremental shm-contract shm-roundtrip shm-asan build-mcp-e2e mcp-e2e clean
+        incremental shm-contract shm-roundtrip shm-asan session-timeout \
+        build-mcp-e2e mcp-e2e clean
 
 all: verify
 
@@ -358,7 +359,7 @@ mcp-e2e: build-mcp-e2e
 # --- cross-process shared-memory round trip (phase 0 acceptance) ------------
 # These gates add themselves to verify as a second prerequisite list, so the
 # verify rule above keeps its own line untouched.
-verify: shm-contract shm-roundtrip shm-asan mcp-e2e
+verify: shm-contract shm-roundtrip shm-asan session-timeout mcp-e2e
 
 # The layout contract needs no shared memory: it compares the numbers Python
 # mirrors with the ones this build was compiled with.
@@ -377,6 +378,11 @@ shm-asan: dirs
 		$(ROOT)/tests/shm-poc/asan_driver.c $(ROOT)/ffi-thin/src/mcbot_shm.c $(SHM_LIBS) -o $(BUILD)/ffi-thin/shm_asan
 	@$(BUILD)/ffi-thin/shm_asan
 	@printf 'shm-asan: clean under AddressSanitizer\n'
+
+# A real listener that accepts and then says nothing: neither the 30 s
+# heartbeat budget nor `--duration-s` may leave the process waiting on it.
+session-timeout: dirs build
+	@$(PYTHON) tests/session-timeout/silent_server.py --mcbot $(MCBOT)
 
 # --- Python SDK (mcbot-sdk, phase 3) -----------------------------------------
 # SDK_PYTHON must be an interpreter with numpy, torch and gymnasium installed.

@@ -93,9 +93,35 @@ fn try_extract_frame(pending: [u8], compression: CompressionMode) -> FrameTry {
     FrameTry.Complete { body: decoded.0, consumed: total }
 }
 
-fn read_arm(link: WireLink, buffered: [u8], compression: CompressionMode, poll_ns: u64) -> FrameRead needs { Wire, std.tasks.Tasks } {
+/// Reads one frame, giving up with `Idle` after `timeout_ns` of wall time.
+///
+/// The budget is a wall-clock deadline: every pass through the loop compares
+/// `Clock.now()` against `started + timeout_ns`, including the pass that just
+/// received bytes. That check is what bounds a peer which trickles a partial
+/// frame: it can keep `Wire.recv` returning `Data` forever without ever
+/// completing a frame, so a budget charged only on `Timeout` would never
+/// arrive and neither the heartbeat nor the session deadline behind it could
+/// fire. A test clock that never moves (`std.sys.Clock.Fixed`) would make such
+/// a deadline unreachable, so the slices a `recv` spent are charged as a
+/// fallback whenever the reading did not advance.
+///
+/// It is deliberately not a second `race` arm: the timeout has to hold under a
+/// scheduler whose `Tasks.width()` is one, where `race` runs its arms one after
+/// another and a read arm that blocks first keeps the timer from ever running.
+///
+/// Every outcome that is not a whole frame returns the bytes it holds in
+/// `rest`, so a partial frame is never lost: the caller decides what a timeout
+/// with half a frame on hand means.
+fn read_frame(link: WireLink, buffered: [u8], compression: CompressionMode, timeout_ns: u64, poll_ns: u64) -> FrameRead needs { Wire, std.tasks.Tasks, std.sys.Clock } {
     let pending = Vec.new<u8>()
     pending.push_bytes(buffered)
+    // A zero poll slice would hand `Wire.recv` an unbounded wait, which is what
+    // this budget exists to prevent.
+    let slice = if poll_ns == 0u64 { timeout_ns } else if poll_ns > timeout_ns { timeout_ns } else { poll_ns }
+    let started = std.sys.Clock.now()
+    // Charged only while the clock stands still, so a fixed test clock still
+    // reaches the budget; with a moving clock the deadline above decides.
+    let frozen = 0u64
     loop {
         if std.tasks.scope_cancelled() {
             return FrameRead.Cancelled { rest: pending }
@@ -109,30 +135,29 @@ fn read_arm(link: WireLink, buffered: [u8], compression: CompressionMode, poll_n
                 return FrameRead.Frame { body: body, rest: rest }
             },
         }
-        match Wire.recv(link, poll_ns, mut pending) {
-            .Data => (),
-            .Timeout => (),
+        let elapsed = std.sys.Clock.now() - started
+        let spent = if elapsed > frozen { elapsed } else { frozen }
+        if spent >= timeout_ns {
+            return FrameRead.Idle { rest: pending }
+        }
+        let left = timeout_ns - spent
+        let wait = if slice < left { slice } else { left }
+        let before = std.sys.Clock.now()
+        match Wire.recv(link, wait, mut pending) {
+            .Data => {
+                if std.sys.Clock.now() == before {
+                    frozen = frozen + wait
+                }
+            },
+            .Timeout => {
+                let moved = std.sys.Clock.now() - before
+                if moved == 0u64 {
+                    frozen = frozen + wait
+                }
+            },
             .Closed => return FrameRead.Closed { rest: pending },
             .Failed => return FrameRead.Io { rest: pending },
         }
-    }
-}
-
-fn wait_arm(timeout_ns: u64) -> FrameRead needs { std.tasks.Tasks } {
-    let slept = try {
-        std.tasks.sleep(std.time.nanos(timeout_ns))?
-        true
-    } catch {
-        std.tasks.Cancelled { .. } => false
-    }
-    let _ignored = slept
-    FrameRead.Idle { rest: Vec.new<u8>() }
-}
-
-fn read_frame_raced(link: WireLink, buffered: [u8], compression: CompressionMode, timeout_ns: u64, poll_ns: u64) -> FrameRead needs { Wire, std.tasks.Tasks } {
-    race {
-        read_arm(link, buffered, compression, poll_ns),
-        wait_arm(timeout_ns),
     }
 }
 
@@ -498,7 +523,7 @@ fn drive_loop(link: WireLink, host: str, port: u16, username: str, heartbeat_ns:
             },
             Option.None => heartbeat_ns,
         }
-        let raced = read_frame_raced(link, pending.slice(0u64, pending.len()), rt.comp, timeout_ns, 1_000_000u64)
+        let raced = read_frame(link, pending.slice(0u64, pending.len()), rt.comp, timeout_ns, 1_000_000u64)
         match raced {
             .Frame { body, rest } => {
                 let next_pending = rest
