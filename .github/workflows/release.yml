@@ -1,0 +1,174 @@
+name: Release (dry run)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, checksum and upload release artifacts without publishing anything"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-dry-run
+  cancel-in-progress: false
+
+env:
+  BLOOD_TOOLCHAIN: local
+  BLOOD_CPU: generic
+  BLOOD_CPU_PACKAGE: generic
+  CC: clang
+
+jobs:
+  guard:
+    name: Dry-run guard
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Refuse publishing
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          echo "::error::This workflow only implements dry runs. No tag, release, package or image is published; run it with dry_run=true."
+          exit 1
+
+  build:
+    name: Package (${{ matrix.name }})
+    needs: guard
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            name: linux-x86_64
+          - os: ubuntu-24.04-arm
+            name: linux-arm64
+          - os: macos-15
+            name: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ca-certificates clang curl git python3-venv
+
+      - name: Install the pinned Blood toolchain
+        run: sh scripts/ci/install-blood.sh
+
+      - name: Fetch the locked Blood packages
+        run: blood pkg fetch
+
+      - name: Verify and build release artifacts
+        run: make verify
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bloodcraft-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+
+  docker:
+    name: Docker images (build only)
+    needs:
+      - guard
+      - build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download Linux x86_64 artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bloodcraft-linux-x86_64
+          path: dist
+
+      - name: Build Docker images without pushing
+        run: |
+          docker build --file docker/Dockerfile --tag mcbot:release-dry-run .
+          docker build --file docker/Dockerfile.render --tag mcbot-render:release-dry-run .
+
+      - name: Save Docker images for the workflow artifact
+        run: |
+          mkdir -p docker-images
+          docker save mcbot:release-dry-run | gzip -n -9 > docker-images/mcbot-slim-docker-image.tar.gz
+          docker save mcbot-render:release-dry-run | gzip -n -9 > docker-images/mcbot-render-docker-image.tar.gz
+          docker image inspect --format '{{.RepoTags}} {{.Id}}' mcbot:release-dry-run mcbot-render:release-dry-run
+
+      - name: Upload Docker image archives
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bloodcraft-docker-images
+          path: docker-images/
+          if-no-files-found: error
+
+  windows-experimental:
+    name: Windows x86_64 (experimental, no artifact)
+    needs: guard
+    runs-on: windows-2025
+    steps:
+      - name: Report experimental Windows status
+        shell: pwsh
+        run: |
+          $notice = "Windows x86_64 is experimental and no Windows artifact is produced here: the pinned Blood 0.0.19 release ships no Windows toolchain archive, and the Windows source bootstrap is outside this dry-run workflow."
+          Write-Host "::warning title=Windows is experimental::$notice"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Windows x86_64 (experimental)`n`n$notice"
+
+  checksums:
+    name: SHA256SUMS
+    needs:
+      - guard
+      - build
+      - docker
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download Linux x86_64 artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bloodcraft-linux-x86_64
+          path: release/linux-x86_64
+
+      - name: Download Linux arm64 artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bloodcraft-linux-arm64
+          path: release/linux-arm64
+
+      - name: Download macOS arm64 artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bloodcraft-macos-arm64
+          path: release/macos-arm64
+
+      - name: Download Docker image archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bloodcraft-docker-images
+          path: release/docker-images
+
+      - name: Generate SHA256SUMS
+        run: |
+          sh scripts/ci/sha256sums.sh release SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SHA256SUMS
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bloodcraft-SHA256SUMS
+          path: SHA256SUMS
+          if-no-files-found: error
