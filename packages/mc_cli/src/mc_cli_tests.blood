@@ -5,7 +5,7 @@ test "the reported version matches the package version" {
 }
 
 test "help lists every command and exits clean" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["--help"]
         let outcome = run(args)
         assert outcome.code == EXIT_OK
@@ -21,7 +21,7 @@ test "help lists every command and exits clean" {
 }
 
 test "a bare invocation refuses instead of guessing" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = []
         let outcome = run(args)
         assert outcome.code == EXIT_USAGE
@@ -30,7 +30,7 @@ test "a bare invocation refuses instead of guessing" {
 }
 
 test "an unknown command is refused with JSON when asked" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["nope", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_USAGE
@@ -43,30 +43,34 @@ test "an unknown command is refused with JSON when asked" {
     }
 }
 
-test "connect reports the session backend as missing" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
-        let args: std.Vec<str> = ["connect", "--host", "example.com", "--json"]
+test "connect reports a server it cannot reach as a failure with JSON" {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
+        // 999.1.1.1 is not an IPv4 literal, so the session refuses it before a
+        // socket is ever opened and the CLI reports that as a failed run.
+        let args: std.Vec<str> = ["connect", "--host", "999.1.1.1", "--json"]
         let outcome = run(args)
-        assert outcome.code == EXIT_NOT_IMPLEMENTED
+        assert outcome.code == EXIT_FAILED
         let report = std.json.decode<ConnectReport>(outcome.text)?
         assert report.ok == false
         assert report.command == "connect"
-        assert report.status == STATUS_NOT_IMPLEMENTED
-        assert report.exit_code == EXIT_NOT_IMPLEMENTED
-        assert report.message == CONNECT_MISSING
-        assert report.host == "example.com"
+        assert report.status == STATUS_FAILED
+        assert report.exit_code == EXIT_FAILED
+        assert report.message == "bad_host"
+        assert report.host == "999.1.1.1"
         assert report.port == 25565u16
         assert report.user == "mcbot"
         assert report.auth == "offline"
         assert report.shm == false
+        assert report.loaded_chunks == 0u64
+        assert report.queries.len() == 0u64
     }
 }
 
 test "connect echoes every flag it was handed" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = [
             "connect", "--host", "mc.example.org", "--port", "1234", "--user", "bot7",
-            "--auth", "microsoft", "--shm", "--json",
+            "--auth", "microsoft", "--duration-s", "30", "--json",
         ]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -75,12 +79,73 @@ test "connect echoes every flag it was handed" {
         assert report.port == 1234u16
         assert report.user == "bot7"
         assert report.auth == "microsoft"
-        assert report.shm == true
+        assert report.duration_s == 30u64
+        // No shared-memory channel is created, so the flag is refused outright
+        // instead of being echoed back as if one existed.
+        assert report.shm == false
+    }
+}
+
+test "connect refuses --shm instead of claiming a channel it never made" {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
+        let args: std.Vec<str> = ["connect", "--host", "127.0.0.1", "--shm", "--json"]
+        let outcome = run(args)
+        assert outcome.code == EXIT_USAGE
+        let refusal = std.json.decode<Refusal>(outcome.text)?
+        assert refusal.command == "connect"
+        assert refusal.status == STATUS_USAGE
+        assert refusal.message.contains("--shm")
+        assert refusal.message.contains("not supported")
+        // Refused before a socket is opened, even for an unreachable host.
+        let text: std.Vec<str> = ["connect", "--host", "127.0.0.1", "--shm"]
+        assert run(text).code == EXIT_USAGE
+    }
+}
+
+test "connect accepts repeated --query points and refuses a malformed one" {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
+        let bad: std.Vec<str> = [
+            "connect", "--host", "999.1.1.1", "--query", "1,2,3", "--query", "bogus", "--json",
+        ]
+        let refused = run(bad)
+        assert refused.code == EXIT_USAGE
+        let refusal = std.json.decode<Refusal>(refused.text)?
+        assert refusal.message.contains("--query")
+        assert refusal.message.contains("bogus")
+        // Two well formed points never reach the query parser's refusal: the
+        // run stops at the connection instead.
+        let good: std.Vec<str> = [
+            "connect", "--host", "999.1.1.1", "--query", "1,2,3", "--query", "-4,70,8", "--json",
+        ]
+        assert run(good).code == EXIT_FAILED
+    }
+}
+
+test "connect reads a query point as three signed integers" {
+    match parse_point("0,64,0") {
+        Option.Some(p) => assert p == (0i64, 64i64, 0i64),
+        Option.None => assert false,
+    }
+    match parse_point("-4,70,-8") {
+        Option.Some(p) => assert p == (-4i64, 70i64, -8i64),
+        Option.None => assert false,
+    }
+    match parse_point("1,2") {
+        Option.Some(_) => assert false,
+        Option.None => (),
+    }
+    match parse_point("1,2,3,4") {
+        Option.Some(_) => assert false,
+        Option.None => (),
+    }
+    match parse_point("1,,3") {
+        Option.Some(_) => assert false,
+        Option.None => (),
     }
 }
 
 test "connect refuses a missing host" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["connect", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_USAGE
@@ -92,7 +157,7 @@ test "connect refuses a missing host" {
 }
 
 test "connect refuses an auth mode it cannot use" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["connect", "--host", "h", "--auth", "mojang", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_USAGE
@@ -102,7 +167,7 @@ test "connect refuses an auth mode it cannot use" {
 }
 
 test "connect refuses an empty host and a zero port" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let empty_host: std.Vec<str> = ["connect", "--host", ""]
         assert run(empty_host).code == EXIT_USAGE
         let zero_port: std.Vec<str> = ["connect", "--host", "h", "--port", "0"]
@@ -111,18 +176,23 @@ test "connect refuses an empty host and a zero port" {
 }
 
 test "connect explains itself in text mode too" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["connect", "--host", "example.com"]
         let outcome = run(args)
-        assert outcome.code == EXIT_NOT_IMPLEMENTED
-        assert outcome.text.contains("connect: ")
-        assert outcome.text.contains("not implemented")
+        assert outcome.code == EXIT_FAILED
+        assert outcome.text.contains("connect: failed")
+        assert outcome.text.contains("reason=bad_host")
         assert outcome.text.contains("port=25565")
+        let online: std.Vec<str> = ["connect", "--host", "example.com", "--auth", "microsoft"]
+        let online_outcome = run(online)
+        assert online_outcome.code == EXIT_NOT_IMPLEMENTED
+        assert online_outcome.text.contains("not implemented")
+        assert online_outcome.text.contains("port=25565")
     }
 }
 
 test "daemon honours --max-bots and shuts its fleet down" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["daemon", "--max-bots", "3", "--socket", "/tmp/x.sock", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -139,7 +209,7 @@ test "daemon honours --max-bots and shuts its fleet down" {
 }
 
 test "daemon defaults to one bot and the default socket" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["daemon", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -153,7 +223,7 @@ test "daemon defaults to one bot and the default socket" {
 }
 
 test "daemon refuses a fleet of zero bots or an empty socket" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let zero: std.Vec<str> = ["daemon", "--max-bots", "0"]
         assert run(zero).code == EXIT_USAGE
         let empty_socket: std.Vec<str> = ["daemon", "--socket", ""]
@@ -206,7 +276,7 @@ test "a service refuses to start without a session backend" {
 }
 
 test "mcp reports the transport backend as missing" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["mcp", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -219,7 +289,7 @@ test "mcp reports the transport backend as missing" {
 }
 
 test "mcp echoes an sse transport and its port" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["mcp", "--transport", "sse", "--port", "9000", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_NOT_IMPLEMENTED
@@ -230,7 +300,7 @@ test "mcp echoes an sse transport and its port" {
 }
 
 test "mcp refuses a transport it does not have and a zero port" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let bogus: std.Vec<str> = ["mcp", "--transport", "websocket"]
         let refused = run(bogus)
         assert refused.code == EXIT_USAGE
@@ -241,7 +311,7 @@ test "mcp refuses a transport it does not have and a zero port" {
 }
 
 test "record writes a recording that replay verifies" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         provide { runtime.MemoryNet, runtime.NullSink } {
             let args: std.Vec<str> = [
                 "record", "--out", "/run.trace", "--ticks", "12", "--seed", "7", "--json",
@@ -292,7 +362,7 @@ test "record writes a recording that replay verifies" {
 }
 
 test "replay names the tick a tampered recording word changed" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         provide { runtime.MemoryNet, runtime.NullSink } {
             let args: std.Vec<str> = [
                 "record", "--out", "/tampered.trace", "--ticks", "6", "--seed", "3", "--json",
@@ -319,7 +389,7 @@ test "replay names the tick a tampered recording word changed" {
 }
 
 test "replay refuses an empty, cut, short, foreign or re-versioned recording" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         provide { runtime.MemoryNet, runtime.NullSink } {
             let args: std.Vec<str> = [
                 "record", "--out", "/whole.trace", "--ticks", "4", "--seed", "2", "--json",
@@ -368,7 +438,7 @@ test "replay refuses an empty, cut, short, foreign or re-versioned recording" {
 }
 
 test "replay checks the recorded chain only when --verify-hash is passed" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         provide { runtime.MemoryNet, runtime.NullSink } {
             let args: std.Vec<str> = [
                 "record", "--out", "/chain.trace", "--ticks", "4", "--seed", "9", "--json",
@@ -400,7 +470,7 @@ test "replay checks the recorded chain only when --verify-hash is passed" {
 }
 
 test "replay refuses a missing trace file and bad arguments" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let missing: std.Vec<str> = ["replay"]
         assert run(missing).code == EXIT_USAGE
         let empty: std.Vec<str> = ["replay", "--trace", ""]
@@ -415,7 +485,7 @@ test "replay refuses a missing trace file and bad arguments" {
 }
 
 test "record refuses a missing output or a zero tick count" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let no_out: std.Vec<str> = ["record"]
         assert run(no_out).code == EXIT_USAGE
         let empty_out: std.Vec<str> = ["record", "--out", ""]
@@ -426,7 +496,7 @@ test "record refuses a missing output or a zero tick count" {
 }
 
 test "diff-test reports the server diff backend as missing" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         std.sys.Fs.write(
             "/join.scenario",
             std.bytes.of_str("version 1\nname join\nstep join user=bot1\n"),
@@ -453,7 +523,7 @@ test "diff-test reports the server diff backend as missing" {
 }
 
 test "diff-test refuses a missing server or scenario" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let no_scenario: std.Vec<str> = ["diff-test", "--server-a", "a", "--server-b", "b"]
         assert run(no_scenario).code == EXIT_USAGE
         let empty_scenario: std.Vec<str> = [
@@ -464,7 +534,7 @@ test "diff-test refuses a missing server or scenario" {
 }
 
 test "the built-in scene answers blocks on negative coordinates" {
-    provide { SelftestScene, ServerSession.Missing } {
+    provide { SelftestScene, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing } {
         assert mc_render.World.block(-1i32, 0i32, 5i32) != 0u16
         assert mc_render.World.light(-1i32, 0i32, 5i32) > 0u8
         assert mc_render.World.block(-3i32, -1i32, 0i32) != 0u16
@@ -476,7 +546,7 @@ test "the built-in scene answers blocks on negative coordinates" {
 }
 
 test "render-selftest writes a PNG that fills every channel" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["render-selftest", "--out", "/selftest.png", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_OK
@@ -506,7 +576,7 @@ test "render-selftest writes a PNG that fills every channel" {
 }
 
 test "render-selftest reports a refused write as exit code 1" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["render-selftest", "--out", "/missing/selftest.png", "--json"]
         let outcome = run(args)
         assert outcome.code == EXIT_FAILED
@@ -521,7 +591,7 @@ test "render-selftest reports a refused write as exit code 1" {
 }
 
 test "render-selftest prints one text line with the size and the counts" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["render-selftest", "--out", "/plain.png"]
         let outcome = run(args)
         assert outcome.code == EXIT_OK
@@ -534,7 +604,7 @@ test "render-selftest prints one text line with the size and the counts" {
 }
 
 test "render-selftest prints a failed text line when the write is refused" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = ["render-selftest", "--out", "/missing/plain.png"]
         let outcome = run(args)
         assert outcome.code == EXIT_FAILED
@@ -544,7 +614,7 @@ test "render-selftest prints a failed text line when the write is refused" {
 }
 
 test "render-selftest refuses a missing or empty output path" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let missing: std.Vec<str> = ["render-selftest"]
         assert run(missing).code == EXIT_USAGE
         let empty: std.Vec<str> = ["render-selftest", "--out", ""]
@@ -553,7 +623,7 @@ test "render-selftest refuses a missing or empty output path" {
 }
 
 test "text mode prints one line per command and never claims success" {
-    provide { SelftestScene, std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let cases: std.Vec<str> = ["daemon", "mcp", "diff-test", "render-selftest"]
         for name in cases {
             let args: std.Vec<str> = [name.clone()]
@@ -805,7 +875,7 @@ test "the scenario parser refuses values an action cannot use" {
 }
 
 test "diff-test reports a scenario file it cannot read as a failed run" {
-    provide { std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         let args: std.Vec<str> = [
             "--server-a", "a.example", "--server-b", "b.example",
             "--scenario", "/missing.scenario", "--json",
@@ -825,7 +895,7 @@ test "diff-test reports a scenario file it cannot read as a failed run" {
 }
 
 test "diff-test refuses an invalid scenario as a usage error" {
-    provide { std.sys.MemFs, ServerSession.Missing, ReplayLayers } {
+    provide { std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
         std.sys.Fs.write(
             "/bad.scenario",
             std.bytes.of_str("version 1\nstep move x=1 y=2\n"),
@@ -848,7 +918,7 @@ test "diff-test refuses an invalid scenario as a usage error" {
 test "diff-test reports no differences when both fake servers agree" {
     let same_a = recording_of(5u16, 3u32, 64u16, 0.5f64)
     let same_b = recording_of(5u16, 3u32, 64u16, 0.5f64)
-    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", same_a, same_b), ReplayLayers } {
+    provide { std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession = FakeSessions("a.example", same_a, same_b), ReplayLayers } {
         std.sys.Fs.write(
             "/agree.scenario",
             std.bytes.of_str("version 1\nname agree\nstep break x=1 y=64 z=2\n"),
@@ -890,7 +960,7 @@ test "diff-test reports no differences when both fake servers agree" {
 test "diff-test points at the block, inventory and particle that differ" {
     let left = recording_of(5u16, 3u32, 64u16, 0.5f64)
     let right = recording_of(3u16, 4u32, 61u16, 0.5f64)
-    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", left, right), ReplayLayers } {
+    provide { std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession = FakeSessions("a.example", left, right), ReplayLayers } {
         std.sys.Fs.write(
             "/delta.scenario",
             std.bytes.of_str("version 1\nname delta\nstep break x=1 y=64 z=2\n"),
@@ -955,7 +1025,7 @@ test "diff-test reports a position difference at the step it happened" {
     ]
     let left = Recording { status: RECORD_OK, message: "", snapshots: snapshots_a }
     let right = Recording { status: RECORD_OK, message: "", snapshots: snapshots_b }
-    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", left, right), ReplayLayers } {
+    provide { std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession = FakeSessions("a.example", left, right), ReplayLayers } {
         std.sys.Fs.write(
             "/walk.scenario",
             std.bytes.of_str("version 1\nname walk\nstep move x=0.5 y=64 z=0.5\nstep move x=1.5 y=64 z=0.5\n"),
@@ -990,7 +1060,7 @@ test "diff-test reports a step one server never answered" {
     let snapshots_b: std.Vec<Snapshot> = [bare_snapshot(0.5f64, 64.0f64, 0.5f64)]
     let left = Recording { status: RECORD_OK, message: "", snapshots: snapshots_a }
     let right = Recording { status: RECORD_OK, message: "", snapshots: snapshots_b }
-    provide { std.sys.MemFs, ServerSession = FakeSessions("a.example", left, right), ReplayLayers } {
+    provide { std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession = FakeSessions("a.example", left, right), ReplayLayers } {
         std.sys.Fs.write(
             "/short.scenario",
             std.bytes.of_str("version 1\nname short\nstep move x=0.5 y=64 z=0.5\nstep observe\n"),
@@ -1013,5 +1083,26 @@ test "diff-test reports a step one server never answered" {
         assert missing.field == "snapshot"
         assert missing.server_a == "present"
         assert missing.server_b == "missing"
+    }
+}
+
+test "connect refuses a duration too large to convert without overflow" {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Clock = std.sys.Clock.Live, ServerSession.Missing, ReplayLayers } {
+        // u64 seconds multiplied by 1000 and by 1_000_000 would trap in
+        // Blood's checked arithmetic; the command refuses it up front.
+        let args: std.Vec<str> = [
+            "connect", "--host", "999.1.1.1", "--duration-s", "18446744073709551615", "--json",
+        ]
+        let outcome = run(args)
+        assert outcome.code == EXIT_USAGE
+        let refusal = std.json.decode<Refusal>(outcome.text)?
+        assert refusal.command == "connect"
+        assert refusal.message.contains("--duration-s")
+        assert refusal.message.contains("31536000")
+        // A year is accepted (and then fails at the connection, not the flag).
+        let ok_year: std.Vec<str> = [
+            "connect", "--host", "999.1.1.1", "--duration-s", "31536000", "--json",
+        ]
+        assert run(ok_year).code == EXIT_FAILED
     }
 }

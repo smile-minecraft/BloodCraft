@@ -1,8 +1,25 @@
 namespace world
 
-/// The three vanilla dimensions, which differ only in their build height.
+/// The three vanilla dimensions, which differ only in their build height,
+/// plus a server-declared build range from the dimension type registry.
 @derive(Copy, Eq)
-pub enum Dimension { Overworld, Nether, End }
+pub enum Dimension {
+    Overworld
+    Nether
+    End
+    Custom { min_y: i64, height: u64 }
+}
+
+/// A custom dimension from registry limits, refusing impossible ranges.
+pub fn Dimension.from_limits(min_y: i64, height: u64) -> Option<Dimension> {
+    if height == 0u64 || height > 4096u64 || height % 16u64 != 0u64 {
+        return Option.None
+    }
+    if min_y < -2048i64 || min_y > 2048i64 {
+        return Option.None
+    }
+    Option.Some(Dimension.Custom { min_y: min_y, height: height })
+}
 
 /// Lowest block y that exists in the dimension.
 pub fn Dimension.min_y(d: Dimension) -> i64 {
@@ -10,6 +27,7 @@ pub fn Dimension.min_y(d: Dimension) -> i64 {
         .Overworld => -64i64,
         .Nether => 0i64,
         .End => 0i64,
+        .Custom { min_y, .. } => min_y,
     }
 }
 
@@ -19,6 +37,7 @@ pub fn Dimension.max_y(d: Dimension) -> i64 {
         .Overworld => 319i64,
         .Nether => 255i64,
         .End => 255i64,
+        .Custom { min_y, height } => min_y + height.to_i64() - 1i64,
     }
 }
 

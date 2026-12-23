@@ -1,0 +1,383 @@
+namespace mc_core
+
+/// The world state a play session fills from protocol events: one column per
+/// loaded chunk position, keyed by (chunk x, chunk z). Queries read this
+/// state after the session ends or from the hook as updates arrive.
+pub struct WorldSession {
+    dimension: world.Dimension,
+    dimension_name: str,
+    registry: Map<u32, world.Dimension>,
+    columns: Map<u64, world.Column>,
+}
+
+pub fn WorldSession.new() -> WorldSession {
+    WorldSession {
+        dimension: world.Dimension.Overworld,
+        dimension_name: "minecraft:overworld",
+        registry: Map.new<u32, world.Dimension>(),
+        columns: Map.new<u64, world.Column>(),
+    }
+}
+
+/// The dimension the last login/respawn selected.
+pub fn WorldSession.dimension(s: WorldSession) -> world.Dimension {
+    s.dimension
+}
+
+/// The dimension name the last login/respawn named.
+pub fn WorldSession.dimension_name(s: WorldSession) -> str {
+    s.dimension_name.clone()
+}
+
+/// How many columns are currently stored.
+pub fn WorldSession.loaded_chunks(s: WorldSession) -> u64 {
+    s.columns.len()
+}
+
+/// Cap on the columns one session keeps. A vanilla server sends at most
+/// (2 * view distance + 1)^2 columns for a view distance of 32, which is 4225;
+/// 8192 leaves room for a respawn on top of a full view while still bounding a
+/// server that streams columns without end.
+pub const MAX_COLUMNS: u64 = 8192u64
+
+/// True when a chunk coordinate fits the `ChunkCoord` refinement (a world
+/// coordinate inside the vanilla border divided by 16). Wire values arrive as
+/// raw i32 and must be tested before they reach a refinement, which traps.
+fn chunk_coord_fits(v: i32) -> bool {
+    let wide = std.i32.to_i64(v)
+    wide >= -1875000i64 && wide <= 1875000i64
+}
+
+/// True when a new column may be added: there is room under `cap`, or the
+/// position is already held and is only being replaced.
+fn column_fits(len: u64, present: bool, cap: u64) -> bool {
+    present || len < cap
+}
+
+fn chunk_key(cx: i64, cz: i64) -> u64 {
+    (std.i32.to_u32(cx.to_i32()).to_u64() << 32u64) | std.i32.to_u32(cz.to_i32()).to_u64()
+}
+
+fn vanilla_dimension(name: str) -> world.Dimension {
+    if name == "minecraft:the_nether" {
+        world.Dimension.Nether
+    } else if name == "minecraft:the_end" {
+        world.Dimension.End
+    } else {
+        world.Dimension.Overworld
+    }
+}
+
+fn choose_dimension(s: WorldSession, id: u32, name: str) -> world.Dimension {
+    match s.registry.lookup(id) {
+        Option.Some(d) => d,
+        Option.None => vanilla_dimension(name),
+    }
+}
+
+fn select_dimension(mut s: WorldSession, id: u32, name: str) {
+    s.dimension = choose_dimension(s, id, name)
+    s.dimension_name = name.clone()
+    s.columns.clear()
+}
+
+fn inside_world(x: i64, z: i64) -> bool {
+    x >= -29999984i64 && x <= 29999984i64 && z >= -29999984i64 && z <= 29999984i64
+}
+
+/// A block change or multi block change inside the world border. `inside_world`
+/// is also what makes the `world_coord` refinements below safe: its limit is
+/// the same ±29999984 as `WorldCoord`. The block y comes from a 12-bit (block
+/// change) or 20-bit (multi block section × 16) wire field, both inside the
+/// ±29999984 `WorldCoord` bound without a separate check.
+fn set_block(mut s: WorldSession, x: i64, y: i64, z: i64, state: u32) {
+    if !inside_world(x, z) {
+        return
+    }
+    let key = chunk_key(world.chunk_of(x), world.chunk_of(z))
+    match s.columns.index_of_opt(key) {
+        Option.Some(i) => {
+            let wx = world.world_coord(x)
+            let wy = world.world_coord(y)
+            let wz = world.world_coord(z)
+            s.columns.with_value_mut(i, { |mut col| {
+                let _ = world.Column.set_block(mut col, wx, wy, wz, state)
+            }})
+        }
+        Option.None => ()
+    }
+}
+
+/// The chunk position a `map_chunk` carries is a raw i32, wider than the
+/// `ChunkCoord` refinement (±1875000). `apply_chunk` tests it with
+/// `chunk_coord_fits` before the refinement; the unload and multi block
+/// change paths never refine a chunk coordinate into a `ChunkCoord` (their
+/// block writes go through `inside_world`), so they cannot trap the same way.
+fn apply_chunk(mut s: WorldSession, chunk: mc_proto.PlayMapChunk) -> mc_proto.PlayApply {
+    // The chunk position is wire data: test it against the ChunkCoord range
+    // before it reaches the refinement, which traps on an out-of-range value.
+    if !chunk_coord_fits(chunk.x) || !chunk_coord_fits(chunk.z) {
+        return mc_proto.PlayApply.BadChunk
+    }
+    let decoded: Result<Vec<world.Section>, world.ChunkDataError> = try {
+        Result.Ok { value: world.decode_chunk_data(chunk.chunk_data.view_of(), s.dimension)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match decoded {
+        Result.Ok { value: sections } => {
+            let cx = world.chunk_coord(std.i32.to_i64(chunk.x))
+            let cz = world.chunk_coord(std.i32.to_i64(chunk.z))
+            let key = chunk_key(std.i32.to_i64(chunk.x), std.i32.to_i64(chunk.z))
+            // A replacement of a column already held costs no new slot, so the
+            // cap only turns away a genuinely new position.
+            let present = s.columns.index_of_opt(key) != Option.None
+            if !column_fits(s.columns.len(), present, MAX_COLUMNS) {
+                return mc_proto.PlayApply.BadChunk
+            }
+            let column = world.Column.from_sections(s.dimension, cx, cz, move sections)
+            s.columns.insert(key, move column)
+            mc_proto.PlayApply.Ok
+        }
+        Result.Err { .. } => mc_proto.PlayApply.BadChunk,
+    }
+}
+
+/// Applies one decoded play event to the world. A chunk blob that does not
+/// decode cleanly returns `BadChunk` so the session stops with ChunkDecode.
+pub fn WorldSession.apply_event(mut s: WorldSession, event: mc_proto.PlayEvent) -> mc_proto.PlayApply {
+    match event {
+        mc_proto.PlayEvent.DimensionType { id, name, min_y, height } => {
+            match world.Dimension.from_limits(min_y, std.i64.to_u64(height)) {
+                Option.Some(d) => s.registry.insert(id, d),
+                Option.None => ()
+            }
+            mc_proto.PlayApply.Ok
+        }
+        mc_proto.PlayEvent.Login { dimension, name } => {
+            select_dimension(mut s, dimension, name)
+            mc_proto.PlayApply.Ok
+        }
+        mc_proto.PlayEvent.Respawn { dimension, name } => {
+            select_dimension(mut s, dimension, name)
+            mc_proto.PlayApply.Ok
+        }
+        mc_proto.PlayEvent.Chunk(chunk) => apply_chunk(mut s, chunk)
+        mc_proto.PlayEvent.UnloadChunk(unload) => {
+            let key = chunk_key(std.i32.to_i64(unload.x), std.i32.to_i64(unload.z))
+            let _ = s.columns.remove(key)
+            mc_proto.PlayApply.Ok
+        }
+        mc_proto.PlayEvent.BlockChange(change) => {
+            set_block(mut s, std.i32.to_i64(change.location.x), std.i32.to_i64(change.location.y), std.i32.to_i64(change.location.z), change.kind)
+            mc_proto.PlayApply.Ok
+        }
+        mc_proto.PlayEvent.MultiBlockChange(change) => {
+            let base_x = std.i32.to_i64(change.chunk.x) * 16i64
+            let base_y = std.i32.to_i64(change.chunk.y) * 16i64
+            let base_z = std.i32.to_i64(change.chunk.z) * 16i64
+            // A record packs the state id above the low 12 bits, which hold the
+            // section-local position as three nibbles: x in bits 8..11, z in
+            // bits 4..7 and y in bits 0..3 (`stateId << 12 | x << 8 | z << 4 | y`).
+            for record in change.records {
+                let pos = (record & 4095u32).to_u64()
+                let state = record >> 12u32
+                let lx = ((pos >> 8u64) & 15u64).to_i64()
+                let lz = ((pos >> 4u64) & 15u64).to_i64()
+                let ly = (pos & 15u64).to_i64()
+                set_block(mut s, base_x + lx, base_y + ly, base_z + lz, state)
+            }
+            mc_proto.PlayApply.Ok
+        }
+    }
+}
+
+/// The block state at a world coordinate, or None when the coordinate's
+/// chunk is not loaded or outside the world/build range.
+pub fn WorldSession.block_at(s: WorldSession, x: i64, y: i64, z: i64) -> Option<u32> {
+    if !inside_world(x, z) || !world.Dimension.contains_y(s.dimension, y) {
+        return Option.None
+    }
+    let key = chunk_key(world.chunk_of(x), world.chunk_of(z))
+    match s.columns.get_view(key) {
+        Option.Some(column) => {
+            let wx = world.world_coord(x)
+            let wy = world.world_coord(y)
+            let wz = world.world_coord(z)
+            world.Column.block_at(column, wx, wy, wz)
+        }
+        Option.None => Option.None,
+    }
+}
+/// Why an offline connection ended without a session report. The variants
+/// mirror the protocol session errors so the CLI can print a reason without
+/// depending on the protocol package.
+@derive(Copy, Eq)
+pub enum ConnectFailure {
+    BadHost
+    ConnectFailed
+    Transport
+    Protocol
+    /// The server sent a chunk column that did not decode exactly.
+    ChunkDecode
+    IllegalTransition
+    HeartbeatTimeout
+    ConnectionClosed
+    Disconnected
+    EncryptionUnsupported
+    Cancelled
+    /// The connection ended during login or configuration, so no world was
+    /// ever read. Reporting this as success would hide a handshake problem.
+    NoSession
+}
+
+/// A stable word for each failure, for the CLI's JSON and text output.
+pub fn ConnectFailure.label(f: ConnectFailure) -> str {
+    match f {
+        .BadHost => "bad_host",
+        .ConnectFailed => "connect_failed",
+        .Transport => "transport",
+        .Protocol => "protocol",
+        .ChunkDecode => "chunk_decode",
+        .IllegalTransition => "illegal_transition",
+        .HeartbeatTimeout => "heartbeat_timeout",
+        .ConnectionClosed => "connection_closed",
+        .Disconnected => "disconnected",
+        .EncryptionUnsupported => "encryption_unsupported",
+        .Cancelled => "cancelled",
+        .NoSession => "not_in_play",
+    }
+}
+
+fn from_session_error(e: mc_proto.SessionError) -> ConnectFailure {
+    match e {
+        .BadHost => ConnectFailure.BadHost,
+        .ConnectFailed => ConnectFailure.ConnectFailed,
+        .Transport => ConnectFailure.Transport,
+        .Protocol => ConnectFailure.Protocol,
+        .ChunkDecode => ConnectFailure.ChunkDecode,
+        .IllegalTransition => ConnectFailure.IllegalTransition,
+        .HeartbeatTimeout => ConnectFailure.HeartbeatTimeout,
+        .ConnectionClosed => ConnectFailure.ConnectionClosed,
+        .Disconnected => ConnectFailure.Disconnected,
+        .EncryptionUnsupported => ConnectFailure.EncryptionUnsupported,
+        .Cancelled => ConnectFailure.Cancelled,
+    }
+}
+
+/// What a session leaves behind: the world it filled and the counters the CLI
+/// reports.
+pub struct SessionOutcome {
+    pub world: WorldSession
+    pub dimension: str
+    pub loaded_chunks: u64
+    pub frames_sent: u64
+    pub frames_received: u64
+    pub keep_alives_answered: u64
+    pub teleports_confirmed: u64
+    pub chunk_batches_answered: u64
+}
+
+/// How long the session waits for the server before it gives up: matches the
+/// protocol session's own keep-alive budget.
+pub const HEARTBEAT_NS: u64 = 30_000_000_000u64
+
+fn summarize(move world: WorldSession, report: mc_proto.SessionReport) -> SessionOutcome {
+    let dimension = WorldSession.dimension_name(world)
+    let loaded = WorldSession.loaded_chunks(world)
+    SessionOutcome {
+        world: world,
+        dimension: dimension,
+        loaded_chunks: loaded,
+        frames_sent: report.frames_sent,
+        frames_received: report.frames_received,
+        keep_alives_answered: report.keep_alives_answered,
+        teleports_confirmed: report.teleports_confirmed,
+        chunk_batches_answered: report.chunk_batches_answered,
+    }
+}
+
+/// One year in milliseconds: the longest run `session_deadline` will honour.
+/// A caller handing in a larger duration is saturated to this instead of
+/// overflowing the millisecond to nanosecond multiply.
+pub const MAX_DURATION_MS: u64 = 31_536_000_000u64
+
+/// The absolute deadline a `duration_ms` run ends at, or None when the run is
+/// unbounded. Zero means "until the server closes the link": a deadline of
+/// `now + 0` would instead end the very first loop iteration with an empty
+/// report and let the caller print a success for a connection that never read
+/// a frame.
+pub fn session_deadline(duration_ms: u64, now: u64) -> Option<u64> {
+    if duration_ms == 0u64 {
+        return Option.None
+    }
+    let bounded = if duration_ms > MAX_DURATION_MS { MAX_DURATION_MS } else { duration_ms }
+    Option.Some(now + bounded * 1_000_000u64)
+}
+
+/// True once the session really got into the play phase. A run that never left
+/// login or configuration has no world to report, so the caller must not treat
+/// it as a success just because no error surfaced.
+fn reached_play(report: mc_proto.SessionReport) -> bool {
+    report.final_phase == mc_proto.Phase.Play
+}
+
+/// Drives one offline session over an already connected link and fills the
+/// world from every play event the session hands over. The link is closed by
+/// the session; a chunk that does not decode stops the run with ChunkDecode.
+pub fn run_on_link(
+    link: mc_proto.WireLink, host: str, port: u16, user: str,
+    heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>
+) -> SessionOutcome needs { mc_proto.Wire, std.tasks.Tasks, std.sys.Clock } fails { ConnectFailure } {
+    let world = WorldSession.new()
+    let answer: Result<mc_proto.SessionReport, ConnectFailure> = try {
+        let report = mc_proto.run_session_with_hook(
+            link, host, port, user, heartbeat_ns, deadline, max_frames,
+            { |event| WorldSession.apply_event(mut world, event) }
+        )?
+        Result.Ok { value: report }
+    } catch {
+        e => Result.Err { error: from_session_error(e) }
+    }
+    match answer {
+        Result.Ok { value: report } => {
+            if !reached_play(report) {
+                fail ConnectFailure.NoSession
+            }
+            summarize(move world, report)
+        },
+        Result.Err { error } => fail error,
+    }
+}
+
+/// Opens an offline-mode connection and fills the world from what the server
+/// sends until `duration_ms` runs out, or until the server goes away when it is
+/// zero. The socket and the host it needs stay inside this layer, so the
+/// command table reaches a server without naming the protocol package.
+pub fn connect_offline(host: str, port: u16, user: str, duration_ms: u64) -> SessionOutcome
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { ConnectFailure } {
+    provide { mc_proto.Wire = mc_proto.Wire.Tcp } {
+        let world = WorldSession.new()
+        let answer: Result<mc_proto.SessionReport, ConnectFailure> = try {
+            // A zero duration means "no bound": the session then runs until the
+            // server closes the link, which is what an unbounded deadline says.
+            let deadline = session_deadline(duration_ms, std.sys.Clock.now())
+            let report = mc_proto.run_offline_with(
+                host, port, user, HEARTBEAT_NS, deadline, Option.None,
+                { |event| WorldSession.apply_event(mut world, event) }
+            )?
+            Result.Ok { value: report }
+        } catch {
+            e => Result.Err { error: from_session_error(e) }
+        }
+        match answer {
+            Result.Ok { value: report } => {
+                if !reached_play(report) {
+                    fail ConnectFailure.NoSession
+                }
+                summarize(move world, report)
+            },
+            Result.Err { error } => fail error,
+        }
+    }
+}

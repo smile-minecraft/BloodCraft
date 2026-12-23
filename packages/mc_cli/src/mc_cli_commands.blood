@@ -67,7 +67,7 @@ fn refuse(command: str, message: str, json: bool) -> Outcome {
 /// The text `mcbot --help` prints, and what a bare `mcbot` prints instead of
 /// guessing.
 pub fn usage_text() -> str {
-    "mcbot $VERSION -- Minecraft bot CLI\n\nUsage:\n  mcbot <command> [flags]\n  mcbot --version\n  mcbot --self-check\n  mcbot --shm-roundtrip <token>\n\nCommands:\n  connect         --host H [--port P] [--user U] [--auth offline|microsoft] [--shm] [--json]\n  daemon          [--socket PATH] [--max-bots N] [--render-plugin NAME] [--json]\n  mcp             [--transport stdio|sse] [--port P] [--json]\n  record          --out PATH [--ticks N] [--seed S] [--json]\n  replay          --trace PATH [--verify-hash] [--json]\n  diff-test       --server-a HOST --server-b HOST --scenario NAME [--json]\n  render-selftest --out PATH [--json]\n\nExit codes:\n  0 ok\n  1 the operation failed\n  2 the arguments were refused\n  3 the backend is not implemented yet\n"
+    "mcbot $VERSION -- Minecraft bot CLI\n\nUsage:\n  mcbot <command> [flags]\n  mcbot --version\n  mcbot --self-check\n  mcbot --shm-roundtrip <token>\n\nCommands:\n  connect         --host H [--port P] [--user U] [--auth offline|microsoft] [--duration-s N] [--query x,y,z] [--shm] [--json]\n  daemon          [--socket PATH] [--max-bots N] [--render-plugin NAME] [--json]\n  mcp             [--transport stdio|sse] [--port P] [--json]\n  record          --out PATH [--ticks N] [--seed S] [--json]\n  replay          --trace PATH [--verify-hash] [--json]\n  diff-test       --server-a HOST --server-b HOST --scenario NAME [--json]\n  render-selftest --out PATH [--json]\n\nExit codes:\n  0 ok\n  1 the operation failed\n  2 the arguments were refused\n  3 the backend is not implemented yet\n"
 }
 
 // ── connect ─────────────────────────────────────────────────────────────────
@@ -76,8 +76,32 @@ pub fn usage_text() -> str {
 /// the auth mode have the same kind of default, spelled where they are read.
 pub const DEFAULT_PORT: u16 = 25565u16
 
-/// What `connect` reports while no protocol session can be opened.
-pub const CONNECT_MISSING: str = "protocol session backend is not implemented"
+/// What `connect --auth microsoft` answers: online authentication needs a
+/// Microsoft device-code flow this build does not have yet.
+pub const CONNECT_MICROSOFT: str = "microsoft authentication is not implemented"
+
+/// One year in seconds: the largest `--duration-s` connect accepts, taken from
+/// the same year `mc_core.session_deadline` saturates at so the two bounds
+/// cannot drift apart.
+pub const MAX_CONNECT_DURATION_S: u64 = mc_core.MAX_DURATION_MS / 1000u64
+
+/// What `connect --shm` answers: the shared-memory observation channel is not
+/// wired into the connect command yet, so asking for it would promise a
+/// channel that is never created.
+pub const CONNECT_SHM_UNSUPPORTED: str = "--shm is not supported by connect: no shared-memory channel is created"
+
+/// One `--query x,y,z` answer: the coordinate as it was given, and the block
+/// state the loaded world holds for it (`loaded` is false when that chunk
+/// never arrived).
+@derive(std.Json)
+pub struct QueryAnswer {
+    pub query: str,
+    pub x: i64,
+    pub y: i64,
+    pub z: i64,
+    pub loaded: bool,
+    pub state: u32,
+}
 
 /// Flags of `mcbot connect`.
 @derive(cli.Command)
@@ -86,11 +110,14 @@ pub struct ConnectArgs {
     pub port: std.Option<u16>,
     pub user: std.Option<str>,
     pub auth: std.Option<str>,
+    pub duration_s: std.Option<u64>,
+    pub query: std.Vec<str>,
     pub shm: bool,
     pub json: bool,
 }
 
-/// Structured answer of `mcbot connect --json`.
+/// Structured answer of `mcbot connect --json`. `duration_s` is 0 when the
+/// connection was left unbounded: it then runs until the server closes it.
 @derive(std.Json)
 pub struct ConnectReport {
     pub ok: bool,
@@ -103,10 +130,24 @@ pub struct ConnectReport {
     pub user: str,
     pub auth: str,
     pub shm: bool,
+    pub duration_s: u64,
+    pub dimension: str,
+    pub loaded_chunks: u64,
+    pub frames_sent: u64,
+    pub frames_received: u64,
+    pub keep_alives_answered: u64,
+    pub teleports_confirmed: u64,
+    pub chunk_batches_answered: u64,
+    pub queries: std.Vec<QueryAnswer>,
 }
 
-/// `mcbot connect --host H [--port P] [--user U] [--auth offline|microsoft] [--shm] [--json]`
-pub fn run_connect(args: std.Vec<str>) -> Outcome {
+/// `mcbot connect --host H [--port P] [--user U] --auth offline [--duration-s N] [--query x,y,z] [--json]`
+///
+/// `H` is an IPv4 literal: the session layer resolves no names, so a host name
+/// comes back as a `bad_host` failure. `--duration-s` bounds the run in
+/// seconds; without it the connection stays open until the server closes it.
+pub fn run_connect(args: std.Vec<str>) -> Outcome
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let json = wants_flag(args, "--json")
     let outcome = try {
         let parsed: ConnectArgs = cli.parse(args)?
@@ -117,7 +158,91 @@ pub fn run_connect(args: std.Vec<str>) -> Outcome {
     outcome
 }
 
-fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome {
+/// Parses one `--query x,y,z` value; anything that is not three integers is
+/// refused rather than guessed at.
+fn parse_point(text: str) -> Option<(i64, i64, i64)> {
+    let parts = std.text.split(text, ",")
+    if parts.len() != 3u64 {
+        return Option.None
+    }
+    let x: Option<i64> = try {
+        Option.Some(std.num.parse_i64(std.text.trim(parts[0]))?)
+    } catch {
+        std.Malformed { .. } => { Option.None }
+        std.Overflow { .. } => { Option.None }
+    }
+    let y: Option<i64> = try {
+        Option.Some(std.num.parse_i64(std.text.trim(parts[1]))?)
+    } catch {
+        std.Malformed { .. } => { Option.None }
+        std.Overflow { .. } => { Option.None }
+    }
+    let z: Option<i64> = try {
+        Option.Some(std.num.parse_i64(std.text.trim(parts[2]))?)
+    } catch {
+        std.Malformed { .. } => { Option.None }
+        std.Overflow { .. } => { Option.None }
+    }
+    match (x, y, z) {
+        (Option.Some(px), Option.Some(py), Option.Some(pz)) => Option.Some((px, py, pz)),
+        _ => Option.None,
+    }
+}
+
+/// Turns each `--query` value into a coordinate, refusing the whole command
+/// line when one of them is malformed.
+fn connect_points(queries: std.Vec<str>, json: bool) -> Result<std.Vec<(i64, i64, i64)>, Outcome> {
+    let points = Vec.with_capacity<(i64, i64, i64)>(queries.len())
+    for raw in queries {
+        match parse_point(raw) {
+            Option.Some(point) => points.push(move point),
+            Option.None => return Result.Err { error: refuse("connect", "connect: --query must be x,y,z integers, got '$raw'", json) },
+        }
+    }
+    Result.Ok { value: points }
+}
+
+/// Reads the world for every requested coordinate and turns the answers into
+/// the report rows.
+fn answer_queries(
+    world: mc_core.WorldSession, queries: std.Vec<str>, points: std.Vec<(i64, i64, i64)>
+) -> std.Vec<QueryAnswer> {
+    let answers = Vec.with_capacity<QueryAnswer>(points.len())
+    let i = 0u64
+    for point in points {
+        let (x, y, z) = point
+        let (loaded, state) = match mc_core.WorldSession.block_at(world, x, y, z) {
+            Option.Some(found) => (true, found),
+            Option.None => (false, 0u32),
+        }
+        answers.push(move QueryAnswer {
+            query: queries[i].clone(),
+            x: x,
+            y: y,
+            z: z,
+            loaded: loaded,
+            state: state,
+        })
+        i = i + 1u64
+    }
+    answers
+}
+
+/// The text `connect` prints when a session came back with a world.
+fn connect_text(report: ConnectReport) -> str {
+    let text = "connect: ok host=${report.host} port=${report.port} user=${report.user} auth=${report.auth} dimension=${report.dimension} loaded_chunks=${report.loaded_chunks} frames_sent=${report.frames_sent} frames_received=${report.frames_received} keep_alive=${report.keep_alives_answered} teleport_confirm=${report.teleports_confirmed} chunk_batches=${report.chunk_batches_answered}\n"
+    for answer in report.queries {
+        if answer.loaded {
+            text.push("query ${answer.query} state=${answer.state}\n")
+        } else {
+            text.push("query ${answer.query} unloaded\n")
+        }
+    }
+    text
+}
+
+fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     if parsed.host == "" {
         return refuse("connect", "connect: --host must not be empty", json)
     }
@@ -133,25 +258,115 @@ fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome {
     if user == "" {
         return refuse("connect", "connect: --user must not be empty", json)
     }
-    if json {
-        let report = ConnectReport {
-            ok: false,
-            command: "connect",
-            status: STATUS_NOT_IMPLEMENTED,
-            exit_code: EXIT_NOT_IMPLEMENTED,
-            message: CONNECT_MISSING,
-            host: parsed.host,
-            port: port,
-            user: user,
-            auth: auth,
-            shm: parsed.shm,
+    let duration_s = parsed.duration_s.unwrap_or(0u64)
+    if duration_s > MAX_CONNECT_DURATION_S {
+        return refuse("connect", "connect: --duration-s must be at most ${MAX_CONNECT_DURATION_S} seconds", json)
+    }
+    if parsed.shm {
+        return refuse("connect", "connect: $CONNECT_SHM_UNSUPPORTED", json)
+    }
+    let points = match connect_points(parsed.query.clone(), json) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return error,
+    }
+    if auth == "microsoft" {
+        if json {
+            let report = ConnectReport {
+                ok: false,
+                command: "connect",
+                status: STATUS_NOT_IMPLEMENTED,
+                exit_code: EXIT_NOT_IMPLEMENTED,
+                message: CONNECT_MICROSOFT,
+                host: parsed.host,
+                port: port,
+                user: user,
+                auth: auth,
+                shm: parsed.shm,
+                duration_s: duration_s,
+                dimension: "",
+                loaded_chunks: 0u64,
+                frames_sent: 0u64,
+                frames_received: 0u64,
+                keep_alives_answered: 0u64,
+                teleports_confirmed: 0u64,
+                chunk_batches_answered: 0u64,
+                queries: Vec.new<QueryAnswer>(),
+            }
+            let text = std.json.encode(report)
+            return Outcome { code: EXIT_NOT_IMPLEMENTED, text: "${text}\n" }
         }
-        let text = std.json.encode(report)
-        Outcome { code: EXIT_NOT_IMPLEMENTED, text: "${text}\n" }
-    } else {
-        Outcome {
+        return Outcome {
             code: EXIT_NOT_IMPLEMENTED,
-            text: "connect: $CONNECT_MISSING host=${parsed.host} port=$port user=$user auth=$auth shm=${parsed.shm}\n",
+            text: "connect: $CONNECT_MICROSOFT host=${parsed.host} port=$port user=$user auth=$auth shm=${parsed.shm}\n",
+        }
+    }
+    let answer: Result<mc_core.SessionOutcome, mc_core.ConnectFailure> = try {
+        Result.Ok { value: mc_core.connect_offline(parsed.host.clone(), port, user.clone(), duration_s * 1000u64)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match answer {
+        Result.Ok { value: outcome } => {
+            let answers = answer_queries(outcome.world, parsed.query.clone(), points)
+            let report = ConnectReport {
+                ok: true,
+                command: "connect",
+                status: STATUS_OK,
+                exit_code: EXIT_OK,
+                message: "",
+                host: parsed.host,
+                port: port,
+                user: user,
+                auth: auth,
+                shm: parsed.shm,
+                duration_s: duration_s,
+                dimension: outcome.dimension,
+                loaded_chunks: outcome.loaded_chunks,
+                frames_sent: outcome.frames_sent,
+                frames_received: outcome.frames_received,
+                keep_alives_answered: outcome.keep_alives_answered,
+                teleports_confirmed: outcome.teleports_confirmed,
+                chunk_batches_answered: outcome.chunk_batches_answered,
+                queries: answers,
+            }
+            if json {
+                let text = std.json.encode(report)
+                Outcome { code: EXIT_OK, text: "${text}\n" }
+            } else {
+                Outcome { code: EXIT_OK, text: connect_text(report) }
+            }
+        }
+        Result.Err { error } => {
+            let reason = mc_core.ConnectFailure.label(error)
+            if json {
+                let report = ConnectReport {
+                    ok: false,
+                    command: "connect",
+                    status: STATUS_FAILED,
+                    exit_code: EXIT_FAILED,
+                    message: reason,
+                    host: parsed.host,
+                    port: port,
+                    user: user,
+                    auth: auth,
+                    shm: parsed.shm,
+                    duration_s: duration_s,
+                    dimension: "",
+                    loaded_chunks: 0u64,
+                    frames_sent: 0u64,
+                    frames_received: 0u64,
+                    keep_alives_answered: 0u64,
+                    teleports_confirmed: 0u64,
+                    chunk_batches_answered: 0u64,
+                    queries: Vec.new<QueryAnswer>(),
+                }
+                let text = std.json.encode(report)
+                return Outcome { code: EXIT_FAILED, text: "${text}\n" }
+            }
+            Outcome {
+                code: EXIT_FAILED,
+                text: "connect: failed host=${parsed.host} port=$port user=$user auth=$auth reason=$reason\n",
+            }
         }
     }
 }
@@ -975,8 +1190,8 @@ fn render_selftest_answer(
 /// lets the tests drive every command.
 pub fn run(args: std.Vec<str>) -> Outcome
     needs {
-        std.sys.Fs, mc_render.World, mc_render.Entities, ServerSession,
-        runtime.Clock, runtime.Network, runtime.StateSink, std.tasks.Tasks,
+        std.sys.Fs, std.sys.Net, std.sys.Clock, mc_render.World, mc_render.Entities,
+        ServerSession, runtime.Clock, runtime.Network, runtime.StateSink, std.tasks.Tasks,
     } {
     let command = if args.len() > 0u64 { args[0] } else { "" }
     if command == "--help" || command == "-h" || command == "help" {

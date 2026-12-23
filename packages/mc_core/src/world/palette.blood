@@ -25,6 +25,11 @@ pub fn Palette.bits(p: Palette) -> u8 {
     }
 }
 
+/// Bits per block an indirect palette of `len` entries needs (4 up to 16, else 8).
+pub fn Palette.bits_for_len(len: u64) -> u8 {
+    if len <= 16u64 { 4u8 } else { 8u8 }
+}
+
 /// The kind of a palette.
 pub fn Palette.kind(p: Palette) -> PaletteKind {
     match p {

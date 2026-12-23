@@ -1,0 +1,525 @@
+namespace mc_core
+
+/// Wraps one packet body in its length prefix.
+fn framed(body: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let _ = mc_proto.put_frame(mut out, body.view_of())
+    out
+}
+
+/// `login_success` for uuid 0 and the name "Player", no properties.
+fn login_success_frame() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes([25u8, 2u8, 160u8, 30u8, 56u8, 67u8, 229u8, 33u8, 57u8, 152u8, 149u8, 138u8, 244u8, 89u8, 128u8, 14u8, 77u8, 17u8, 6u8, 80u8, 108u8, 97u8, 121u8, 101u8, 114u8, 0u8])
+    out
+}
+
+/// `finish_configuration` with no body of its own.
+fn finish_configuration_frame() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes([1u8, 3u8])
+    out
+}
+
+/// `play` login for one dimension name.
+fn play_login_frame(name: str) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_LOGIN_ID))
+    let names = Vec.new<str>()
+    names.push(name.clone())
+    let written: Result<u64, mc_proto.PlayError> = try {
+        Result.Ok { value: mc_proto.put_play_login(mut body, mc_proto.PlayLogin {
+            entity_id: 1i32,
+            is_hardcore: false,
+            world_names: names,
+            max_players: 20u32,
+            view_distance: 10u32,
+            simulation_distance: 10u32,
+            reduced_debug_info: false,
+            enable_respawn_screen: true,
+            do_limited_crafting: false,
+            world_state: mc_proto.PlaySpawnInfo {
+                dimension: 0u32,
+                name: name.clone(),
+                hashed_seed: 0i64,
+                gamemode: mc_proto.PlayGamemode.Survival,
+                previous_gamemode: 255u8,
+                is_debug: false,
+                is_flat: false,
+                death: Option.None,
+                portal_cooldown: 0u32,
+                sea_level: 63u32,
+            },
+            enforces_secure_chat: false,
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match written {
+        Result.Ok { .. } => framed(body),
+        Result.Err { .. } => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+/// `map_chunk` carrying `data` for chunk (cx, cz), no heightmaps or light.
+fn map_chunk_frame(cx: i32, cz: i32, move data: Vec<u8>) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_MAP_CHUNK_ID))
+    let written: Result<u64, mc_proto.PlayError> = try {
+        Result.Ok { value: mc_proto.put_play_map_chunk(mut body, mc_proto.PlayMapChunk {
+            x: cx,
+            z: cz,
+            heightmaps: Vec.new<mc_proto.PlayHeightmap>(),
+            chunk_data: data,
+            block_entities: Vec.new<mc_proto.PlayBlockEntity>(),
+            sky_light_mask: Vec.new<i64>(),
+            block_light_mask: Vec.new<i64>(),
+            empty_sky_light_mask: Vec.new<i64>(),
+            empty_block_light_mask: Vec.new<i64>(),
+            sky_light: Vec.new<Vec<u8>>(),
+            block_light: Vec.new<Vec<u8>>(),
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match written {
+        Result.Ok { .. } => framed(body),
+        Result.Err { .. } => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+/// `block_change` at one world coordinate.
+fn block_change_frame(x: i32, y: i32, z: i32, state: u32) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_BLOCK_CHANGE_ID))
+    let written: Result<u64, mc_proto.PlayError> = try {
+        Result.Ok { value: mc_proto.put_play_block_change(mut body, mc_proto.PlayBlockChange {
+            location: mc_proto.PlayBlockPos { x: x, y: y, z: z },
+            kind: state,
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match written {
+        Result.Ok { .. } => framed(body),
+        Result.Err { .. } => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+/// `unload_chunk` for one chunk position.
+fn unload_chunk_frame(cx: i32, cz: i32) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_UNLOAD_CHUNK_ID))
+    let _ = mc_proto.put_play_unload_chunk(mut body, mc_proto.PlayUnloadChunk { x: cx, z: cz })
+    framed(body)
+}
+
+/// `chunk_batch_finished` announcing a batch of `size` chunks.
+fn chunk_batch_finished_frame(size: u32) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_CHUNK_BATCH_FINISHED_ID))
+    let _ = mc_proto.put_var_u32(mut body, size)
+    framed(body)
+}
+
+/// Appends one big-endian u64 word.
+fn push_word(mut out: Vec<u8>, value: u64) {
+    let shift = 56i64
+    while shift >= 0i64 {
+        out.push(((value >> std.i64.to_u64(shift)) & 255u64).to_u8())
+        shift = shift - 8i64
+    }
+}
+
+/// A section of air: counts 0/0, one value container holding state 0, one
+/// value biome container.
+fn push_air_section(mut out: Vec<u8>) {
+    out.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+}
+
+/// The one interesting section of the test column: palette {3, 9} at 4 bits,
+/// with local (15, 15, 15) in slot 1 so the block sits at world (-1, 31, -17)
+/// inside chunk (-1, -2).
+fn push_corner_section(mut out: Vec<u8>) {
+    out.push_bytes([0u8, 1u8, 0u8, 0u8, 4u8, 2u8, 3u8, 9u8])
+    let word = 0u64
+    while word < 256u64 {
+        if word == 255u64 {
+            push_word(mut out, 1u64 << 60u64)
+        } else {
+            push_word(mut out, 0u64)
+        }
+        word = word + 1u64
+    }
+    out.push_bytes([0u8, 0u8])
+}
+
+/// A 16-section Nether column: air everywhere, the corner section at index 1.
+fn nether_column() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    push_air_section(mut out)
+    push_corner_section(mut out)
+    for _ in 0..14u64 {
+        push_air_section(mut out)
+    }
+    out
+}
+
+/// One play frame of the fake server.
+fn server_send(server: mc_proto.WireLink, frame: Vec<u8>) needs { mc_proto.Wire } {
+    match mc_proto.Wire.send(server, frame) {
+        mc_proto.WireSend.Sent => (),
+        _ => assert false,
+    }
+}
+
+/// An empty outcome used only to satisfy the type of an unreachable branch.
+fn run_placeholder() -> SessionOutcome {
+    SessionOutcome {
+        world: WorldSession.new(),
+        dimension: "",
+        loaded_chunks: 0u64,
+        frames_sent: 0u64,
+        frames_received: 0u64,
+        keep_alives_answered: 0u64,
+        teleports_confirmed: 0u64,
+        chunk_batches_answered: 0u64,
+    }
+}
+
+test "an offline session decodes a nether column and applies block updates" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        server_send(server, login_success_frame())
+        server_send(server, finish_configuration_frame())
+        server_send(server, play_login_frame("minecraft:the_nether"))
+        server_send(server, map_chunk_frame(-1i32, -2i32, nether_column()))
+        // One block change at world (-1, 5, -17).
+        server_send(server, block_change_frame(-1i32, 5i32, -17i32, 42u32))
+        // One multi block change in section 1 of the same chunk. Section 1
+        // spans y 16..31 of the column, so local (2, 5, 7) of that section is
+        // world (-16 + 2, 16 + 5, -32 + 7) = (-14, 21, -25). The three local
+        // coordinates differ on purpose: a record read as x/y swapped lands on
+        // a different block.
+        let body = Vec.new<u8>()
+        let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_MULTI_BLOCK_CHANGE_ID))
+        let records = Vec.new<u32>()
+        // stateId << 12 | x << 8 | z << 4 | y
+        records.push((77u32 << 12u32) | (2u32 << 8u32) | (7u32 << 4u32) | 5u32)
+        let written: Result<u64, mc_proto.PlayError> = try {
+            Result.Ok { value: mc_proto.put_play_multi_block_change(mut body, mc_proto.PlayMultiBlockChange {
+                chunk: mc_proto.PlayMultiBlockChunk { x: -1i32, y: 1i32, z: -2i32 },
+                records: records,
+            })? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        match written {
+            Result.Ok { .. } => server_send(server, framed(body)),
+            Result.Err { .. } => assert false,
+        }
+        server_send(server, chunk_batch_finished_frame(1u32))
+        let ran: Result<SessionOutcome, ConnectFailure> = try {
+            Result.Ok { value: run_on_link(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(7u64))? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        let outcome = match ran {
+            Result.Ok { value } => value,
+            Result.Err { .. } => {
+                assert false
+                run_placeholder()
+            },
+        }
+        assert outcome.dimension == "minecraft:the_nether"
+        assert outcome.loaded_chunks == 1u64
+        assert outcome.chunk_batches_answered == 1u64
+        let world = outcome.world
+        // The corner section: slot 1 is state 9, slot 0 is state 3.
+        match WorldSession.block_at(world, -1i64, 31i64, -17i64) {
+            Option.Some(state) => assert state == 9u32,
+            Option.None => assert false,
+        }
+        match WorldSession.block_at(world, -16i64, 31i64, -32i64) {
+            Option.Some(state) => assert state == 3u32,
+            Option.None => assert false,
+        }
+        // The single block change and the multi block change.
+        match WorldSession.block_at(world, -1i64, 5i64, -17i64) {
+            Option.Some(state) => assert state == 42u32,
+            Option.None => assert false,
+        }
+        match WorldSession.block_at(world, -14i64, 21i64, -25i64) {
+            Option.Some(state) => assert state == 77u32,
+            Option.None => assert false,
+        }
+        // The coordinates the same record would name if x and y were read in
+        // each other's nibble: local (5, 2, 7), world (-11, 18, -25). That
+        // block stays the section's own fill state, 3.
+        match WorldSession.block_at(world, -11i64, 18i64, -25i64) {
+            Option.Some(state) => assert state == 3u32,
+            Option.None => assert false,
+        }
+        // Above the Nether build height, and a chunk nobody sent.
+        match WorldSession.block_at(world, -1i64, 256i64, -17i64) {
+            Option.Some(_) => assert false,
+            Option.None => (),
+        }
+        match WorldSession.block_at(world, 0i64, 64i64, 0i64) {
+            Option.Some(_) => assert false,
+            Option.None => (),
+        }
+    }
+}
+
+test "an unloaded chunk leaves the world again" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        server_send(server, login_success_frame())
+        server_send(server, finish_configuration_frame())
+        server_send(server, play_login_frame("minecraft:the_nether"))
+        server_send(server, map_chunk_frame(-1i32, -2i32, nether_column()))
+        server_send(server, unload_chunk_frame(-1i32, -2i32))
+        let ran: Result<SessionOutcome, ConnectFailure> = try {
+            Result.Ok { value: run_on_link(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(5u64))? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        let outcome = match ran {
+            Result.Ok { value } => value,
+            Result.Err { .. } => {
+                assert false
+                run_placeholder()
+            },
+        }
+        assert outcome.loaded_chunks == 0u64
+        match WorldSession.block_at(outcome.world, -1i64, 31i64, -17i64) {
+            Option.Some(_) => assert false,
+            Option.None => (),
+        }
+    }
+}
+
+test "a chunk blob that does not decode stops the session as ChunkDecode" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        server_send(server, login_success_frame())
+        server_send(server, finish_configuration_frame())
+        server_send(server, play_login_frame("minecraft:the_nether"))
+        // One byte short of a whole column.
+        let short = nether_column()
+        server_send(server, map_chunk_frame(0i32, 0i32, short.slice(0u64, short.len() - 1u64)))
+        let ran: Result<SessionOutcome, ConnectFailure> = try {
+            Result.Ok { value: run_on_link(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(4u64))? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        match ran {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == ConnectFailure.ChunkDecode,
+        }
+    }
+}
+
+test "a zero duration leaves the session deadline unbounded" {
+    // Zero means "run until the server closes the link". A deadline of
+    // `now + 0` would end the first loop iteration with an empty report, which
+    // is exactly how an unbounded run used to come back as a success.
+    match session_deadline(0u64, 1_000u64) {
+        Option.Some(_) => assert false,
+        Option.None => (),
+    }
+    // Any non-zero duration is an absolute reading in nanoseconds, so a
+    // duration in milliseconds is a million nanoseconds per unit.
+    match session_deadline(5u64, 1_000u64) {
+        Option.Some(at) => assert at == 1_000u64 + 5_000_000u64,
+        Option.None => assert false,
+    }
+    match session_deadline(1u64, 0u64) {
+        Option.Some(at) => assert at == 1_000_000u64,
+        Option.None => assert false,
+    }
+    // A duration far past a year is saturated, not multiplied into overflow.
+    match session_deadline(18_446_744_073_709_551_615u64, 0u64) {
+        Option.Some(at) => assert at == MAX_DURATION_MS * 1_000_000u64,
+        Option.None => assert false,
+    }
+    // The largest duration the CLI accepts still maps to an exact deadline.
+    match session_deadline(MAX_DURATION_MS, 0u64) {
+        Option.Some(at) => assert at == MAX_DURATION_MS * 1_000_000u64,
+        Option.None => assert false,
+    }
+}
+
+test "the column cap only turns away a position that is not already held" {
+    // Room under the cap: a new position is accepted.
+    assert column_fits(0u64, false, 8192u64)
+    assert column_fits(8191u64, false, 8192u64)
+    // At the cap: a new position is refused, a replacement still fits.
+    assert !column_fits(8192u64, false, 8192u64)
+    assert column_fits(8192u64, true, 8192u64)
+}
+
+test "a chunk position outside the ChunkCoord range is refused instead of trapping" {
+    // The refinement traps on |v| > 1_875_000, so the wire value has to be
+    // tested first. Both edges are inside, one past each edge is not.
+    assert chunk_coord_fits(0i32)
+    assert chunk_coord_fits(1875000i32)
+    assert chunk_coord_fits(-1875000i32)
+    assert !chunk_coord_fits(1875001i32)
+    assert !chunk_coord_fits(-1875001i32)
+    assert !chunk_coord_fits(2147483647i32)
+    assert !chunk_coord_fits(-2147483647i32)
+}
+
+test "a map chunk whose position is out of range stops the session as ChunkDecode" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        server_send(server, login_success_frame())
+        server_send(server, finish_configuration_frame())
+        server_send(server, play_login_frame("minecraft:the_nether"))
+        // A well formed column at a chunk x the ChunkCoord refinement cannot
+        // hold: the decoder must report BadChunk, not trap on the cast.
+        server_send(server, map_chunk_frame(2000000i32, 0i32, nether_column()))
+        let ran: Result<SessionOutcome, ConnectFailure> = try {
+            Result.Ok { value: run_on_link(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(4u64))? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        match ran {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == ConnectFailure.ChunkDecode,
+        }
+    }
+}
+
+test "a session that never reaches play is refused, not reported as a world" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // A server that answers the login handshake and then the client stops
+        // after that one frame: the session is still in Login, so no world
+        // exists and the run must fail with NoSession.
+        let (client, server, keep) = mc_proto.memory_pair()
+        server_send(server, login_success_frame())
+        let ran: Result<SessionOutcome, ConnectFailure> = try {
+            Result.Ok { value: run_on_link(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(1u64))? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        match ran {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == ConnectFailure.NoSession,
+        }
+    }
+}
+
+test "a session that reads no frame at all is refused" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // A zero-frame limit ends the loop before the first read: the report
+        // has zero frames and the session never left handshaking, so it must
+        // not come back as an outcome.
+        let (client, server, keep) = mc_proto.memory_pair()
+        let ran: Result<SessionOutcome, ConnectFailure> = try {
+            Result.Ok { value: run_on_link(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(0u64))? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        match ran {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == ConnectFailure.NoSession,
+        }
+    }
+}
+
+test "unload and multi block change positions outside ChunkCoord do not trap" {
+    // These two paths take a raw i32 chunk position but never refine it into a
+    // ChunkCoord; the block writes inside go through `inside_world`, so an
+    // out-of-range position is dropped instead of trapping.
+    let s = WorldSession.new()
+    let unload = mc_proto.PlayEvent.UnloadChunk(mc_proto.PlayUnloadChunk { x: 2147483647i32, z: 0i32 })
+    assert WorldSession.apply_event(mut s, unload) == mc_proto.PlayApply.Ok
+    let records = Vec.new<u32>()
+    records.push(1u32)
+    let multi = mc_proto.PlayEvent.MultiBlockChange(mc_proto.PlayMultiBlockChange {
+        chunk: mc_proto.PlayMultiBlockChunk { x: -1875001i32, y: 0i32, z: 0i32 },
+        records: records,
+    })
+    assert WorldSession.apply_event(mut s, multi) == mc_proto.PlayApply.Ok
+    // A block change outside the world border is ignored the same way.
+    let change = mc_proto.PlayEvent.BlockChange(mc_proto.PlayBlockChange {
+        location: mc_proto.PlayBlockPos { x: 29999999i32, y: 64i32, z: 0i32 },
+        kind: 1u32,
+    })
+    assert WorldSession.apply_event(mut s, change) == mc_proto.PlayApply.Ok
+}
+
+/// One `Chunk` play event carrying `data` at chunk (cx, 0).
+fn chunk_event(cx: i32, move data: Vec<u8>) -> mc_proto.PlayEvent {
+    mc_proto.PlayEvent.Chunk(mc_proto.PlayMapChunk {
+        x: cx,
+        z: 0i32,
+        heightmaps: Vec.new<mc_proto.PlayHeightmap>(),
+        chunk_data: data,
+        block_entities: Vec.new<mc_proto.PlayBlockEntity>(),
+        sky_light_mask: Vec.new<i64>(),
+        block_light_mask: Vec.new<i64>(),
+        empty_sky_light_mask: Vec.new<i64>(),
+        empty_block_light_mask: Vec.new<i64>(),
+        sky_light: Vec.new<Vec<u8>>(),
+        block_light: Vec.new<Vec<u8>>(),
+    })
+}
+
+test "a session refuses a column past the columns cap but accepts a replacement" {
+    // A custom 16-high dimension holds one section per column, so filling the
+    // cap costs little: 8192 one-section columns, then a 8193rd distinct
+    // position is refused while a repeat of a held position still lands.
+    let s = WorldSession.new()
+    assert WorldSession.apply_event(mut s, mc_proto.PlayEvent.DimensionType {
+        id: 7u32, name: "minecraft:tiny", min_y: 0i64, height: 16i64,
+    }) == mc_proto.PlayApply.Ok
+    assert WorldSession.apply_event(mut s, mc_proto.PlayEvent.Login {
+        dimension: 7u32, name: "minecraft:tiny",
+    }) == mc_proto.PlayApply.Ok
+    let i = 0u64
+    while i < MAX_COLUMNS {
+        let blob = Vec.new<u8>()
+        push_air_section(mut blob)
+        assert WorldSession.apply_event(mut s, chunk_event(i.to_i32(), move blob)) == mc_proto.PlayApply.Ok
+        i = i + 1u64
+    }
+    assert WorldSession.loaded_chunks(s) == MAX_COLUMNS
+    let extra = Vec.new<u8>()
+    push_air_section(mut extra)
+    assert WorldSession.apply_event(mut s, chunk_event(999999i32, move extra)) == mc_proto.PlayApply.BadChunk
+    let again = Vec.new<u8>()
+    push_air_section(mut again)
+    assert WorldSession.apply_event(mut s, chunk_event(0i32, move again)) == mc_proto.PlayApply.Ok
+    assert WorldSession.loaded_chunks(s) == MAX_COLUMNS
+}

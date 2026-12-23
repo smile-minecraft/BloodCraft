@@ -1,0 +1,236 @@
+namespace world
+
+/// Why a `map_chunk` chunk data blob was refused. Decoding is exact: every
+/// byte of the blob must be consumed by the section list.
+@derive(Copy, Eq)
+pub enum ChunkDataError {
+    /// The shared codec refused a read (truncated field, bad varint, ...).
+    Codec { at: u64 }
+    /// A container declared more bits per entry than the format allows.
+    BadBits { at: u64, bits: u8 }
+    /// An indirect palette length was zero or could not be addressed by its bits.
+    BadPaletteLen { at: u64, bits: u8, len: u64 }
+    /// A palette index pointed past the end of its palette.
+    BadPaletteIndex { at: u64, index: u64, len: u64 }
+    /// The section header counts were outside 0..4096.
+    BadCounts { at: u64, blocks: i16, fluids: i16 }
+    /// Bytes remained after all sections were decoded.
+    LengthMismatch { used: u64, len: u64 }
+}
+
+fn read_u8(input: [u8], at: u64) -> (u8, u64) fails { ChunkDataError } {
+    try {
+        mc_proto.get_u8(input, at)?
+    } catch {
+        _ => fail ChunkDataError.Codec { at: at }
+    }
+}
+
+fn read_i16(input: [u8], at: u64) -> (i16, u64) fails { ChunkDataError } {
+    try {
+        mc_proto.get_i16(input, at)?
+    } catch {
+        _ => fail ChunkDataError.Codec { at: at }
+    }
+}
+
+fn read_i64(input: [u8], at: u64) -> (i64, u64) fails { ChunkDataError } {
+    try {
+        mc_proto.get_i64(input, at)?
+    } catch {
+        _ => fail ChunkDataError.Codec { at: at }
+    }
+}
+
+fn read_var(input: [u8], at: u64) -> (u32, u64) fails { ChunkDataError } {
+    try {
+        mc_proto.get_var_u32(input, at)?
+    } catch {
+        _ => fail ChunkDataError.Codec { at: at }
+    }
+}
+
+/// Which registry a container's palette maps into, which decides where the
+/// local palette stops and raw registry ids begin.
+@derive(Copy, Eq)
+enum ContainerKind { Blocks, Biomes }
+
+/// The widest bits-per-entry that still carries a local palette for `kind`.
+///
+/// Blocks send 4..8 bits for an indirect palette and 15 for direct ids, while
+/// biomes send 1..3 bits indirect and 7 (or wider) direct. Values in between
+/// are not sent by the vanilla server; the boundary only has to sit between
+/// the last indirect width and the first direct one.
+fn ContainerKind.max_indirect_bits(k: ContainerKind) -> u8 {
+    match k {
+        .Blocks => 8u8,
+        .Biomes => 3u8,
+    }
+}
+
+/// How many big-endian u64 words hold `entries` entries of `bits` bits.
+///
+/// An entry never straddles two words: each word holds `floor(64 / bits)`
+/// whole entries and the leftover bits are padding. Five bit entries therefore
+/// take `ceil(4096 / 12) = 342` words, not the 320 that packed end to end
+/// would need.
+fn wire_words(entries: u64, bits: u64) -> u64 {
+    if bits == 0u64 {
+        return 0u64
+    }
+    let per_word = 64u64 / bits
+    (entries + per_word - 1u64) / per_word
+}
+
+/// The entry at `idx`, read out of the word that holds it.
+@inline
+fn wire_get(words: [u64], bits: u64, idx: u64) -> u64 {
+    if bits == 0u64 {
+        return 0u64
+    }
+    let per_word = 64u64 / bits
+    let word = idx / per_word
+    let shift = (idx % per_word) * bits
+    (words[word] >> shift) & ((1u64 << bits) - 1u64)
+}
+
+@inline
+fn storage_set(mut words: [u64], bits: u64, idx: u64, value: u64) {
+    let per_word = 64u64 / bits
+    let word = idx / per_word
+    let shift = (idx % per_word) * bits
+    let mask = (1u64 << bits) - 1u64
+    words[word] = (words[word] & ~(mask << shift)) | ((value & mask) << shift)
+}
+
+fn blank_words(count: u64) -> Vec<u64> {
+    let words = Vec.with_capacity<u64>(count)
+    for _ in 0..count {
+        words.push(0u64)
+    }
+    words
+}
+
+/// Reads one paletted container's palette and raw data words for `entries`
+/// slots. Returns the palette, the wire bits and the words in wire order.
+fn read_container(
+    input: [u8], at: u64, entries: u64, kind: ContainerKind
+) -> (Palette, u8, Vec<u64>, u64) fails { ChunkDataError } {
+    let (bits, p1) = read_u8(input, at)?
+    if bits > 32u8 {
+        fail ChunkDataError.BadBits { at: at, bits: bits }
+    }
+    let (palette, pos) = if bits == 0u8 {
+        let (state, p2) = read_var(input, p1)?
+        (Palette.Single { state: state }, p2)
+    } else if bits <= ContainerKind.max_indirect_bits(kind) {
+        let (len, p2) = read_var(input, p1)?
+        let n = len.to_u64()
+        if n == 0u64 || n > (1u64 << bits.to_u64()) {
+            fail ChunkDataError.BadPaletteLen { at: p1, bits: bits, len: n }
+        }
+        let list = Vec.with_capacity<u32>(n)
+        let cursor = p2
+        for _ in 0..n {
+            let (value, p3) = read_var(input, cursor)?
+            cursor = p3
+            list.push(value)
+        }
+        (Palette.Indirect { entries: list }, cursor)
+    } else {
+        (Palette.Direct, p1)
+    }
+    let words = Vec.with_capacity<u64>(wire_words(entries, bits.to_u64()))
+    let cursor = pos
+    for _ in 0..wire_words(entries, bits.to_u64()) {
+        let (w, p2) = read_i64(input, cursor)?
+        cursor = p2
+        words.push(std.i64.to_u64(w))
+    }
+    (palette, bits, words, cursor)
+}
+
+/// Converts one block-states container from wire packing into the section
+/// storage (`Palette.Single`/`Indirect` at 4 or 8 bits, `Direct` at 32).
+fn build_section(move palette: Palette, bits: u8, move words: Vec<u64>) -> Section fails { ChunkDataError } {
+    if bits == 0u8 {
+        return Section.from_storage(move palette, Vec.new<u64>())
+    }
+    if Palette.kind(palette) == PaletteKind.Direct {
+        return build_direct_section(bits, move words)
+    }
+    let len = Palette.len(palette)
+    let target_bits = Palette.bits_for_len(len).to_u64()
+    let kept: Vec<u64> = if bits.to_u64() == target_bits {
+        for idx in 0..4096u64 {
+            let value = wire_get(words.view_of(), bits.to_u64(), idx)
+            if value >= len {
+                fail ChunkDataError.BadPaletteIndex { at: idx, index: value, len: len }
+            }
+        }
+        move words
+    } else {
+        let out = blank_words(wire_words(4096u64, target_bits))
+        for idx in 0..4096u64 {
+            let value = wire_get(words.view_of(), bits.to_u64(), idx)
+            if value >= len {
+                fail ChunkDataError.BadPaletteIndex { at: idx, index: value, len: len }
+            }
+            storage_set(mut out, target_bits, idx, value)
+        }
+        move out
+    }
+    Section.from_storage(move palette, move kept)
+}
+
+/// A direct container: the packed array already holds state ids, so only a
+/// narrow wire bit width needs repacking to 32 bits.
+fn build_direct_section(bits: u8, move words: Vec<u64>) -> Section {
+    if bits == 32u8 {
+        return Section.from_storage(Palette.Direct, move words)
+    }
+    let out = blank_words(2048u64)
+    for idx in 0..4096u64 {
+        let value = wire_get(words.view_of(), bits.to_u64(), idx)
+        storage_set(mut out, 32u64, idx, value)
+    }
+    Section.from_storage(Palette.Direct, move out)
+}
+
+/// Decodes a full `map_chunk` chunk data payload for a dimension into one
+/// section per 16-high layer, in bottom-to-top order. The protocol 775 section
+/// header is `block count i16`, `fluid count i16`, block-states container,
+/// biome container; containers have no data-array length prefix.
+///
+/// The snapshot's `map_chunk` keeps `chunkData` an opaque byte array, so the
+/// fluid count is taken from the 1.21.5+ layout rather than from the snapshot.
+/// Any byte left over, or any short read, is an error rather than a silent
+/// skip, so a server that omits it fails loudly instead of filling the world
+/// with shifted blocks.
+pub fn decode_chunk_data(
+    input: [u8], dim: Dimension
+) -> Vec<Section> fails { ChunkDataError } {
+    let count = Dimension.sections(dim)
+    let sections = Vec.with_capacity<Section>(count)
+    let pos = 0u64
+    for _ in 0..count {
+        let header = pos
+        let (blocks, p1) = read_i16(input, pos)?
+        let (fluids, p2) = read_i16(input, p1)?
+        if blocks < 0i16 || blocks > 4096i16 || fluids < 0i16 || fluids > 4096i16 {
+            fail ChunkDataError.BadCounts { at: header, blocks: blocks, fluids: fluids }
+        }
+        let (palette, bits, words, p3) =
+            read_container(input, p2, 4096u64, ContainerKind.Blocks)?
+        let section = build_section(move palette, bits, move words)?
+        pos = p3
+        let (_biomes_palette, _biome_bits, _biome_words, p4) =
+            read_container(input, pos, 64u64, ContainerKind.Biomes)?
+        pos = p4
+        sections.push(move section)
+    }
+    if pos != input.len() {
+        fail ChunkDataError.LengthMismatch { used: pos, len: input.len() }
+    }
+    sections
+}

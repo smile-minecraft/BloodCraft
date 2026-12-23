@@ -273,3 +273,81 @@ pub fn packet_uuid(p: PacketView) -> Option<Vec<u8>> {
         Result.Err { .. } => Option.None,
     }
 }
+
+/// One dimension type entry decoded from the configuration registry data.
+pub struct DimensionTypeRecord {
+    pub id: u32
+    pub name: str
+    pub min_y: i64
+    pub height: i64
+}
+
+fn nbt_int_field(entries: Vec<NbtEntry>, name: str) -> Option<i64> {
+    for entry in entries {
+        if entry.name == name {
+            match entry.value {
+                Nbt.Byte(v) => return Option.Some(std.i8.to_i64(v)),
+                Nbt.Short(v) => return Option.Some(std.i16.to_i64(v)),
+                Nbt.Int(v) => return Option.Some(std.i32.to_i64(v)),
+                Nbt.Long(v) => return Option.Some(v),
+                _ => return Option.None,
+            }
+        }
+    }
+    Option.None
+}
+
+/// Decodes a configuration `registry_data` payload. Only the dimension type
+/// registry is surfaced: each entry that carries `min_y` and `height` keeps
+/// its registry id so play login can select the matching height.
+pub fn decode_dimension_registry(input: [u8], at: u64) -> (Vec<DimensionTypeRecord>, u64) fails { Error } {
+    let (registry, p1) = get_string(input, at, 32767u64)?
+    let (count, p2) = get_var_u32(input, p1)?
+    let is_dimension = registry == "minecraft:dimension_type"
+    let out = Vec.new<DimensionTypeRecord>()
+    let pos = p2
+    let idx = 0u32
+    while idx < count {
+        let (key, p3) = get_string(input, pos, 32767u64)?
+        let (has_value, p4) = get_bool(input, p3)?
+        pos = p4
+        if has_value {
+            let (value, p5) = get_nbt(input, pos)?
+            pos = p5
+            if is_dimension {
+                match value {
+                    Nbt.Compound(entries) => {
+                        let min = nbt_int_field(entries, "min_y")
+                        let height = nbt_int_field(entries, "height")
+                        match (min, height) {
+                            (Option.Some(mn), Option.Some(ht)) => {
+                                out.push(DimensionTypeRecord { id: idx, name: key, min_y: mn, height: ht })
+                            }
+                            _ => ()
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        idx = idx + 1u32
+    }
+    (out, pos)
+}
+
+/// Serverbound `chunk_batch_received`: acknowledges a finished chunk batch and
+/// tells the server how many chunks this client can digest per tick.
+pub fn encode_play_chunk_batch_received(chunks_per_tick: f32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let _ = put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_CHUNK_BATCH_RECEIVED_ID))
+    put_f32(mut out, chunks_per_tick)
+    out
+}
+
+/// Serverbound `player_loaded`: the client has entered the world and is
+/// ready for the server to start streaming chunks.
+pub fn encode_play_player_loaded() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let _ = put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_PLAYER_LOADED_ID))
+    out
+}

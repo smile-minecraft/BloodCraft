@@ -1,0 +1,32 @@
+namespace mc_proto
+
+/// What the session does after handing one decoded play event to the layer
+/// above. A chunk the receiver refuses stops the session with a protocol
+/// error instead of being skipped silently.
+@derive(Copy, Eq)
+pub enum PlayApply {
+    Ok
+    BadChunk
+}
+
+/// Decoded world events the play session hands upward. Everything is already
+/// framed and checked by the play codecs; the layer above decides what to keep.
+pub enum PlayEvent {
+    /// One entry of the dimension type registry, announced during configuration.
+    DimensionType { id: u32, name: str, min_y: i64, height: i64 }
+    /// Play login chose the dimension the world will be loaded in.
+    Login { dimension: u32, name: str }
+    /// Respawn chose a (possibly different) dimension.
+    Respawn { dimension: u32, name: str }
+    /// A full chunk column arrived.
+    Chunk(PlayMapChunk)
+    /// A chunk column was unloaded.
+    UnloadChunk(PlayUnloadChunk)
+    /// One block changed.
+    BlockChange(PlayBlockChange)
+    /// Many blocks inside one section changed.
+    MultiBlockChange(PlayMultiBlockChange)
+}
+
+/// Records the packet ids the session now answers on its own.
+pub const PLAY_CHUNK_BATCH_CHUNKS_PER_TICK: f32 = 1.0

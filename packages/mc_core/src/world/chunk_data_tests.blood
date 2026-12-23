@@ -1,0 +1,342 @@
+namespace world
+
+/// A dimension with a single 16-high section, so one section blob is a whole
+/// chunk data payload and every byte of the fixed vectors stays readable.
+fn one_section() -> Dimension {
+    match Dimension.from_limits(0i64, 16u64) {
+        Option.Some(d) => d,
+        Option.None => {
+            assert false
+            Dimension.Nether
+        },
+    }
+}
+
+/// Appends one big-endian u64 word.
+fn push_word(mut out: Vec<u8>, value: u64) {
+    let shift = 56i64
+    while shift >= 0i64 {
+        out.push(((value >> std.i64.to_u64(shift)) & 255u64).to_u8())
+        shift = shift - 8i64
+    }
+}
+
+/// Appends `count` zero words.
+fn push_zero_words(mut out: Vec<u8>, count: u64) {
+    for _ in 0..count {
+        out.push(0u8)
+    }
+}
+
+/// The two header counts that open every section: blocks then fluids.
+fn push_counts(mut out: Vec<u8>, blocks: i16, fluids: i16) {
+    out.push(((std.i16.to_u32(blocks) >> 8u32) & 255u32).to_u8())
+    out.push((std.i16.to_u32(blocks) & 255u32).to_u8())
+    out.push(((std.i16.to_u32(fluids) >> 8u32) & 255u32).to_u8())
+    out.push((std.i16.to_u32(fluids) & 255u32).to_u8())
+}
+
+/// A biome container holding one value: bits 0, then the state varint.
+fn push_single_biomes(mut out: Vec<u8>) {
+    out.push(0u8)
+    out.push(0u8)
+}
+
+/// What a one-section blob decodes to: the shape of its only section plus the
+/// state at one local position.
+@derive(Copy, Eq)
+priv struct Probe {
+    kind: PaletteKind
+    bits: u8
+    palette_len: u64
+    word_count: u64
+    state: u32
+}
+
+fn probe_read(input: [u8], x: LocalCoord, y: LocalCoord, z: LocalCoord) -> Probe {
+    let decoded: Result<Vec<Section>, ChunkDataError> = try {
+        Result.Ok { value: decode_chunk_data(input, one_section())? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match decoded {
+        Result.Ok { value: sections } => {
+            assert sections.len() == 1u64
+            let s = sections[0u64]
+            Probe {
+                kind: Section.kind(s),
+                bits: Section.bits_per_block(s),
+                palette_len: Section.palette_len(s),
+                word_count: Section.word_count(s),
+                state: Section.state_at(s, world.block_index(x, y, z)),
+            }
+        },
+        Result.Err { .. } => {
+            assert false
+            Probe { kind: PaletteKind.Single, bits: 0u8, palette_len: 0u64, word_count: 0u64, state: 0u32 }
+        },
+    }
+}
+
+/// Decodes one section blob that must be refused with `want`.
+fn refuse_one(input: [u8], want: ChunkDataError) {
+    let decoded: Result<Vec<Section>, ChunkDataError> = try {
+        Result.Ok { value: decode_chunk_data(input, one_section())? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match decoded {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == want,
+    }
+}
+
+/// A single-value section blob: counts, bits 0 with state `state`, biomes.
+fn single_blob(blocks: i16, fluids: i16, state: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    push_counts(mut out, blocks, fluids)
+    out.push(0u8)
+    let _ = mc_proto.put_var_u32(mut out, state)
+    push_single_biomes(mut out)
+    out
+}
+
+test "a single-value section takes its state from the palette varint" {
+    // [0,2] blocks, [0,1] fluids, bits=0, state=3, biome bits=0 state=0
+    let blob = single_blob(2i16, 1i16, 3u32)
+    assert blob.len() == 8u64
+    let corner = probe_read(blob.view_of(), 0u8, 0u8, 0u8)
+    assert corner.kind == PaletteKind.Single
+    assert corner.word_count == 0u64
+    assert corner.state == 3u32
+    let far = probe_read(blob.view_of(), 15u8, 15u8, 15u8)
+    assert far.state == 3u32
+}
+
+test "an indirect section reads its palette and packed indices" {
+    let out = Vec.new<u8>()
+    push_counts(mut out, 2i16, 0i16)
+    out.push(4u8)
+    let _ = mc_proto.put_var_u32(mut out, 2u32)
+    let _ = mc_proto.put_var_u32(mut out, 1u32)
+    let _ = mc_proto.put_var_u32(mut out, 5u32)
+    // 4096 entries of 4 bits = 256 words; word 0 holds blocks 0..15 and puts
+    // palette slot 1 first, the rest of the column stays in slot 0.
+    push_word(mut out, 1u64)
+    push_zero_words(mut out, 255u64 * 8u64)
+    push_single_biomes(mut out)
+    // 4 count bytes, 1 bits byte, 1 palette length byte, 2 one byte entries,
+    // 2048 word bytes, 2 biome bytes.
+    assert out.len() == 2058u64
+    // slot 1 is state 5, slot 0 is state 1
+    let first = probe_read(out.view_of(), 0u8, 0u8, 0u8)
+    assert first.kind == PaletteKind.Indirect
+    assert first.palette_len == 2u64
+    assert first.bits == 4u8
+    assert first.state == 5u32
+    assert probe_read(out.view_of(), 1u8, 0u8, 0u8).state == 1u32
+    assert probe_read(out.view_of(), 15u8, 15u8, 15u8).state == 1u32
+}
+
+test "a direct section repacks the state ids it is sent" {
+    let out = Vec.new<u8>()
+    push_counts(mut out, 0i16, 0i16)
+    out.push(32u8)
+    // 4096 entries of 32 bits = 2048 words, two state ids per word. Block 0
+    // is state 7, block 3 is state 4660, everything else is air.
+    push_word(mut out, 7u64)
+    push_word(mut out, 4660u64 << 32u64)
+    push_zero_words(mut out, 2046u64 * 8u64)
+    push_single_biomes(mut out)
+    assert out.len() == 16391u64
+    let first = probe_read(out.view_of(), 0u8, 0u8, 0u8)
+    assert first.kind == PaletteKind.Direct
+    assert first.bits == 32u8
+    assert first.state == 7u32
+    assert probe_read(out.view_of(), 2u8, 0u8, 0u8).state == 0u32
+    assert probe_read(out.view_of(), 3u8, 0u8, 0u8).state == 4660u32
+}
+
+test "a five bit container pads every word instead of straddling entries" {
+    // 17 entries need 5 bits, so each word holds floor(64 / 5) = 12 whole
+    // entries and 4096 entries take ceil(4096 / 12) = 342 words, not the 320
+    // a container packed end to end would need. Entry 12 therefore opens word
+    // 1 at bit 0; an implementation that let it straddle would read word 0's
+    // top four bits instead and land on the wrong palette slot.
+    let out = Vec.new<u8>()
+    push_counts(mut out, 17i16, 0i16)
+    out.push(5u8)
+    let _ = mc_proto.put_var_u32(mut out, 17u32)
+    let state = 100u32
+    for _ in 0..17u64 {
+        let _ = mc_proto.put_var_u32(mut out, state)
+        state = state + 1u32
+    }
+    // Slots: 1 at entry 0, 4 at entry 11, 16 at entry 12, 2 at entry 13 and 3
+    // at entry 4095.
+    push_word(mut out, 0x0200_0000_0000_0001u64)
+    push_word(mut out, 0x50u64)
+    push_zero_words(mut out, 339u64 * 8u64)
+    push_word(mut out, 0x18000u64)
+    push_single_biomes(mut out)
+    // 4 count bytes, 1 bits byte, 1 palette length byte, 17 one byte entries,
+    // 342 word bytes, 2 biome bytes.
+    assert out.len() == 4u64 + 1u64 + 1u64 + 17u64 + 342u64 * 8u64 + 2u64
+    let first = probe_read(out.view_of(), 0u8, 0u8, 0u8)
+    assert first.kind == PaletteKind.Indirect
+    assert first.palette_len == 17u64
+    // The wire said 5 bits, the palette of 17 entries is stored at 8 bits.
+    assert first.bits == 8u8
+    // 4096 entries of 8 bits = 512 words. A wire reader that assumed 320
+    // words would have consumed 22 words too few and failed the length check.
+    assert first.word_count == 512u64
+    assert first.state == 101u32
+    assert probe_read(out.view_of(), 11u8, 0u8, 0u8).state == 104u32
+    assert probe_read(out.view_of(), 12u8, 0u8, 0u8).state == 116u32
+    assert probe_read(out.view_of(), 13u8, 0u8, 0u8).state == 102u32
+    assert probe_read(out.view_of(), 15u8, 15u8, 15u8).state == 103u32
+}
+
+test "a nine bit direct container pads its words to seven entries" {
+    // The block state palette turns direct at 9 bits, and 9 bits fit
+    // floor(64 / 9) = 7 entries per word, so 4096 entries take
+    // ceil(4096 / 7) = 586 words rather than the 576 a packed stream needs.
+    let out = Vec.new<u8>()
+    push_counts(mut out, 0i16, 0i16)
+    out.push(9u8)
+    // Slots 3 at entry 0 and 6, 9 at entry 7 (word 1 bit 0), 5 at entry 4095.
+    // Entry 6 opens at bit 54 of word 0 and ends at bit 62, so bit 63 is the
+    // padding the wire format inserts rather than half of a straddling entry.
+    push_word(mut out, 0x00C0_0000_0000_0003u64)
+    push_word(mut out, 0x9u64)
+    push_zero_words(mut out, 583u64 * 8u64)
+    push_word(mut out, 0x5u64)
+    push_single_biomes(mut out)
+    assert out.len() == 4u64 + 1u64 + 586u64 * 8u64 + 2u64
+    let first = probe_read(out.view_of(), 0u8, 0u8, 0u8)
+    assert first.kind == PaletteKind.Direct
+    assert first.bits == 32u8
+    assert first.word_count == 2048u64
+    assert first.state == 3u32
+    assert probe_read(out.view_of(), 6u8, 0u8, 0u8).state == 3u32
+    assert probe_read(out.view_of(), 7u8, 0u8, 0u8).state == 9u32
+    assert probe_read(out.view_of(), 8u8, 0u8, 0u8).state == 0u32
+    assert probe_read(out.view_of(), 15u8, 15u8, 15u8).state == 5u32
+}
+
+test "a biome container past three bits carries registry ids directly" {
+    // Biomes use a local palette only at 1..3 bits; four bits and wider are
+    // global ids with no palette at all. Seven bits hold floor(64 / 7) = 9
+    // cells per word, so the 64 cells take ceil(64 / 9) = 8 words, not 7.
+    let out = Vec.new<u8>()
+    push_counts(mut out, 0i16, 0i16)
+    // An air section: bits 0 and the state varint, no data words.
+    out.push(0u8)
+    let _ = mc_proto.put_var_u32(mut out, 0u32)
+    // The biome container: 7 bits per cell, no palette, then its 8 words.
+    out.push(7u8)
+    for _ in 0..7u64 {
+        push_word(mut out, 0x7FFF_FFFF_FFFF_FFFFu64)
+    }
+    push_word(mut out, 0x7Fu64)
+    // The seven full words plus the last one are the biome container alone.
+    assert out.len() == 4u64 + 2u64 + 1u64 + 8u64 * 8u64
+    let air = probe_read(out.view_of(), 0u8, 0u8, 0u8)
+    assert air.kind == PaletteKind.Single
+    assert air.word_count == 0u64
+    assert air.state == 0u32
+}
+
+test "a biome container up to three bits still sends its palette" {
+    // A two entry 1 bit palette: cell 0 is slot 1, every other cell slot 0.
+    // 64 cells of 1 bit fill exactly one word.
+    let out = Vec.new<u8>()
+    push_counts(mut out, 0i16, 0i16)
+    out.push(0u8)
+    let _ = mc_proto.put_var_u32(mut out, 0u32)
+    out.push(1u8)
+    let _ = mc_proto.put_var_u32(mut out, 2u32)
+    let _ = mc_proto.put_var_u32(mut out, 7u32)
+    let _ = mc_proto.put_var_u32(mut out, 9u32)
+    push_word(mut out, 0x1u64)
+    // 4 count bytes, 2 block container bytes, bits 1, palette length 1, two
+    // entry bytes, one 1-bit word, nothing else: the container ends the blob.
+    assert out.len() == 4u64 + 2u64 + 1u64 + 1u64 + 2u64 + 8u64
+    let air = probe_read(out.view_of(), 0u8, 0u8, 0u8)
+    assert air.kind == PaletteKind.Single
+    assert air.state == 0u32
+}
+
+test "a chunk data blob that is one byte short or one byte long is refused" {
+    let blob = single_blob(2i16, 1i16, 3u32)
+    refuse_one(blob.slice(0u64, blob.len() - 1u64), ChunkDataError.Codec { at: 7u64 })
+    let long = Vec.new<u8>()
+    long.push_bytes(blob.slice(0u64, blob.len()))
+    long.push(0u8)
+    refuse_one(long.view_of(), ChunkDataError.LengthMismatch { used: 8u64, len: 9u64 })
+}
+
+test "a container with impossible bits, palette length or index is refused" {
+    let wide = Vec.new<u8>()
+    push_counts(mut wide, 0i16, 0i16)
+    wide.push(33u8)
+    refuse_one(wide.view_of(), ChunkDataError.BadBits { at: 4u64, bits: 33u8 })
+    let empty = Vec.new<u8>()
+    push_counts(mut empty, 0i16, 0i16)
+    empty.push(4u8)
+    let _ = mc_proto.put_var_u32(mut empty, 0u32)
+    refuse_one(empty.view_of(), ChunkDataError.BadPaletteLen { at: 5u64, bits: 4u8, len: 0u64 })
+    let stray = Vec.new<u8>()
+    push_counts(mut stray, 0i16, 0i16)
+    stray.push(4u8)
+    let _ = mc_proto.put_var_u32(mut stray, 2u32)
+    let _ = mc_proto.put_var_u32(mut stray, 1u32)
+    let _ = mc_proto.put_var_u32(mut stray, 5u32)
+    // Slot 3 does not exist in a two entry palette.
+    push_word(mut stray, 3u64)
+    push_zero_words(mut stray, 255u64 * 8u64)
+    push_single_biomes(mut stray)
+    refuse_one(stray.view_of(), ChunkDataError.BadPaletteIndex { at: 0u64, index: 3u64, len: 2u64 })
+}
+
+test "a section header whose counts leave 0..4096 is refused" {
+    let blob = Vec.new<u8>()
+    push_counts(mut blob, -1i16, 0i16)
+    blob.push(0u8)
+    blob.push(0u8)
+    refuse_one(blob.view_of(), ChunkDataError.BadCounts { at: 0u64, blocks: -1i16, fluids: 0i16 })
+    let heavy = Vec.new<u8>()
+    push_counts(mut heavy, 0i16, 4097i16)
+    heavy.push(0u8)
+    heavy.push(0u8)
+    refuse_one(heavy.view_of(), ChunkDataError.BadCounts { at: 0u64, blocks: 0i16, fluids: 4097i16 })
+}
+
+test "vanilla dimensions take 24 and 16 sections out of one blob" {
+    let out = Vec.new<u8>()
+    for _ in 0..24u64 {
+        push_counts(mut out, 0i16, 0i16)
+        out.push(0u8)
+        out.push(0u8)
+        push_single_biomes(mut out)
+    }
+    let overworld: Result<Vec<Section>, ChunkDataError> = try {
+        Result.Ok { value: decode_chunk_data(out.view_of(), Dimension.Overworld)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match overworld {
+        Result.Ok { value: sections } => assert sections.len() == 24u64,
+        Result.Err { .. } => assert false,
+    }
+    // The same 24 sections are too many for the 16-section Nether.
+    let nether: Result<Vec<Section>, ChunkDataError> = try {
+        Result.Ok { value: decode_chunk_data(out.view_of(), Dimension.Nether)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match nether {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == ChunkDataError.LengthMismatch { used: 16u64 * 8u64, len: 24u64 * 8u64 },
+    }
+}

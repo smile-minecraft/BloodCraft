@@ -52,6 +52,16 @@ pub fn Section.single(state: u32) -> Section {
     }
 }
 
+/// A section from already-decoded palette storage, both light arrays dark.
+pub fn Section.from_storage(move palette: Palette, move words: Vec<u64>) -> Section {
+    Section {
+        palette: palette,
+        words: words,
+        sky: world.light_new(),
+        block: world.light_new(),
+    }
+}
+
 /// A section of air, state 0 everywhere and no light.
 pub fn Section.new() -> Section {
     Section.single(0u32)

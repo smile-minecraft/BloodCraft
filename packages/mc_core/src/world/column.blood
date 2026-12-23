@@ -19,6 +19,11 @@ pub fn Column.new(dim: Dimension, cx: ChunkCoord, cz: ChunkCoord) -> Column {
     Column { dim, cx, cz, sections }
 }
 
+/// A column from already-decoded sections (the caller guarantees the count).
+pub fn Column.from_sections(dim: Dimension, cx: ChunkCoord, cz: ChunkCoord, move sections: Vec<Section>) -> Column {
+    Column { dim, cx, cz, sections }
+}
+
 /// The dimension the column belongs to.
 pub fn Column.dimension(c: Column) -> Dimension {
     c.dim

@@ -35,6 +35,12 @@ pub struct PlayLogin {
     pub enforces_secure_chat: bool
 }
 
+/// `respawn` (play, clientbound): a new dimension or a fresh respawn.
+pub struct PlayRespawn {
+    pub world_state: PlaySpawnInfo
+    pub copy_metadata: bool
+}
+
 /// `position` (play, clientbound): the server-authoritative player position.
 pub struct PlayPosition {
     pub teleport_id: u32
@@ -342,5 +348,20 @@ pub fn put_play_world_event(mut out: Vec<u8>, value: PlayWorldEvent) -> u64 fail
     let _ = put_play_block_pos(mut out, value.location)?
     put_i32(mut out, value.data)
     put_bool(mut out, value.global)
+    out.len() - start
+}
+
+/// Reads a clientbound `respawn`.
+pub fn get_play_respawn(input: [u8], at: u64) -> (PlayRespawn, u64) fails { PlayError } {
+    let (world_state, p1) = get_play_spawn_info(input, at)?
+    let (copy_metadata, p2) = play_get_bool(input, p1)?
+    (PlayRespawn { world_state: world_state, copy_metadata: copy_metadata }, p2)
+}
+
+/// Appends a clientbound `respawn`.
+pub fn put_play_respawn(mut out: Vec<u8>, value: PlayRespawn) -> u64 fails { PlayError } {
+    let start = out.len()
+    let _ = put_play_spawn_info(mut out, value.world_state)?
+    put_bool(mut out, value.copy_metadata)
     out.len() - start
 }

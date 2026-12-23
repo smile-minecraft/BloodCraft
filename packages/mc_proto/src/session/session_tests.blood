@@ -61,6 +61,7 @@ fn run_or_panic(link: WireLink, host: str, port: u16, user: str, heartbeat_ns: u
                 pings_answered: 0u64,
                 resource_packs_answered: 0u64,
                 teleports_confirmed: 0u64,
+                chunk_batches_answered: 0u64,
             }
         },
     }
@@ -132,6 +133,52 @@ fn read_compressed_at(input: [u8], at: u64) -> Option<(Vec<u8>, bool)> {
 // distance 10, chat flags 0, chat colors true, skin parts 127, main hand 1,
 // text filtering false, server listing true, particle status 0.
 
+fn play_login_frame(move name: str) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = put_var_u32(mut body, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_LOGIN_ID))
+    let names = Vec.new<str>()
+    names.push(name.clone())
+    let encoded: Result<u64, PlayError> = try {
+        Result.Ok { value: put_play_login(mut body, PlayLogin {
+        entity_id: 1i32,
+        is_hardcore: false,
+        world_names: names,
+        max_players: 20u32,
+        view_distance: 10u32,
+        simulation_distance: 10u32,
+        reduced_debug_info: false,
+        enable_respawn_screen: true,
+        do_limited_crafting: false,
+        world_state: PlaySpawnInfo {
+            dimension: 0u32,
+            name: name,
+            hashed_seed: 0i64,
+            gamemode: PlayGamemode.Survival,
+            previous_gamemode: 255u8,
+            is_debug: false,
+            is_flat: false,
+            death: Option.None,
+            portal_cooldown: 0u32,
+            sea_level: 63u32,
+        },
+        enforces_secure_chat: false,
+    })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    let n = match encoded {
+        Result.Ok { value } => value,
+        Result.Err { .. } => {
+            assert false
+            0u64
+        }
+    }
+    let _ = n
+    let framed = Vec.new<u8>()
+    let _ = put_frame(mut framed, body.slice(0u64, body.len()))
+    framed
+}
+
 fn queue_main_flow(server: WireLink) -> () needs { Wire } {
     // S_login_plugin_request body=18 frame=19 bytes
     expect_sent(Wire.send(server, [18u8, 4u8, 7u8, 15u8, 109u8, 105u8, 110u8, 101u8, 99u8, 114u8, 97u8, 102u8, 116u8, 58u8, 98u8, 114u8, 97u8, 110u8, 100u8]))
@@ -155,8 +202,8 @@ fn queue_main_flow(server: WireLink) -> () needs { Wire } {
     expect_sent(Wire.send(server, [9u8, 19u8, 7u8, 98u8, 101u8, 32u8, 110u8, 105u8, 99u8, 101u8]))
     // S_cfg_finish body=1 frame=2 bytes
     expect_sent(Wire.send(server, [1u8, 3u8]))
-    // S_play_login body=1 frame=2 bytes (payload is opaque to the offline client)
-    expect_sent(Wire.send(server, [1u8, 49u8]))
+    // S_play_login with a real spawn state naming the overworld
+    expect_sent(Wire.send(server, play_login_frame("minecraft:overworld")))
     // S_play_keep_alive body=9 frame=10 bytes
     expect_sent(Wire.send(server, [9u8, 44u8, 255u8, 237u8, 203u8, 169u8, 135u8, 101u8, 67u8, 34u8]))
     // S_play_ping body=5 frame=6 bytes
@@ -192,6 +239,8 @@ fn expected_main_flow() -> Vec<u8> {
     out.push_bytes([1u8, 9u8])
     // cfg_finish frame=2 bytes
     out.push_bytes([1u8, 3u8])
+    // player_loaded frame=2 bytes, sent on entering the play phase
+    out.push_bytes([1u8, 44u8])
     // play_keep_alive frame=10 bytes
     out.push_bytes([9u8, 28u8, 255u8, 237u8, 203u8, 169u8, 135u8, 101u8, 67u8, 34u8])
     // play_pong frame=6 bytes
@@ -209,7 +258,7 @@ test "offline session walks handshake login configuration play with exact golden
         queue_main_flow(server)
         let report = run_or_panic(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(16u64))
         assert report.frames_received == 16u64
-        assert report.frames_sent == 17u64
+        assert report.frames_sent == 18u64
         assert report.keep_alives_answered == 2u64
         assert report.pings_answered == 2u64
         assert report.resource_packs_answered == 2u64
@@ -238,11 +287,11 @@ test "configuration phase cannot send a play packet even if a play id arrives ea
         expect_send_ok(Wire.send(server, [25u8, 2u8, 160u8, 30u8, 56u8, 67u8, 229u8, 33u8, 57u8, 152u8, 149u8, 138u8, 244u8, 89u8, 128u8, 14u8, 77u8, 17u8, 6u8, 80u8, 108u8, 97u8, 121u8, 101u8, 114u8, 0u8]))
         expect_send_ok(Wire.send(server, [10u8, 44u8, 17u8, 34u8, 51u8, 68u8, 85u8, 102u8, 119u8, 136u8, 0u8]))
         expect_send_ok(Wire.send(server, [1u8, 3u8]))
-        expect_send_ok(Wire.send(server, [1u8, 49u8]))
+        expect_send_ok(Wire.send(server, play_login_frame("minecraft:overworld")))
         expect_send_ok(Wire.send(server, [9u8, 44u8, 255u8, 237u8, 203u8, 169u8, 135u8, 101u8, 67u8, 34u8]))
         let report = run_or_panic(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(5u64))
         assert report.frames_received == 5u64
-        assert report.frames_sent == 6u64
+        assert report.frames_sent == 7u64
         assert report.keep_alives_answered == 1u64
         match report.final_phase {
             .Play => (),
@@ -254,6 +303,7 @@ test "configuration phase cannot send a play packet even if a play id arrives ea
         out.push_bytes([1u8, 3u8])
         out.push_bytes([15u8, 0u8, 5u8, 101u8, 110u8, 95u8, 85u8, 83u8, 10u8, 0u8, 1u8, 127u8, 1u8, 0u8, 1u8, 0u8])
         out.push_bytes([1u8, 3u8])
+        out.push_bytes([1u8, 44u8])
         out.push_bytes([9u8, 28u8, 255u8, 237u8, 203u8, 169u8, 135u8, 101u8, 67u8, 34u8])
         expect_bytes(got.slice(0u64, got.len()), out.slice(0u64, out.len()))
         Wire.close(move client)
@@ -335,7 +385,7 @@ test "play start_configuration re-enters configuration with a hand-computed ack"
         let (client, server, keep) = memory_pair()
         expect_sent(Wire.send(server, [25u8, 2u8, 160u8, 30u8, 56u8, 67u8, 229u8, 33u8, 57u8, 152u8, 149u8, 138u8, 244u8, 89u8, 128u8, 14u8, 77u8, 17u8, 6u8, 80u8, 108u8, 97u8, 121u8, 101u8, 114u8, 0u8]))
         expect_sent(Wire.send(server, [1u8, 3u8]))
-        expect_sent(Wire.send(server, [1u8, 49u8]))
+        expect_sent(Wire.send(server, play_login_frame("minecraft:overworld")))
         expect_sent(Wire.send(server, [1u8, 118u8]))
         let report = run_or_panic(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(4u64))
         assert report.frames_received == 4u64
@@ -349,6 +399,7 @@ test "play start_configuration re-enters configuration with a hand-computed ack"
         out.push_bytes([1u8, 3u8])
         out.push_bytes([15u8, 0u8, 5u8, 101u8, 110u8, 95u8, 85u8, 83u8, 10u8, 0u8, 1u8, 127u8, 1u8, 0u8, 1u8, 0u8])
         out.push_bytes([1u8, 3u8])
+        out.push_bytes([1u8, 44u8])
         out.push_bytes([1u8, 16u8])
         expect_bytes(got.slice(0u64, got.len()), out.slice(0u64, out.len()))
         Wire.close(move client)
@@ -365,6 +416,133 @@ test "silence past the heartbeat budget fails with a structured HeartbeatTimeout
             .HeartbeatTimeout => (),
             _ => assert false,
         }
+        Wire.close(move client)
+        Wire.close(move server)
+        release_memory(move keep)
+    }
+}
+/// A `map_chunk` frame for chunk (cx, cz) carrying `data` as its chunk data
+/// and no heightmaps, block entities or light.
+fn map_chunk_frame(cx: i32, cz: i32, move data: Vec<u8>) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = put_var_u32(mut body, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_MAP_CHUNK_ID))
+    let encoded: Result<u64, PlayError> = try {
+        Result.Ok { value: put_play_map_chunk(mut body, PlayMapChunk {
+            x: cx,
+            z: cz,
+            heightmaps: Vec.new<PlayHeightmap>(),
+            chunk_data: data,
+            block_entities: Vec.new<PlayBlockEntity>(),
+            sky_light_mask: Vec.new<i64>(),
+            block_light_mask: Vec.new<i64>(),
+            empty_sky_light_mask: Vec.new<i64>(),
+            empty_block_light_mask: Vec.new<i64>(),
+            sky_light: Vec.new<Vec<u8>>(),
+            block_light: Vec.new<Vec<u8>>(),
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    let written = match encoded {
+        Result.Ok { value } => value,
+        Result.Err { .. } => {
+            assert false
+            0u64
+        },
+    }
+    let _ = written
+    let framed = Vec.new<u8>()
+    let _ = put_frame(mut framed, body.slice(0u64, body.len()))
+    framed
+}
+
+/// A `chunk_batch_finished` frame announcing a batch of `size` chunks.
+fn chunk_batch_finished_frame(size: u32) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = put_var_u32(mut body, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_CHUNK_BATCH_FINISHED_ID))
+    let _ = put_var_u32(mut body, size)
+    let framed = Vec.new<u8>()
+    let _ = put_frame(mut framed, body.slice(0u64, body.len()))
+    framed
+}
+
+/// One offline session that must come back with a report.
+fn run_hook_or_panic(
+    link: WireLink, host: str, port: u16, user: str, heartbeat_ns: u64,
+    deadline: Option<u64>, max_frames: Option<u64>, hook: |PlayEvent| -> PlayApply from {}
+) -> SessionReport needs { Wire, std.tasks.Tasks, std.sys.Clock } {
+    let res: Result<SessionReport, SessionError> = try {
+        Result.Ok { value: run_session_with_hook(link, host, port, user, heartbeat_ns, deadline, max_frames, hook)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match res {
+        Result.Ok { value } => value,
+        Result.Err { .. } => {
+            assert false
+            SessionReport {
+                final_phase: Phase.Closed,
+                compression_on: false,
+                frames_sent: 0u64,
+                frames_received: 0u64,
+                keep_alives_answered: 0u64,
+                pings_answered: 0u64,
+                resource_packs_answered: 0u64,
+                teleports_confirmed: 0u64,
+                chunk_batches_answered: 0u64,
+            }
+        },
+    }
+}
+
+/// One offline session that must fail with a session error.
+fn run_hook_error(
+    link: WireLink, host: str, port: u16, user: str, heartbeat_ns: u64,
+    deadline: Option<u64>, max_frames: Option<u64>, hook: |PlayEvent| -> PlayApply from {}
+) -> SessionError needs { Wire, std.tasks.Tasks, std.sys.Clock } {
+    let res: Option<SessionError> = try {
+        let _ = run_session_with_hook(link, host, port, user, heartbeat_ns, deadline, max_frames, hook)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    match res {
+        Option.Some(e) => e,
+        Option.None => {
+            assert false
+            SessionError.Cancelled
+        },
+    }
+}
+
+test "a finished chunk batch is answered with chunk_batch_received" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks, Wire = Wire.Memory } {
+        let (client, server, keep) = memory_pair()
+        queue_main_flow(server)
+        expect_sent(Wire.send(server, chunk_batch_finished_frame(1u32)))
+        let report = run_hook_or_panic(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(17u64), { |_event| PlayApply.Ok })
+        assert report.chunk_batches_answered == 1u64
+        assert report.frames_received == 17u64
+        let want = expected_main_flow()
+        // chunk_batch_received: body = id 11 + f32 1.0, so frame = [5, 11, 63, 128, 0, 0]
+        want.push_bytes([5u8, 11u8, 63u8, 128u8, 0u8, 0u8])
+        let got = drain_wire(server)
+        expect_bytes(got.slice(0u64, got.len()), want.slice(0u64, want.len()))
+        Wire.close(move client)
+        Wire.close(move server)
+        release_memory(move keep)
+    }
+}
+
+test "a map chunk reaches the hook and a refused chunk stops the session" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks, Wire = Wire.Memory } {
+        let (client, server, keep) = memory_pair()
+        queue_main_flow(server)
+        let data = Vec.new<u8>()
+        data.push_bytes([16u8, 0u8])
+        expect_sent(Wire.send(server, map_chunk_frame(0i32, 0i32, move data)))
+        let err = run_hook_error(client, "127.0.0.1", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(17u64), { |event| match event { .Chunk(_) => PlayApply.BadChunk, _ => PlayApply.Ok } })
+        assert err == SessionError.ChunkDecode
         Wire.close(move client)
         Wire.close(move server)
         release_memory(move keep)
