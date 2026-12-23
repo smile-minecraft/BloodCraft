@@ -54,7 +54,7 @@ export MCBOT_CFLAGS MACOSX_DEPLOYMENT_TARGET
 all: verify
 
 verify: dirs toolchain codegen codegen-check unittest c-warnings dep-matrix \
-        blood-check blood-warnings blood-test ffi-thin-lib build smoke incremental
+        ffi-thin-lib blood-check blood-warnings blood-test build smoke incremental
 	@printf '\nverify: every Phase 0 gate passed\n'
 
 dirs:
@@ -105,7 +105,7 @@ c-warnings: dirs
 	@$(PYTHON) scripts/check-c-warnings.py --self-test
 	@$(PYTHON) scripts/check-c-warnings.py
 
-blood-warnings: dirs
+blood-warnings: dirs ffi-thin-lib
 	@$(PYTHON) scripts/check-blood-warnings.py --self-test
 	@$(PYTHON) scripts/check-blood-warnings.py
 
@@ -115,10 +115,10 @@ dep-matrix:
 	@$(PYTHON) scripts/check-dep-matrix.py
 
 # --- Blood: check, test, build ---------------------------------------------
-blood-check: dirs
+blood-check: dirs ffi-thin-lib
 	@$(BLOOD) check
 
-blood-test:
+blood-test: ffi-thin-lib
 	@$(BLOOD) test
 
 build: dirs ffi-thin-lib
