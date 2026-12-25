@@ -1,0 +1,362 @@
+namespace mc_core
+
+/// `position` teleporting the player to (x, y, z) with teleport id 7.
+fn position_frame(teleport_id: u32, x: f64, y: f64, z: f64) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_POSITION_ID))
+    let _ = mc_proto.put_play_position(mut body, mc_proto.PlayPosition {
+        teleport_id: teleport_id,
+        x: x,
+        y: y,
+        z: z,
+        dx: 0.0,
+        dy: 0.0,
+        dz: 0.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        flags: 0u32,
+    })
+    framed(body)
+}
+
+/// One section holding a single block state everywhere.
+fn push_fill_section(mut out: Vec<u8>, state: u8) {
+    out.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, state, 0u8, 0u8])
+}
+
+/// A 24-section Overworld column: stone below y = 64, air above.
+fn ground_column() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let section = 0u64
+    while section < 24u64 {
+        if section <= 7u64 {
+            push_fill_section(mut out, 1u8)
+        } else {
+            push_fill_section(mut out, 0u8)
+        }
+        section = section + 1u64
+    }
+    out
+}
+
+/// Everything the client wrote back to the server so far.
+fn drain_bytes(link: mc_proto.WireLink) -> Vec<u8> needs { mc_proto.Wire } {
+    let out = Vec.new<u8>()
+    loop {
+        let chunk = Vec.new<u8>()
+        match mc_proto.Wire.recv(link, 1_000_000u64, mut chunk) {
+            mc_proto.WireRecv.Data => out.push_bytes(chunk.slice(0u64, chunk.len())),
+            _ => return out,
+        }
+    }
+}
+
+priv struct SeenPosition {
+    x: f64,
+    y: f64,
+    z: f64,
+    flags: u8,
+}
+
+/// Reads the client's framed traffic and collects every serverbound position
+/// packet, asserting each frame and packet decodes cleanly.
+fn collect_positions(total: Vec<u8>) -> Vec<SeenPosition> {
+    let seen = Vec.new<SeenPosition>()
+    let at = 0u64
+    while at < total.len() {
+        let decoded: Result<(Vec<u8>, u64), mc_proto.Error> = try {
+            Result.Ok { value: mc_proto.get_frame(total.slice(0u64, total.len()), at, 2_000_000u64)? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        let moved = match decoded {
+            Result.Ok { value: (body, next) } => {
+                match mc_proto.packet_view(move body) {
+                    Option.Some(p) => {
+                        if p.id == std.u16.to_u32(mc_proto.PACKET_PLAY_TO_SERVER_POSITION_ID) {
+                            let at_fields = p.fields_at
+                            let body_bytes = p.body.slice(0u64, p.body.len())
+                            let parsed: Result<SeenPosition, mc_proto.PlayError> = try {
+                                let (v, _next) = mc_proto.get_play_server_position(body_bytes, at_fields)?
+                                Result.Ok { value: SeenPosition { x: v.x, y: v.y, z: v.z, flags: v.flags } }
+                            } catch {
+                                e => Result.Err { error: e }
+                            }
+                            match parsed {
+                                Result.Ok { value: packet } => seen.push(packet),
+                                Result.Err { .. } => assert false,
+                            }
+                        }
+                        next
+                    },
+                    Option.None => {
+                        assert false
+                        next
+                    },
+                }
+            },
+            Result.Err { .. } => {
+                assert false
+                total.len()
+            },
+        }
+        at = moved
+    }
+    seen
+}
+
+fn run_walk_result(link: mc_proto.WireLink, cfg: WalkConfig, deadline: Option<u64>) -> Result<SessionOutcome, ConnectFailure> needs { mc_proto.Wire, std.tasks.Tasks, std.sys.Clock } {
+    try {
+        Result.Ok { value: run_walk_on_link(
+            link, "localhost", 25565u16, "Player", 5_000_000_000u64,
+            deadline, Option.None, WALK_TICK_NS, cfg
+        )? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}
+
+test "block classes map vanilla state ids to physics states" {
+    let cls = BlockClass.new()
+    assert BlockClass.state_of(cls, 0u32) == physics.BLOCK_AIR
+    assert BlockClass.state_of(cls, 1u32) == physics.BLOCK_STONE
+    assert BlockClass.state_of(cls, 86u32) == physics.BLOCK_WATER
+    assert BlockClass.state_of(cls, 101u32) == physics.BLOCK_WATER
+    assert BlockClass.state_of(cls, 102u32) == physics.BLOCK_LAVA
+    assert BlockClass.state_of(cls, 2247u32) == physics.BLOCK_COBWEB
+    assert BlockClass.state_of(cls, 2248u32) == physics.BLOCK_AIR
+    assert BlockClass.state_of(cls, 12924u32) == physics.BLOCK_AIR
+    assert BlockClass.state_of(cls, 279u32) == physics.BLOCK_STONE
+    assert BlockClass.state_of(cls, 6927u32) == physics.BLOCK_ICE
+    assert BlockClass.state_of(cls, 12914u32) == physics.BLOCK_PACKED_ICE
+    assert BlockClass.state_of(cls, 15275u32) == physics.BLOCK_BLUE_ICE
+    assert BlockClass.state_of(cls, 12532u32) == physics.BLOCK_SLIME
+    assert BlockClass.state_of(cls, 6998u32) == physics.BLOCK_SOUL_SAND
+    assert BlockClass.state_of(cls, 21816u32) == physics.BLOCK_HONEY
+    assert BlockClass.state_of(cls, 15062u32) == physics.BLOCK_WATER
+    assert BlockClass.state_of(cls, 15294u32) == physics.BLOCK_WATER
+    assert BlockClass.state_of(cls, 999_999u32) == physics.BLOCK_STONE
+}
+
+test "position events track relative coordinates and count pulls by distance" {
+    let s = WorldSession.new()
+    let _ = WorldSession.apply_event(mut s, mc_proto.PlayEvent.Position(mc_proto.PlayPosition {
+        teleport_id: 1u32, x: 10.0, y: 64.0, z: 10.0,
+        dx: 0.0, dy: 0.0, dz: 0.0, yaw: 0.0, pitch: 0.0, flags: 0u32,
+    }))
+    assert WorldSession.has_position(s)
+    assert WorldSession.pulls(s) == 0u64
+    assert WorldSession.pos_x(s) == 10.0
+    // A correction under 0.1 blocks is not a pull.
+    let _ = WorldSession.apply_event(mut s, mc_proto.PlayEvent.Position(mc_proto.PlayPosition {
+        teleport_id: 1u32, x: 10.05, y: 64.0, z: 10.0,
+        dx: 0.0, dy: 0.0, dz: 0.0, yaw: 0.0, pitch: 0.0, flags: 0u32,
+    }))
+    assert WorldSession.pulls(s) == 0u64
+    // A relative x of +1 resolves against the stored position and pulls.
+    let _ = WorldSession.apply_event(mut s, mc_proto.PlayEvent.Position(mc_proto.PlayPosition {
+        teleport_id: 2u32, x: 1.0, y: 64.0, z: 10.0,
+        dx: 0.0, dy: 0.0, dz: 0.0, yaw: 0.0, pitch: 0.0, flags: 1u32,
+    }))
+    assert WorldSession.pulls(s) == 1u64
+    assert WorldSession.pos_x(s) == 11.05
+    assert WorldSession.pos_y(s) == 64.0
+    assert WorldSession.pos_z(s) == 10.0
+    // Repeating the same position again does not count.
+    let _ = WorldSession.apply_event(mut s, mc_proto.PlayEvent.Position(mc_proto.PlayPosition {
+        teleport_id: 3u32, x: 11.05, y: 64.0, z: 10.0,
+        dx: 0.0, dy: 0.0, dz: 0.0, yaw: 0.0, pitch: 0.0, flags: 0u32,
+    }))
+    assert WorldSession.pulls(s) == 1u64
+}
+
+test "a memory walk sends tick-rate position packets until it reaches the target" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        server_send(server, login_success_frame())
+        server_send(server, finish_configuration_frame())
+        server_send(server, play_login_frame("minecraft:overworld"))
+        server_send(server, map_chunk_frame(0i32, 0i32, ground_column()))
+        server_send(server, position_frame(7u32, 0.5, 64.0, 0.5))
+        server_send(server, chunk_batch_finished_frame(1u32))
+        let started = std.sys.Clock.now()
+        let ran = run_walk_result(client, WalkConfig.new(4.5, 64.0, 0.5), Option.Some(started + 15_000_000_000u64))
+        let elapsed = std.sys.Clock.now() - started
+        let total = drain_bytes(server)
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        let outcome = match ran {
+            Result.Ok { value } => value,
+            Result.Err { .. } => {
+                assert false
+                run_walk_placeholder()
+            },
+        }
+        assert outcome.dimension == "minecraft:overworld"
+        assert outcome.loaded_chunks == 1u64
+        assert outcome.teleports_confirmed == 1u64
+        assert outcome.has_position
+        assert outcome.pulls == 0u64
+        assert outcome.final_x >= 4.15 && outcome.final_x <= 4.85
+        assert std.f64.abs(outcome.final_y - 64.0) <= 0.2
+        assert std.f64.abs(outcome.final_z - 0.5) <= 0.5
+        let seen = collect_positions(total)
+        assert seen.len() >= 5u64
+        // Roughly 20 packets per second, not a burst and not a slow trickle.
+        let hz = seen.len() * 1_000_000_000u64 / elapsed
+        assert hz >= 12u64 && hz <= 32u64
+        let first = seen[0u64]
+        let last = seen[seen.len() - 1u64]
+        assert std.f64.abs(first.y - 64.0) <= 0.2
+        assert first.x < 1.0
+        assert last.x >= 4.15
+        let grounded = 0u64
+        let i = 0u64
+        while i < seen.len() {
+            let p = seen[i]
+            assert std.f64.abs(p.y - 64.0) <= 0.2
+            assert std.f64.abs(p.z - 0.5) <= 0.5
+            if (p.flags & 1u8) != 0u8 {
+                grounded = grounded + 1u64
+            }
+            i = i + 1u64
+        }
+        assert grounded * 2u64 >= seen.len()
+    }
+}
+
+test "a walk reports target_unloaded when the target chunk never arrives" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        server_send(server, login_success_frame())
+        server_send(server, finish_configuration_frame())
+        server_send(server, play_login_frame("minecraft:overworld"))
+        server_send(server, map_chunk_frame(0i32, 0i32, ground_column()))
+        server_send(server, position_frame(7u32, 0.5, 64.0, 0.5))
+        let started = std.sys.Clock.now()
+        let cfg = WalkConfig { target_x: 100.5, target_y: 64.0, target_z: 0.5, grace_ticks: 3u64 }
+        let ran = run_walk_result(client, cfg, Option.Some(started + 5_000_000_000u64))
+        let elapsed = std.sys.Clock.now() - started
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        let unloaded = match ran {
+            Result.Ok { .. } => false,
+            Result.Err { error } => match error {
+                ConnectFailure.TargetUnloaded => true,
+                _ => false,
+            },
+        }
+        assert unloaded
+        assert elapsed < 2_000_000_000u64
+    }
+}
+
+test "a walk reports target_unreachable when the target cell is solid" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        server_send(server, login_success_frame())
+        server_send(server, finish_configuration_frame())
+        server_send(server, play_login_frame("minecraft:overworld"))
+        server_send(server, map_chunk_frame(0i32, 0i32, ground_column()))
+        // One block in the goal cell: the walker must answer unreachable
+        // instead of spending its search budget looking for a way in.
+        server_send(server, block_change_frame(4i32, 64i32, 0i32, 1u32))
+        server_send(server, position_frame(7u32, 0.5, 64.0, 0.5))
+        let started = std.sys.Clock.now()
+        let ran = run_walk_result(client, WalkConfig { target_x: 4.5, target_y: 64.0, target_z: 0.5, grace_ticks: 5u64 }, Option.Some(started + 3_000_000_000u64))
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        let unreachable = match ran {
+            Result.Ok { .. } => false,
+            Result.Err { error } => match error {
+                ConnectFailure.TargetUnreachable => true,
+                _ => false,
+            },
+        }
+        assert unreachable
+    }
+}
+
+test "a walk reports walk_timeout when the deadline ends before arrival" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        server_send(server, login_success_frame())
+        server_send(server, finish_configuration_frame())
+        server_send(server, play_login_frame("minecraft:overworld"))
+        server_send(server, map_chunk_frame(0i32, 0i32, ground_column()))
+        server_send(server, position_frame(7u32, 0.5, 64.0, 0.5))
+        let started = std.sys.Clock.now()
+        let ran = run_walk_result(client, WalkConfig.new(12.5, 64.0, 0.5), Option.Some(started + 400_000_000u64))
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        let timed_out = match ran {
+            Result.Ok { .. } => false,
+            Result.Err { error } => match error {
+                ConnectFailure.WalkTimeout => true,
+                _ => false,
+            },
+        }
+        assert timed_out
+    }
+}
+
+fn run_walk_placeholder() -> SessionOutcome {
+    SessionOutcome {
+        world: WorldSession.new(),
+        dimension: "",
+        loaded_chunks: 0u64,
+        frames_sent: 0u64,
+        frames_received: 0u64,
+        keep_alives_answered: 0u64,
+        teleports_confirmed: 0u64,
+        chunk_batches_answered: 0u64,
+        has_position: false,
+        final_x: 0.0,
+        final_y: 0.0,
+        final_z: 0.0,
+        pulls: 0u64,
+    }
+}
+
+fn stand_at(x: f64, y: f64, z: f64) -> mc_proto.PlayEvent {
+    mc_proto.PlayEvent.Position(mc_proto.PlayPosition {
+        teleport_id: 8u32, x: x, y: y, z: z,
+        dx: 0.0, dy: 0.0, dz: 0.0, yaw: 0.0, pitch: 0.0, flags: 0u32,
+    })
+}
+
+test "a server correction of a few centimetres still moves the walker" {
+    // A body that sank 0.08 blocks into the ground cannot walk. The server
+    // answers every one of its moves with the right position, and that answer
+    // is the only thing that gets the body out again.
+    let world = stone_world()
+    let st = walk_state_new(WalkConfig.new(5.5, 64.0, 0.5))
+    walk_sync(mut st, world)
+    st.entity.y = 63.9216
+    walk_track(mut st, mut world)
+    let _ = WorldSession.apply_event(mut world, stand_at(0.5, 64.0, 0.5))
+    walk_sync(mut st, world)
+    assert st.entity.y == 64.0
+}
+
+test "a walker over ground that has not arrived stays where the server put it" {
+    // The join position comes before the chunk under it. Unknown ground read as
+    // air let the body fall into terrain that was solid all along.
+    let world = WorldSession.new()
+    let cls = BlockClass.new()
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Login {
+        dimension: 0u32, name: "minecraft:overworld", entity_id: 1i32,
+    })
+    let _ = WorldSession.apply_event(mut world, stand_at(0.5, 64.0, 0.5))
+    let st = walk_state_new(WalkConfig.new(0.5, 64.0, 0.5))
+    walk_sync(mut st, world)
+    for _ in 0i32..5i32 {
+        let _ = walk_rest(mut st, world, cls)
+        let _ = walk_tick(mut world, mut st, cls)
+    }
+    assert st.entity.y == 64.0
+}

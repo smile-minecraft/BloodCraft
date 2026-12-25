@@ -1,0 +1,137 @@
+namespace mc_core
+
+// The whole tick against the in-memory world, measured without a server.
+//
+// Run these with:
+//   blood bench -k bench_memory
+//
+// What is timed is one complete tick of the same core a live run drives: the
+// plan decides, the body moves under the physics, the particles cluster, and the
+// world answers every packet the tick sent. What is not timed is the setup a run
+// pays once — the block tables, the recipe book and the world's own column — and
+// that is measured on its own (bench_memory_world_setup) so the two are never
+// folded into one number.
+//
+// The tick path takes no clock and no task handle: everything it needs is in the
+// survivor and the world. That is why it can run thousands of ticks a second
+// with nothing wired around it, and why the same code is what the live run and
+// the replay call once per tick.
+
+/// The plan a bench run plays: the survival chain from its first step.
+fn bench_plan() -> Plan {
+    let planned = Plan.new()
+    assert planned.is_some()
+    planned ?? bench_plan()
+}
+
+/// A survivor with its block tables built, as a run has before its first tick.
+fn bench_survivor() -> Survivor {
+    survivor_new(move bench_plan(), 4000u32, 0u64)
+}
+
+/// One tick of the memory world: the world's events reach the rig, the tick
+/// decides and moves, and the packets it sent are answered. Returns the packets
+/// the tick sent, which is what a recording hashes beside the state.
+fn bench_memory_step(mut y: MemoryWorld, mut s: Survivor) -> Vec<Vec<u8>> needs { std.sys.Clock } {
+    for event in y.out {
+        assert Rig.hear(mut s.rig, event) == mc_proto.PlayApply.Ok
+    }
+    y.out.clear()
+    let sent: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    match survive_tick(mut s, Option.None) {
+        mc_proto.PlayReply.SendAll(bodies) => {
+            for body in bodies {
+                sent.push(body.clone())
+                MemoryWorld.read(mut y, body.clone())
+            }
+        },
+        _ => return sent,
+    }
+    MemoryWorld.pass(mut y)
+    sent
+}
+
+/// One iteration is one whole tick of a completion in the memory world; a
+/// finished chain starts again from a reset world.
+pub fn bench_memory_world_tick(mut b: std.perf.Bencher) -> u64 {
+    // The one service a tick reads is the clock, and the tick only reads it to
+    // stamp the step's report: the decisions come from the world and the tick
+    // count. A fixed clock is what a deterministic run wires, so nothing here
+    // depends on the wall.
+    let ticks = 0u64
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let y = memory_world_seeded(1u64)
+        let s = bench_survivor()
+        let joined = false
+        while b.step() {
+            if s.over {
+                memory_world_reset(mut y)
+                s = bench_survivor()
+                joined = false
+            }
+            if !joined {
+                MemoryWorld.join(mut y)
+                joined = true
+            }
+            let _ = bench_memory_step(mut y, mut s)
+            ticks = ticks + 1u64
+        }
+    }
+    ticks
+}
+
+/// The state hash a recorded tick keeps, on the same rig and plan the tick bench
+/// runs: what recording adds to a tick that is already being run.
+pub fn bench_memory_world_hash(mut b: std.perf.Bencher) -> u64 {
+    let s = bench_survivor()
+    let y = memory_world_seeded(1u64)
+    MemoryWorld.join(mut y)
+    for event in y.out {
+        assert Rig.hear(mut s.rig, event) == mc_proto.PlayApply.Ok
+    }
+    y.out.clear()
+    // Play a stretch first: hashing a rig that has never ticked says nothing
+    // about the rig a live run hashes, whose particle buffer and clusterer are
+    // full of the last seconds' work.
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let played = 0u32
+        while played < 400u32 {
+            let _ = bench_memory_step(mut y, mut s)
+            played = played + 1u32
+        }
+    }
+    let packets: Vec<Vec<u8>> = []
+    packets.push([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+    let hashed = 0u64
+    while b.step() {
+        let parts = hash_rig(s.rig, Step.label(s.plan.step), s.plan.retries, 0u32, packets.view_of())
+        let _ = recording_tick(parts)
+        hashed = hashed + 1u64
+    }
+    hashed
+}
+
+/// What a run pays once before its first tick: the block tables, the recipe
+/// book, the world's column and the connections the plan holds.
+pub fn bench_memory_world_setup(mut b: std.perf.Bencher) -> u64 {
+    let built = 0u64
+    while b.step() {
+        let y = memory_world_seeded(1u64)
+        let s = bench_survivor()
+        MemoryWorld.join(mut y)
+        built = built + std.u32.to_u64(s.rig.tick) + y.out.len()
+    }
+    built
+}
+
+/// Putting the world back between two runs, which a training loop pays per
+/// episode rather than per tick.
+pub fn bench_memory_world_reset(mut b: std.perf.Bencher) -> u64 {
+    let y = memory_world_seeded(1u64)
+    let resets = 0u64
+    while b.step() {
+        memory_world_reset(mut y)
+        resets = resets + 1u64
+    }
+    resets
+}

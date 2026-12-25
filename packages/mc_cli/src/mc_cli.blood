@@ -6,7 +6,7 @@ pub const VERSION: str = "0.1.0"
 fn report() -> i32 needs { std.sys.Stdio, mc_core.HostAbi } fails { std.sys.IoError } {
     let abi = mc_core.abi()
     let frames = mc_core.frame_count()
-    std.sys.Stdio.write_out("mcbot $VERSION wire-abi=$abi frames=$frames\n")?
+    std.sys.Stdio.write_out("bloodcraft $VERSION wire-abi=$abi frames=$frames\n")?
     0
 }
 
@@ -43,13 +43,13 @@ fn self_check() -> i32
     0
 }
 
-/// True for the three mode flags phase 0 shipped with. They keep their exact
+/// True for the three legacy diagnostic mode flags. They keep their exact
 /// output, because `make smoke` and the shared memory gate read those lines.
 fn is_mode_flag(flag: str) -> bool {
     flag == "--version" || flag == "--self-check" || flag == "--shm-roundtrip"
 }
 
-/// Runs one of the phase 0 modes and answers the exit code it always had.
+/// Runs one of the diagnostic modes and returns its exit code.
 fn run_mode(args: std.Vec<str>) -> u8
     needs { std.sys.Stdio, mc_core.Shm, mc_core.HostAbi } {
     let flag = args[0]
@@ -81,26 +81,60 @@ fn emit(outcome: Outcome) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    // The filesystem, the two read-only render services and the server
-    // session (unlinked until a protocol backend exists) are what the command
-    // table needs on top of the host the process already holds.
-    provide { std.sys.Host, mc_core.Shm, mc_core.HostAbi, SelftestScene, ServerSession.Missing } {
+    // The filesystem, the render services (including the optional Tier 2
+    // plugin loader) and the server session (the scripted session engine over
+    // real connections) are what the command table needs on top of the host
+    // the process already holds. Real worker threads let diff-test connect to
+    // both servers at once.
+    provide {
+        std.sys.Host, mc_core.Shm, mc_core.HostAbi, SelftestScene,
+        mc_render.RenderPlugin,
+    } {
         // std.os.args() yields only the program's own arguments, so the mode
         // flag is the first element when one was given.
         let args = std.os.args()
         let leading = if args.len() > 0u64 { args[0] } else { "" }
-        if is_mode_flag(leading) {
+        if leading == "shm-core" {
+            // The peer side of the SDK end-to-end tests, driven over the real
+            // mc_core shared-memory path instead of a Python reference peer.
+            run_shm_core(args)
+        } else if is_mode_flag(leading) {
             run_mode(args)
-        } else if leading == "record" {
-            // A recording is a simulation run: the synthetic feed stands in
-            // for a server and the virtual clock keeps it off the wall clock.
-            provide { SimulateLayers } {
-                emit(run(args))
+        } else if leading == "daemon" {
+            // Each bot blocks a thread of its own, so this needs real threads:
+            // the scheduler every other command runs on would run the first
+            // bot in place of the control loop.
+            provide { std.tasks.PoolTasks } {
+                emit(run_daemon(args.slice(1u64, args.len())))
+            }
+        } else if leading == "mcp" {
+            // The same goes for the bots of an MCP server and for its calls.
+            // Standard output belongs to the protocol, so a refusal goes to
+            // standard error.
+            provide { std.tasks.PoolTasks } {
+                run_mcp(args.slice(1u64, args.len()))
+            }
+        } else if leading == "login" {
+            // The transport is built from the command line, so that is checked
+            // here. The libraries behind it are looked for on first use, which is
+            // why no other command depends on them.
+            match plan_login(args.slice(1u64, args.len())) {
+                Result.Err { error: refusal } => emit(refusal),
+                Result.Ok { value: plan } => {
+                    let tls = plan.tls.clone()
+                    provide {
+                        mc_proto.Crypto, mc_proto.KeyWiper.Audited, mc_proto.Tls, mc_proto.TlsLink.System,
+                        mc_proto.Http.Tls(move tls)
+                    } {
+                        emit(run_login(plan))
+                    }
+                }
             }
         } else {
-            // Every other command that reaches the loop replays a recording,
-            // so the recorded words are the feed it reads.
-            provide { ReplayLayers } {
+            // Every other command runs against the machine as it is. The pool
+            // and ServerSession.Live let diff-test connect to both servers at
+            // once on real worker threads.
+            provide { std.tasks.PoolTasks, ServerSession.Live } {
                 emit(run(args))
             }
         }

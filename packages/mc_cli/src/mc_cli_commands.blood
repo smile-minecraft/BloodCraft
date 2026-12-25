@@ -64,10 +64,17 @@ fn refuse(command: str, message: str, json: bool) -> Outcome {
     }
 }
 
-/// The text `mcbot --help` prints, and what a bare `mcbot` prints instead of
+/// The text `bloodcraft --help` prints, and what a bare `bloodcraft` prints instead of
 /// guessing.
 pub fn usage_text() -> str {
-    "mcbot $VERSION -- Minecraft bot CLI\n\nUsage:\n  mcbot <command> [flags]\n  mcbot --version\n  mcbot --self-check\n  mcbot --shm-roundtrip <token>\n\nCommands:\n  connect         --host H [--port P] [--user U] [--auth offline|microsoft] [--duration-s N] [--query x,y,z] [--json]\n  daemon          [--socket PATH] [--max-bots N] [--render-plugin NAME] [--json]\n  mcp             [--transport stdio|sse] [--port P] [--json]\n  record          --out PATH [--ticks N] [--seed S] [--json]\n  replay          --trace PATH [--verify-hash] [--json]\n  diff-test       --server-a HOST --server-b HOST --scenario NAME [--json]\n  render-selftest --out PATH [--json]\n\nExit codes:\n  0 ok\n  1 the operation failed\n  2 the arguments were refused\n  3 the backend is not implemented yet\n"
+    "bloodcraft $VERSION -- Minecraft bot CLI\n\nUsage:\n  bloodcraft <command> [flags]\n  bloodcraft --version\n  bloodcraft --self-check\n  bloodcraft --shm-roundtrip <token>\n\nCommands:\n  connect         --host H [--port P] [--user U] [--auth offline|microsoft] [--duration-s N] [--query x,y,z] [--walk-to x,y,z] [--shm NAME] [--json]\n  dig             --host H --target x,y,z [--port P] [--user U] [--face N] [--tool NAME] [--efficiency N] [--stop-after N] [--abort-after N] [--duration-s N] [--json]\n  attack          --host H [--entity ID] [--near x,y,z] [--port P] [--user U] [--weapon NAME] [--swings N] [--interval N] [--use-item N] [--duration-s N] [--json]\n  particles       --host H [--port P] [--user U] [--duration-s N] [--json]\n  survive         --host H [--port P] [--user U] [--duration-s N] [--samples] [--json]\n  daemon          [--socket PATH] [--max-bots N] [--render-plugin PATH] [--json]\n  mcp             [--transport stdio|sse] [--port P] [--max-bots N] [--allow-raw-packets] [--json]\n  record          --out PATH [--duration-s N] [--host H] [--port P] [--user U] [--json]\n  replay          --trace PATH [--verify-hash] [--json]\n  diff-test       --server-a HOST --server-b HOST --scenario NAME [--json]\n  render-selftest --out PATH [--render-plugin PATH] [--assets-dir DIR] [--require-gpu] [--json]\n  login           [--client-id ID] [--ca-file PEM] [--timeout-s N] [--json]   (shows the account; saves nothing)\n\nA trace file a recording writes holds the server's own frames, so it also holds whatever
+that server said in chat and every player name it mentioned. Treat a recording as a
+transcript: do not share one you would not share the conversation behind it.
+A trace file is read as untrusted input: its magic, version, length and every record's
+size are checked, and a file that disagrees with any of them is refused with the number
+that was wrong.
+
+The daemon listens on ~/$SOCKET_DIR/$SOCKET_NAME unless --socket names another path, which must\nbe in a directory only you can enter. It reads one JSON request per line and answers\neach with one JSON line:\n  {\"command\":\"spawn\",\"host\":\"127.0.0.1\",\"port\":25565,\"user\":\"bot1\"}\n  {\"command\":\"list\"}\n  {\"command\":\"stop\",\"id\":1}\n  {\"command\":\"shutdown\"}\n\nAn MCP server runs its bots itself, up to $MAX_MCP_BOTS, and joins servers in offline mode only.\nIt talks over standard input and output, or over HTTP on 127.0.0.1 with --transport sse, and\nends every bot when the client leaves. Raw packets stay refused without --allow-raw-packets.\n\nExit codes:\n  0 ok\n  1 the operation failed\n  2 the arguments were refused\n  3 the backend is not implemented yet, or not available on this machine\n"
 }
 
 // ── connect ─────────────────────────────────────────────────────────────────
@@ -75,6 +82,8 @@ pub fn usage_text() -> str {
 /// The port a `connect` request uses when --port is left out. The user and
 /// the auth mode have the same kind of default, spelled where they are read.
 pub const DEFAULT_PORT: u16 = 25565u16
+/// The host a server command runs against when none is given.
+pub const DEFAULT_SERVER_HOST: str = "127.0.0.1"
 
 /// What `connect --auth microsoft` answers: online authentication needs a
 /// Microsoft device-code flow this build does not have yet.
@@ -85,10 +94,8 @@ pub const CONNECT_MICROSOFT: str = "microsoft authentication is not implemented"
 /// cannot drift apart.
 pub const MAX_CONNECT_DURATION_S: u64 = mc_core.MAX_DURATION_MS / 1000u64
 
-/// What `connect --shm` answers: the shared-memory observation channel is not
-/// wired into the connect command yet, so asking for it would promise a
-/// channel that is never created.
-pub const CONNECT_SHM_UNSUPPORTED: str = "--shm is not supported by connect: no shared-memory channel is created"
+/// What `connect --shm` answers when the channel name is not valid.
+pub const CONNECT_SHM_INVALID: str = "--shm must be a non-empty single-line channel name of at most 128 bytes"
 
 /// One `--query x,y,z` answer: the coordinate as it was given, and the block
 /// state the loaded world holds for it (`loaded` is false when that chunk
@@ -103,7 +110,7 @@ pub struct QueryAnswer {
     pub state: u32,
 }
 
-/// Flags of `mcbot connect`.
+/// Flags of `bloodcraft connect`.
 @derive(cli.Command)
 pub struct ConnectArgs {
     pub host: str,
@@ -112,11 +119,12 @@ pub struct ConnectArgs {
     pub auth: std.Option<str>,
     pub duration_s: std.Option<u64>,
     pub query: std.Vec<str>,
-    pub shm: bool,
+    pub walk_to: std.Option<str>,
+    pub shm: std.Option<str>,
     pub json: bool,
 }
 
-/// Structured answer of `mcbot connect --json`. `duration_s` is 0 when the
+/// Structured answer of `bloodcraft connect --json`. `duration_s` is 0 when the
 /// connection was left unbounded: it then runs until the server closes it.
 @derive(std.Json)
 pub struct ConnectReport {
@@ -138,16 +146,22 @@ pub struct ConnectReport {
     pub keep_alives_answered: u64,
     pub teleports_confirmed: u64,
     pub chunk_batches_answered: u64,
+    pub walk_to: str,
+    pub has_position: bool,
+    pub final_x: f64,
+    pub final_y: f64,
+    pub final_z: f64,
+    pub pulls: u64,
     pub queries: std.Vec<QueryAnswer>,
 }
 
-/// `mcbot connect --host H [--port P] [--user U] --auth offline [--duration-s N] [--query x,y,z] [--json]`
+/// `bloodcraft connect --host H [--port P] [--user U] --auth offline [--duration-s N] [--query x,y,z] [--walk-to x,y,z] [--shm NAME] [--json]`
 ///
 /// `H` is an IPv4 literal: the session layer resolves no names, so a host name
 /// comes back as a `bad_host` failure. `--duration-s` bounds the run in
 /// seconds; without it the connection stays open until the server closes it.
 pub fn run_connect(args: std.Vec<str>) -> Outcome
-    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, mc_core.Shm } {
     let json = wants_flag(args, "--json")
     let outcome = try {
         let parsed: ConnectArgs = cli.parse(args)?
@@ -230,7 +244,7 @@ fn answer_queries(
 
 /// The text `connect` prints when a session came back with a world.
 fn connect_text(report: ConnectReport) -> str {
-    let text = "connect: ok host=${report.host} port=${report.port} user=${report.user} auth=${report.auth} dimension=${report.dimension} loaded_chunks=${report.loaded_chunks} frames_sent=${report.frames_sent} frames_received=${report.frames_received} keep_alive=${report.keep_alives_answered} teleport_confirm=${report.teleports_confirmed} chunk_batches=${report.chunk_batches_answered}\n"
+    let text = "connect: ok host=${report.host} port=${report.port} user=${report.user} auth=${report.auth} dimension=${report.dimension} loaded_chunks=${report.loaded_chunks} frames_sent=${report.frames_sent} frames_received=${report.frames_received} keep_alive=${report.keep_alives_answered} teleport_confirm=${report.teleports_confirmed} chunk_batches=${report.chunk_batches_answered} position=${report.has_position} x=${report.final_x} y=${report.final_y} z=${report.final_z} pulls=${report.pulls}\n"
     for answer in report.queries {
         if answer.loaded {
             text.push("query ${answer.query} state=${answer.state}\n")
@@ -242,7 +256,7 @@ fn connect_text(report: ConnectReport) -> str {
 }
 
 fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome
-    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, mc_core.Shm } {
     if parsed.host == "" {
         return refuse("connect", "connect: --host must not be empty", json)
     }
@@ -254,7 +268,7 @@ fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome
     if auth != "offline" && auth != "microsoft" {
         return refuse("connect", "connect: --auth must be offline or microsoft, got '$auth'", json)
     }
-    let user = parsed.user.unwrap_or("mcbot")
+    let user = parsed.user.unwrap_or("bloodcraft")
     if user == "" {
         return refuse("connect", "connect: --user must not be empty", json)
     }
@@ -262,12 +276,25 @@ fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome
     if duration_s > MAX_CONNECT_DURATION_S {
         return refuse("connect", "connect: --duration-s must be at most ${MAX_CONNECT_DURATION_S} seconds", json)
     }
-    if parsed.shm {
-        return refuse("connect", "connect: $CONNECT_SHM_UNSUPPORTED", json)
+    let shm_enabled = parsed.shm is .Some(_)
+    if parsed.shm is .Some(name) {
+        if !mc_core.shm_name_valid(name) {
+            return refuse("connect", "connect: $CONNECT_SHM_INVALID", json)
+        }
     }
     let points = match connect_points(parsed.query.clone(), json) {
         Result.Ok { value } => value,
         Result.Err { error } => return error,
+    }
+    let walk_target: std.Option<(i64, i64, i64)> = match parsed.walk_to.clone() {
+        Option.Some(raw) => match parse_point(raw) {
+            Option.Some(point) => Option.Some(point),
+            Option.None => return refuse("connect", "connect: --walk-to must be x,y,z integers, got '$raw'", json),
+        },
+        Option.None => Option.None
+    }
+    if shm_enabled && walk_target is .Some(_) {
+        return refuse("connect", "connect: --shm cannot be combined with --walk-to", json)
     }
     if auth == "microsoft" {
         if json {
@@ -281,7 +308,7 @@ fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome
                 port: port,
                 user: user,
                 auth: auth,
-                shm: parsed.shm,
+                shm: shm_enabled,
                 duration_s: duration_s,
                 dimension: "",
                 loaded_chunks: 0u64,
@@ -290,6 +317,12 @@ fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome
                 keep_alives_answered: 0u64,
                 teleports_confirmed: 0u64,
                 chunk_batches_answered: 0u64,
+                walk_to: parsed.walk_to.unwrap_or(""),
+                has_position: false,
+                final_x: 0.0,
+                final_y: 0.0,
+                final_z: 0.0,
+                pulls: 0u64,
                 queries: Vec.new<QueryAnswer>(),
             }
             let text = std.json.encode(report)
@@ -297,11 +330,25 @@ fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome
         }
         return Outcome {
             code: EXIT_NOT_IMPLEMENTED,
-            text: "connect: $CONNECT_MICROSOFT host=${parsed.host} port=$port user=$user auth=$auth shm=${parsed.shm}\n",
+            text: "connect: $CONNECT_MICROSOFT host=${parsed.host} port=$port user=$user auth=$auth shm=${shm_enabled}\n",
         }
     }
     let answer: Result<mc_core.SessionOutcome, mc_core.ConnectFailure> = try {
-        Result.Ok { value: mc_core.connect_offline(parsed.host.clone(), port, user.clone(), duration_s * 1000u64)? }
+        let outcome = match parsed.shm.clone() {
+            Option.Some(name) => mc_core.connect_pilot_offline_outcome(
+                parsed.host.clone(), port, user.clone(), duration_s * 1000u64, Option.Some(name)
+            )?,
+            Option.None => match walk_target {
+                Option.Some((tx, ty, tz)) => mc_core.connect_walk_offline(
+                    parsed.host.clone(), port, user.clone(), duration_s * 1000u64,
+                    std.i64.to_f64(tx), std.i64.to_f64(ty), std.i64.to_f64(tz)
+                )?,
+                Option.None => mc_core.connect_offline(
+                    parsed.host.clone(), port, user.clone(), duration_s * 1000u64
+                )?,
+            },
+        }
+        Result.Ok { value: outcome }
     } catch {
         e => Result.Err { error: e }
     }
@@ -318,7 +365,7 @@ fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome
                 port: port,
                 user: user,
                 auth: auth,
-                shm: parsed.shm,
+                shm: shm_enabled,
                 duration_s: duration_s,
                 dimension: outcome.dimension,
                 loaded_chunks: outcome.loaded_chunks,
@@ -327,6 +374,12 @@ fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome
                 keep_alives_answered: outcome.keep_alives_answered,
                 teleports_confirmed: outcome.teleports_confirmed,
                 chunk_batches_answered: outcome.chunk_batches_answered,
+                walk_to: parsed.walk_to.unwrap_or(""),
+                has_position: outcome.has_position,
+                final_x: outcome.final_x,
+                final_y: outcome.final_y,
+                final_z: outcome.final_z,
+                pulls: outcome.pulls,
                 queries: answers,
             }
             if json {
@@ -349,7 +402,7 @@ fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome
                     port: port,
                     user: user,
                     auth: auth,
-                    shm: parsed.shm,
+                    shm: shm_enabled,
                     duration_s: duration_s,
                     dimension: "",
                     loaded_chunks: 0u64,
@@ -358,6 +411,12 @@ fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome
                     keep_alives_answered: 0u64,
                     teleports_confirmed: 0u64,
                     chunk_batches_answered: 0u64,
+                    walk_to: parsed.walk_to.unwrap_or(""),
+                    has_position: false,
+                    final_x: 0.0,
+                    final_y: 0.0,
+                    final_z: 0.0,
+                    pulls: 0u64,
                     queries: Vec.new<QueryAnswer>(),
                 }
                 let text = std.json.encode(report)
@@ -373,11 +432,7 @@ fn connect_outcome(move parsed: ConnectArgs, json: bool) -> Outcome
 
 // ── daemon ──────────────────────────────────────────────────────────────────
 
-/// What `daemon` reports while the control socket and the bot service behind
-/// it are still missing.
-pub const DAEMON_MISSING: str = "control socket and bot service backends are not implemented"
-
-/// Flags of `mcbot daemon`.
+/// Flags of `bloodcraft daemon`.
 @derive(cli.Command)
 pub struct DaemonArgs {
     pub socket: std.Option<str>,
@@ -386,181 +441,153 @@ pub struct DaemonArgs {
     pub json: bool,
 }
 
-/// Structured answer of `mcbot daemon --json`.
-@derive(std.Json)
-pub struct DaemonReport {
-    pub ok: bool,
-    pub command: str,
-    pub status: str,
-    pub exit_code: u8,
-    pub message: str,
-    pub detail: str,
+/// A `daemon` command line that passed every check.
+pub struct DaemonPlan {
     pub socket: str,
+    /// The socket is the default one, so its directory is bloodcraft's to make.
+    pub own_dir: bool,
     pub max_bots: u64,
-    pub render_plugin: str,
-    pub admitted: u64,
-    pub stopped: u64,
-    pub service_started: bool,
+    /// The --render-plugin path, empty when none was given. serve_daemon loads
+    /// and verifies it before the socket exists.
+    pub plugin: str,
+    pub json: bool,
 }
 
-/// `mcbot daemon [--socket PATH] [--max-bots N] [--render-plugin NAME] [--json]`
-pub fn run_daemon(args: std.Vec<str>) -> Outcome {
+/// `bloodcraft daemon [--socket PATH] [--max-bots N] [--render-plugin NAME] [--json]`
+///
+/// The one command that prints before it returns: a caller has to learn that
+/// the socket is there while the daemon is still running. That is also why
+/// `main` calls it directly instead of through [[run]].
+pub fn run_daemon(args: std.Vec<str>) -> Outcome
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Signals, std.tasks.Tasks, mc_render.RenderPlugin,
+    } {
+    match plan_daemon(args) {
+        Result.Ok { value } => serve_daemon(value.socket, value.own_dir, value.max_bots, value.plugin, value.json),
+        Result.Err { error } => error,
+    }
+}
+
+/// Reads a `daemon` command line, or answers what to print instead of serving.
+pub fn plan_daemon(args: std.Vec<str>) -> Result<DaemonPlan, Outcome> needs { std.sys.Env } {
     let json = wants_flag(args, "--json")
-    let outcome = try {
-        let parsed: DaemonArgs = cli.parse(args)?
-        daemon_outcome(move parsed, json)
+    let parsed: DaemonArgs = try {
+        cli.parse(args)?
     } catch {
-        cli.Usage { message } => { refuse("daemon", message, json) }
+        cli.Usage { message } => return Result.Err { error: refuse("daemon", message, json) }
     }
-    outcome
-}
-
-fn daemon_outcome(move parsed: DaemonArgs, json: bool) -> Outcome {
     let max_bots = parsed.max_bots.unwrap_or(1u64)
-    if max_bots == 0u64 {
-        return refuse("daemon", "daemon: --max-bots must be at least 1", json)
+    if max_bots == 0u64 || max_bots > MAX_DAEMON_BOTS {
+        return Result.Err { error: refuse("daemon", "daemon: --max-bots must be between 1 and ${MAX_DAEMON_BOTS}", json) }
     }
-    let socket = parsed.socket.unwrap_or("/tmp/mcbot.sock")
+    let own_dir = parsed.socket.is_none()
+    let given = if own_dir { default_socket_path() } else { parsed.socket.clone() }
+    let Option.Some(socket) = given else {
+        return Result.Err { error: refuse("daemon", "daemon: --socket is needed when HOME is not set", json) }
+    }
     if socket == "" {
-        return refuse("daemon", "daemon: --socket must not be empty", json)
+        return Result.Err { error: refuse("daemon", "daemon: --socket must not be empty", json) }
     }
+    // The presence is read before the value is moved out, so an explicit
+    // empty --render-plugin is told apart from none having been given.
+    let given_plugin = parsed.render_plugin.is_some()
     let plugin = parsed.render_plugin.unwrap_or("")
-    // The instance manager is real: it holds the slots --max-bots allows and
-    // refuses the first one past the cap. What it cannot do is start a bot,
-    // because the session backend behind a service is not written yet, so the
-    // fleet is released again instead of pretending to serve.
-    let fleet = Fleet.of(max_bots)
-    let capacity = fleet.capacity_of()
-    let index = 0u64
-    while index < capacity {
-        let _ = fleet.admit("slot-${index + 1u64}")
-        index = index + 1u64
+    if given_plugin && plugin == "" {
+        return Result.Err { error: refuse("daemon", "daemon: --render-plugin must not be empty", json) }
     }
-    let admitted = fleet.count()
-    let first = Service.of(1u64, "slot-1")
-    let start = first.start()
-    let stopped = fleet.shutdown()
-    if json {
-        let report = DaemonReport {
-            ok: false,
-            command: "daemon",
-            status: STATUS_NOT_IMPLEMENTED,
-            exit_code: EXIT_NOT_IMPLEMENTED,
-            message: DAEMON_MISSING,
-            detail: start.message.clone(),
-            socket: socket,
-            max_bots: max_bots,
-            render_plugin: plugin,
-            admitted: admitted,
-            stopped: stopped,
-            service_started: start.started,
-        }
-        let text = std.json.encode(report)
-        Outcome { code: EXIT_NOT_IMPLEMENTED, text: "${text}\n" }
-    } else {
-        Outcome {
-            code: EXIT_NOT_IMPLEMENTED,
-            text: "daemon: $DAEMON_MISSING socket=$socket max-bots=$max_bots render-plugin=$plugin admitted=$admitted stopped=$stopped\n",
-        }
-    }
+    Result.Ok { value: DaemonPlan { socket: socket, own_dir: own_dir, max_bots: max_bots, plugin: plugin, json: json } }
 }
 
 // ── mcp ─────────────────────────────────────────────────────────────────────
 
-/// What `mcp` reports while no transport exists.
-pub const MCP_MISSING: str = "MCP transport is not implemented"
-
-/// Flags of `mcbot mcp`.
+/// Flags of `bloodcraft mcp`.
 @derive(cli.Command)
 pub struct McpArgs {
     pub transport: std.Option<str>,
     pub port: std.Option<u16>,
+    pub max_bots: std.Option<u64>,
+    pub allow_raw_packets: bool,
     pub json: bool,
 }
 
-/// Structured answer of `mcbot mcp --json`.
-@derive(std.Json)
-pub struct McpReport {
-    pub ok: bool,
-    pub command: str,
-    pub status: str,
-    pub exit_code: u8,
-    pub message: str,
-    pub transport: str,
-    pub port: u16,
+/// How an MCP client reaches the server.
+@derive(Copy, Eq)
+pub enum McpTransport {
+    Stdio,
+    /// HTTP with server-sent events, on this loopback port.
+    Sse(u16),
 }
 
-/// `mcbot mcp [--transport stdio|sse] [--port P] [--json]`
-pub fn run_mcp(args: std.Vec<str>) -> Outcome {
+/// An `mcp` command line that passed every check.
+@derive(Copy)
+pub struct McpPlan {
+    pub transport: McpTransport,
+    pub max_bots: u64,
+    pub raw_packets: bool,
+}
+
+/// Reads an `mcp` command line, or answers what to print instead of serving.
+///
+/// `bloodcraft mcp [--transport stdio|sse] [--port P] [--max-bots N] [--allow-raw-packets] [--json]`
+pub fn plan_mcp(args: std.Vec<str>) -> Result<McpPlan, Outcome> {
     let json = wants_flag(args, "--json")
-    let outcome = try {
-        let parsed: McpArgs = cli.parse(args)?
-        mcp_outcome(move parsed, json)
+    let parsed: McpArgs = try {
+        cli.parse(args)?
     } catch {
-        cli.Usage { message } => { refuse("mcp", message, json) }
+        cli.Usage { message } => return Result.Err { error: refuse("mcp", message, json) }
     }
-    outcome
-}
-
-fn mcp_outcome(move parsed: McpArgs, json: bool) -> Outcome {
-    let transport = parsed.transport.unwrap_or("stdio")
-    if transport != "stdio" && transport != "sse" {
-        return refuse("mcp", "mcp: --transport must be stdio or sse, got '$transport'", json)
+    let word = parsed.transport.unwrap_or("stdio")
+    if word != "stdio" && word != "sse" {
+        return Result.Err { error: refuse("mcp", "mcp: --transport must be stdio or sse, got '$word'", json) }
     }
-    let port = parsed.port.unwrap_or(8765u16)
+    if word == "stdio" && parsed.port.is_some() {
+        return Result.Err { error: refuse("mcp", "mcp: --port needs --transport sse", json) }
+    }
+    let port = parsed.port.unwrap_or(mc_mcp.SSE_DEFAULT_PORT)
     if port == 0u16 {
-        return refuse("mcp", "mcp: --port must be between 1 and 65535", json)
+        return Result.Err { error: refuse("mcp", "mcp: --port must be between 1 and 65535", json) }
     }
-    if json {
-        let report = McpReport {
-            ok: false,
-            command: "mcp",
-            status: STATUS_NOT_IMPLEMENTED,
-            exit_code: EXIT_NOT_IMPLEMENTED,
-            message: MCP_MISSING,
-            transport: transport,
-            port: port,
-        }
-        let text = std.json.encode(report)
-        Outcome { code: EXIT_NOT_IMPLEMENTED, text: "${text}\n" }
-    } else {
-        Outcome {
-            code: EXIT_NOT_IMPLEMENTED,
-            text: "mcp: $MCP_MISSING transport=$transport port=$port\n",
-        }
+    let max_bots = parsed.max_bots.unwrap_or(mc_mcp.MAX_BOT_INSTANCES)
+    if max_bots == 0u64 || max_bots > MAX_MCP_BOTS {
+        return Result.Err { error: refuse("mcp", "mcp: --max-bots must be between 1 and ${MAX_MCP_BOTS}", json) }
     }
+    Result.Ok { value: McpPlan {
+        transport: if word == "sse" { McpTransport.Sse(port) } else { McpTransport.Stdio },
+        max_bots: max_bots,
+        raw_packets: parsed.allow_raw_packets,
+    } }
 }
 
-// ── record and replay ───────────────────────────────────────────────────────
+// ── record, replay and bench ───────────────────────────────────────────────
+//
+// `record` and `replay` drive the same survival core the live runs do. What a
+// recording holds is the wire, not a summary of it: a replay re-runs the
+// framing, the inflate, the plan, the physics and the particles on the recorded
+// bytes and compares every tick's state hash against the recording's.
 
-/// The layers a recording runs on: virtual time, the synthetic in-memory
-/// feed and a sink that adds no work of its own, so a simulated minute costs
-/// CPU rather than wall time.
-pub bundle SimulateLayers = {
-    runtime.VirtualClock, runtime.MemoryNet, runtime.NullSink, std.tasks.Tasks.Deterministic,
-}
+/// How long `record` lets the chain run when told nothing: long enough for the
+/// whole chain on an idle server, short enough that a stuck run ends.
+pub const RECORD_DEFAULT_DURATION_S: u64 = 120u64
 
-/// The layers a replay runs on: the same virtual time and deterministic
-/// tasks, fed by the recorded words instead of the synthetic feed, and a sink
-/// that recomputes the digest of every tick it is handed.
-pub bundle ReplayLayers = {
-    runtime.VirtualClock, runtime.ReplayNet, runtime.CheckingSink, std.tasks.Tasks.Deterministic,
-}
+/// The layers every CLI test wires that has no opinion of its own: the
+/// deterministic task pool, so nothing a test starts is scheduled by chance.
+pub bundle CliLayers = { std.tasks.Tasks.Deterministic, mc_render.RenderPlugin }
 
-/// Defaults of `mcbot record`: a sixty second run at 20 TPS from seed 1.
-pub const RECORD_DEFAULT_TICKS: u64 = runtime.RECORD_TICKS
-pub const RECORD_DEFAULT_SEED: u64 = 1u64
-
-/// Flags of `mcbot record`.
+/// Flags of `bloodcraft record`.
 @derive(cli.Command)
 pub struct RecordArgs {
+    /// Where the recording is written.
     pub out: str,
-    pub ticks: std.Option<u64>,
-    pub seed: std.Option<u64>,
+    /// How long the run may take, in seconds.
+    pub duration_s: std.Option<u64>,
+    pub host: std.Option<str>,
+    pub port: std.Option<u16>,
+    pub user: std.Option<str>,
     pub json: bool,
 }
 
-/// Structured answer of `mcbot record --json`.
+/// Structured answer of `bloodcraft record --json`.
 @derive(std.Json)
 pub struct RecordReport {
     pub ok: bool,
@@ -569,77 +596,102 @@ pub struct RecordReport {
     pub exit_code: u8,
     pub message: str,
     pub out: str,
+    pub version: u32,
     pub ticks: u64,
-    pub seed: u64,
-    pub chain: u64,
+    pub frames: u64,
     pub bytes: u64,
+    pub user: str,
+    pub host: str,
+    pub port: u16,
 }
 
-/// `mcbot record --out PATH [--ticks N] [--seed S] [--json]`
+/// `bloodcraft record --out PATH [--duration-s N] [--host H] [--port P] [--user U] [--json]`
+///
+/// Runs the survival chain against a server and writes everything a replay of it
+/// needs. The file holds the server's own frames and the run's tick hashes, so it
+/// also holds whatever the server said in chat and the names it mentioned: a
+/// recording is a transcript, not just a state dump.
 pub fn run_record(args: std.Vec<str>) -> Outcome
-    needs { std.sys.Fs, runtime.Clock, runtime.Network, runtime.StateSink, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let json = wants_flag(args, "--json")
     let outcome = try {
         let parsed: RecordArgs = cli.parse(args)?
         record_outcome(move parsed, json)
     } catch {
-        cli.Usage { message } => { refuse("record", message, json) }
+        cli.Usage { message } => refuse("record", message, json)
     }
     outcome
 }
 
 fn record_outcome(move parsed: RecordArgs, json: bool) -> Outcome
-    needs { std.sys.Fs, runtime.Clock, runtime.Network, runtime.StateSink, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     if parsed.out == "" {
         return refuse("record", "record: --out must not be empty", json)
     }
-    let out = parsed.out
-    let ticks = parsed.ticks.unwrap_or(RECORD_DEFAULT_TICKS)
-    if ticks == 0u64 {
-        return refuse("record", "record: --ticks must be at least 1", json)
+    let path = parsed.out
+    let host = parsed.host.unwrap_or("127.0.0.1")
+    let port = parsed.port.unwrap_or(DEFAULT_PORT)
+    let user = parsed.user.unwrap_or("bloodcraft")
+    let duration_s = parsed.duration_s.unwrap_or(RECORD_DEFAULT_DURATION_S)
+    if host == "" {
+        return refuse("record", "record: --host must not be empty", json)
     }
-    let seed = parsed.seed.unwrap_or(RECORD_DEFAULT_SEED)
-    let summary = runtime.run(runtime.live_config(ticks, seed))
-    if summary.status != runtime.STATUS_OK || summary.ticks != ticks {
-        let stopped = summary.ticks
-        let chain_stopped = summary.chain
-        return record_answer(record_verdict(
-            false,
-            "record: the simulated run stopped at tick ${stopped}",
-            out, stopped, seed, chain_stopped, 0u64,
-        ), json)
+    if port == 0u16 {
+        return refuse("record", "record: --port must be between 1 and 65535", json)
     }
-    let chain = summary.chain
-    let bytes = runtime.encode_record(runtime.recording_of(seed, summary))
-    let size = bytes.len()
-    let wrote = try {
-        std.sys.Fs.write(out, bytes)?
-        true
+    if user == "" {
+        return refuse("record", "record: --user must not be empty", json)
+    }
+    if duration_s == 0u64 || duration_s > SURVIVE_MAX_DURATION_S {
+        return refuse("record", "record: --duration-s must be between 1 and $SURVIVE_MAX_DURATION_S", json)
+    }
+    let run: Result<mc_core.RecordedRun, mc_core.ConnectFailure> = try {
+        Result.Ok { value: mc_core.connect_survival_recording(host.clone(), port, user.clone(), duration_s * 1000u64)? }
     } catch {
-        std.sys.IoError { .. } => false
+        e => Result.Err { error: e }
     }
-    if !wrote {
-        return record_answer(record_verdict(
-            false, "record: cannot write '${out}'", out, ticks, seed, chain, 0u64,
-        ), json)
+    let recorded = match move run {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let reason = mc_core.ConnectFailure.label(error)
+            return record_answer(record_verdict(
+                false, "record: failed reason=${reason}", path, 0u32, 0u64, 0u64, 0u64, user, host, port,
+            ), json)
+        },
     }
-    record_answer(record_verdict(
-        true,
-        "record: ok out=${out} ticks=${ticks} seed=${seed} chain=${chain} bytes=${size}",
-        out, ticks, seed, chain, size,
-    ), json)
+    let ticks = recorded.ticks.len()
+    let frames = mc_core.recorded_frames(recorded)
+    let wrote = mc_core.write_recording(recorded, path)
+    match wrote {
+        Result.Ok { value } => record_answer(record_verdict(
+            true,
+            record_message(path, ticks, frames, value, user, host, port),
+            path, mc_core.TRACE_VERSION, ticks, frames, value, user, host, port,
+        ), json),
+        Result.Err { error } => {
+            let why = mc_core.record_problem(error, path)
+            record_answer(record_verdict(false, why, path, mc_core.TRACE_VERSION, ticks, frames, 0u64, user, host, port), json)
+        },
+    }
 }
 
-/// One answer of `record` before the JSON or text form is chosen: the numbers
-/// the run produced and the code the process would exit with.
+/// The line `record` prints, which says where the file went, what it holds, and
+/// what a recording of a real server also contains.
+fn record_message(path: str, ticks: u64, frames: u64, bytes: u64, user: str, host: str, port: u16) -> str {
+    "record: ok out=${path} version=${mc_core.TRACE_VERSION} ticks=${ticks} frames=${frames} bytes=${bytes} user=${user} server=${host}:${port} note=this file holds the server's chat and the player names it sent"
+}
+
 fn record_verdict(
     ok: bool,
     message: str,
     out: str,
+    version: u32,
     ticks: u64,
-    seed: u64,
-    chain: u64,
+    frames: u64,
     bytes: u64,
+    user: str,
+    host: str,
+    port: u16,
 ) -> RecordReport {
     RecordReport {
         ok: ok,
@@ -648,10 +700,13 @@ fn record_verdict(
         exit_code: if ok { EXIT_OK } else { EXIT_FAILED },
         message: message.clone(),
         out: out.clone(),
+        version: version,
         ticks: ticks,
-        seed: seed,
-        chain: chain,
+        frames: frames,
         bytes: bytes,
+        user: user.clone(),
+        host: host.clone(),
+        port: port,
     }
 }
 
@@ -664,7 +719,7 @@ fn record_answer(report: RecordReport, json: bool) -> Outcome {
     Outcome { code: code, text: "${report.message}\n" }
 }
 
-/// Flags of `mcbot replay`.
+/// Flags of `bloodcraft replay`.
 @derive(cli.Command)
 pub struct ReplayArgs {
     pub trace: str,
@@ -672,11 +727,8 @@ pub struct ReplayArgs {
     pub json: bool,
 }
 
-/// Structured answer of `mcbot replay --json`.
+/// Structured answer of `bloodcraft replay --json`.
 @derive(std.Json)
-/// `chain` is the hash this replay ended on, `expected_chain` the one the
-/// recording carries, and `first_diff_tick` the first tick whose digest
-/// disagreed (the tick count itself when every tick agreed).
 pub struct ReplayReport {
     pub ok: bool,
     pub command: str,
@@ -686,14 +738,18 @@ pub struct ReplayReport {
     pub trace: str,
     pub verify_hash: bool,
     pub version: u32,
-    pub seed: u64,
-    pub ticks: u64,
-    pub replayed_ticks: u64,
-    pub chain: u64,
-    pub expected_chain: u64,
-    pub chain_match: bool,
-    pub digests_match: bool,
-    pub first_diff_tick: u64,
+    pub ticks_recorded: u64,
+    pub ticks_replayed: u64,
+    pub frames_recorded: u64,
+    pub frames_replayed: u64,
+    /// The first tick whose state disagreed, or the tick count when none did.
+    pub first_diff_tick: u32,
+    /// Which part of that tick disagrees, by name.
+    pub first_diff_part: str,
+    pub recorded_hash: u64,
+    pub replayed_hash: u64,
+    /// How long the replay took, in milliseconds.
+    pub replay_ms: u64,
 }
 
 /// The bytes read from `--trace`, or why they could not be read.
@@ -702,117 +758,127 @@ priv struct TraceBytes {
     bytes: std.Vec<u8>,
 }
 
-/// `mcbot replay --trace PATH [--verify-hash] [--json]`
+/// How large the file at `--trace` says it is, before anything reads it.
 ///
-/// The recording carries the seed, the tick count, the observation word of
-/// every tick, the digest every tick hashed to and the chain the run ended
-/// on. The replay runs those recorded words through the same loop and refuses
-/// to report success on a file that does not reproduce them.
+/// A trace is untrusted input, so its size is refused before the read rather
+/// than after: a path naming a gigabyte never becomes a gigabyte in memory. The
+/// read that follows still cannot be talked out of the cap, because the reader
+/// checks the length it was handed as well.
+priv struct TraceSize {
+    known: bool,
+    bytes: u64,
+}
+
+/// `bloodcraft replay --trace PATH [--verify-hash] [--json]`
+///
+/// Reads a recording, checks it, and runs it again on a virtual clock. With
+/// `--verify-hash` a single differing tick fails the command and names the tick
+/// and the part of the state that disagreed.
 pub fn run_replay(args: std.Vec<str>) -> Outcome
-    needs { std.sys.Fs, runtime.Clock, runtime.Network, runtime.StateSink, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let json = wants_flag(args, "--json")
     let outcome = try {
         let parsed: ReplayArgs = cli.parse(args)?
         replay_outcome(move parsed, json)
     } catch {
-        cli.Usage { message } => { refuse("replay", message, json) }
+        cli.Usage { message } => refuse("replay", message, json)
     }
     outcome
 }
 
 fn replay_outcome(move parsed: ReplayArgs, json: bool) -> Outcome
-    needs { std.sys.Fs, runtime.Clock, runtime.Network, runtime.StateSink, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if parsed.trace == "" {
         return refuse("replay", "replay: --trace must not be empty", json)
     }
     let path = parsed.trace
     let verify = parsed.verify_hash
+    let size = try {
+        TraceSize { known: true, bytes: std.sys.Fs.stat(path)?.len }
+    } catch {
+        std.sys.IoError { .. } => TraceSize { known: false, bytes: 0u64 }
+    }
+    if size.known {
+        let too_big = mc_core.trace_size_problem(size.bytes, path)
+        if too_big != "" {
+            return replay_answer(replay_verdict(
+                false, "replay: ${too_big}", path, verify,
+                0u32, 0u64, 0u64, 0u64, 0u64, 0u32, "none", 0u64, 0u64, 0u64,
+            ), json)
+        }
+    }
     let file = try {
         TraceBytes { ok: true, bytes: std.sys.Fs.read(path)? }
     } catch {
-        std.sys.IoError { .. } => { TraceBytes { ok: false, bytes: std.bytes.of_str("") } }
+        std.sys.IoError { .. } => TraceBytes { ok: false, bytes: std.bytes.of_str("") }
     }
     if !file.ok {
         return replay_answer(replay_verdict(
             false, "replay: cannot read trace '${path}'", path, verify,
-            0u32, 0u64, 0u64, 0u64, 0u64, 0u64, false, false, 0u64,
+            0u32, 0u64, 0u64, 0u64, 0u64, 0u32, "none", 0u64, 0u64, 0u64,
         ), json)
     }
-    let load = runtime.decode_record(file.bytes.view_of())
-    if load.code != runtime.RECORD_OK {
-        let problem = record_problem(
-            load.code, load.found_version, load.found_bytes, load.ticks, load.expected_bytes, path,
-        )
+    let load = mc_core.decode_trace(file.bytes.view_of())
+    if load.code != mc_core.TRACE_OK {
+        let why = mc_core.trace_problem(load, path)
         return replay_answer(replay_verdict(
-            false, problem, path, verify,
-            load.version, load.seed, load.ticks, 0u64, 0u64, load.chain, false, false, 0u64,
+            false, "replay: ${why}", path, verify,
+            load.found_version, 0u64, 0u64, 0u64, 0u64, 0u32, "none", 0u64, 0u64, 0u64,
         ), json)
     }
-    let version = load.version
-    let seed = load.seed
-    let ticks = load.ticks
-    let expected_chain = load.chain
-    let summary = runtime.run(runtime.replay_config(ticks, seed, load.trace.clone()))
-    let replayed = summary.ticks
-    let chain = summary.chain
-    let run_status = summary.status
-    let first_diff = runtime.first_difference(load.digests.view_of(), summary.digests.view_of())
-    let digests_match = summary.digests.len() == ticks && first_diff == ticks
-    let chain_match = chain == expected_chain
-    if run_status != runtime.STATUS_OK {
-        return replay_answer(replay_verdict(
-            false,
-            "replay: the replay stopped at tick ${replayed} with status ${run_status}",
-            path, verify, version, seed, ticks, replayed, chain, expected_chain,
-            chain_match, digests_match, first_diff,
-        ), json)
-    }
-    if !digests_match {
-        let recorded_digest = if first_diff < load.digests.len() { load.digests[first_diff] } else { 0u64 }
-        let replayed_digest = if first_diff < summary.digests.len() {
-            summary.digests[first_diff]
+    let version = load.found_version
+    let ticks_recorded = load.body.ticks.len()
+    let frames_recorded = load.body.frames.len()
+    let started = std.sys.Clock.now()
+    let replayed = mc_core.replay_trace(load.body)
+    let took = std.sys.Clock.now() - started
+    let replay_ms = took / 1_000_000u64
+    let outcome = replayed.outcome
+    if outcome.code != mc_core.REPLAY_OK {
+        let why = mc_core.replay_problem(outcome.code, outcome.first_diff_tick, outcome.first_diff_part)
+        // The two hashes belong to the one code that has them to show; a
+        // damaged frame or a run that stopped short has neither to compare.
+        let detail = if outcome.code == mc_core.REPLAY_HASH_MISMATCH {
+            "${why} (recorded ${outcome.recorded_hash} replayed ${outcome.replayed_hash})"
         } else {
-            0u64
+            why
         }
         return replay_answer(replay_verdict(
-            false,
-            "replay: tick ${first_diff} digest mismatch: recorded ${recorded_digest} replayed ${replayed_digest}",
-            path, verify, version, seed, ticks, replayed, chain, expected_chain,
-            chain_match, digests_match, first_diff,
+            false, "replay: ${detail}",
+            path, verify, version, ticks_recorded, std.u32.to_u64(outcome.ticks),
+            frames_recorded, outcome.frames,
+            outcome.first_diff_tick, mc_core.hash_part_name(outcome.first_diff_part),
+            outcome.recorded_hash, outcome.replayed_hash, replay_ms,
         ), json)
     }
-    if verify && !chain_match {
-        return replay_answer(replay_verdict(
-            false,
-            "replay: chain mismatch: recorded ${expected_chain} replayed ${chain}",
-            path, verify, version, seed, ticks, replayed, chain, expected_chain,
-            chain_match, digests_match, first_diff,
-        ), json)
+    let message = if verify {
+        "replay: ok trace=${path} ticks=${ticks_recorded} frames=${frames_recorded} hash=verified ms=${replay_ms} note=this file holds the server's chat and the player names it sent"
+    } else {
+        "replay: ok trace=${path} ticks=${ticks_recorded} frames=${frames_recorded} hash=matched ms=${replay_ms} note=this file holds the server's chat and the player names it sent"
     }
-    let hash_note = if verify { "verified" } else { "not-checked" }
     replay_answer(replay_verdict(
-        true,
-        "replay: ok trace=${path} ticks=${ticks} seed=${seed} chain=${chain} hash=${hash_note}",
-        path, verify, version, seed, ticks, replayed, chain, expected_chain,
-        chain_match, digests_match, first_diff,
+        true, message, path, verify, version, ticks_recorded, std.u32.to_u64(outcome.ticks),
+        frames_recorded, outcome.frames,
+        outcome.first_diff_tick, mc_core.hash_part_name(outcome.first_diff_part),
+        outcome.recorded_hash, outcome.replayed_hash, replay_ms,
     ), json)
 }
 
-/// One answer of `replay` before the JSON or text form is chosen.
 fn replay_verdict(
     ok: bool,
     message: str,
     trace: str,
     verify_hash: bool,
     version: u32,
-    seed: u64,
-    ticks: u64,
-    replayed_ticks: u64,
-    chain: u64,
-    expected_chain: u64,
-    chain_match: bool,
-    digests_match: bool,
-    first_diff_tick: u64,
+    ticks_recorded: u64,
+    ticks_replayed: u64,
+    frames_recorded: u64,
+    frames_replayed: u64,
+    first_diff_tick: u32,
+    first_diff_part: str,
+    recorded_hash: u64,
+    replayed_hash: u64,
+    replay_ms: u64,
 ) -> ReplayReport {
     ReplayReport {
         ok: ok,
@@ -823,14 +889,15 @@ fn replay_verdict(
         trace: trace.clone(),
         verify_hash: verify_hash,
         version: version,
-        seed: seed,
-        ticks: ticks,
-        replayed_ticks: replayed_ticks,
-        chain: chain,
-        expected_chain: expected_chain,
-        chain_match: chain_match,
-        digests_match: digests_match,
+        ticks_recorded: ticks_recorded,
+        ticks_replayed: ticks_replayed,
+        frames_recorded: frames_recorded,
+        frames_replayed: frames_replayed,
         first_diff_tick: first_diff_tick,
+        first_diff_part: first_diff_part.clone(),
+        recorded_hash: recorded_hash,
+        replayed_hash: replayed_hash,
+        replay_ms: replay_ms,
     }
 }
 
@@ -843,39 +910,16 @@ fn replay_answer(report: ReplayReport, json: bool) -> Outcome {
     Outcome { code: code, text: "${report.message}\n" }
 }
 
-/// Why a recording could not be read, naming the number the reader refused.
-fn record_problem(
-    code: u8,
-    found_version: u32,
-    found_bytes: u64,
-    ticks: u64,
-    expected_bytes: u64,
-    path: str,
-) -> str {
-    if code == runtime.RECORD_EMPTY {
-        return "replay: trace '${path}' is empty"
-    }
-    if code == runtime.RECORD_TRUNCATED {
-        return "replay: trace '${path}' is truncated: ${found_bytes} bytes is shorter than the ${expected_bytes} byte header"
-    }
-    if code == runtime.RECORD_BAD_MAGIC {
-        return "replay: trace '${path}' is not a recording (bad magic)"
-    }
-    if code == runtime.RECORD_BAD_VERSION {
-        return "replay: trace '${path}' has version ${found_version}, this build reads version ${runtime.RECORD_VERSION}"
-    }
-    if code == runtime.RECORD_BAD_LENGTH {
-        return "replay: trace '${path}' holds ${found_bytes} bytes but declares ${ticks} ticks (${expected_bytes} bytes expected)"
-    }
-    ""
-}
-
 // ── diff-test ───────────────────────────────────────────────────────────────
 
-/// What `diff-test` reports while no server-diff backend exists.
-pub const DIFF_TEST_MISSING: str = "server diff backend is not implemented"
+/// A parsed server address: host and port from a `host` or `host:port`
+/// argument. A bare host uses the default Minecraft port.
+pub struct ServerAddress {
+    pub host: str,
+    pub port: u16,
+}
 
-/// Flags of `mcbot diff-test`.
+/// Flags of `bloodcraft diff-test`.
 @derive(cli.Command)
 pub struct DiffTestArgs {
     pub server_a: str,
@@ -884,7 +928,7 @@ pub struct DiffTestArgs {
     pub json: bool,
 }
 
-/// Structured answer of `mcbot diff-test --json`.
+/// Structured answer of `bloodcraft diff-test --json`.
 @derive(std.Json)
 pub struct DiffTestReport {
     pub ok: bool,
@@ -904,19 +948,22 @@ pub struct DiffTestReport {
     pub inventory_differences: u64,
     pub particle_differences: u64,
     pub snapshot_differences: u64,
+    pub outcome_differences: u64,
+    pub blocks_dropped_a: u64,
+    pub blocks_dropped_b: u64,
     pub details: std.Vec<Difference>,
 }
 
-/// `mcbot diff-test --server-a HOST --server-b HOST --scenario FILE [--json]`
+/// `bloodcraft diff-test --server-a HOST[:PORT] --server-b HOST[:PORT] --scenario FILE [--json]`
 ///
-/// Reads the scenario file both servers replay, asks the server session
-/// service for every step's snapshot, and compares the two recordings. A
-/// scenario file that cannot be read, is not UTF-8 or fails validation is
-/// refused (exit 2 with the offending line); a missing server session backend
-/// reports "not implemented" (exit 3); any difference found between the two
-/// servers fails the run (exit 1) and is listed in the report.
+/// Reads the scenario file both servers replay, runs it against both servers
+/// at once through the server session service, and compares the two
+/// recordings. A scenario file that cannot be read, is not UTF-8 or fails
+/// validation is refused (exit 2 with the offending line); any difference
+/// found between the two servers fails the run (exit 1) and is listed in the
+/// report.
 pub fn run_diff_test(args: std.Vec<str>) -> Outcome
-    needs { std.sys.Fs, ServerSession } {
+    needs { std.sys.Fs, ServerSession, std.tasks.Tasks } {
     let json = wants_flag(args, "--json")
     let outcome = try {
         let parsed: DiffTestArgs = cli.parse(args)?
@@ -931,19 +978,105 @@ pub fn run_diff_test(args: std.Vec<str>) -> Outcome
 /// scenario that was read, shared by every way the run can end.
 priv struct DiffRun {
     server_a: str,
+    host_a: str,
+    port_a: u16,
     server_b: str,
+    host_b: str,
+    port_b: u16,
     scenario: str,
     scenario_version: u64,
     scenario_name: str,
 }
 
-fn diff_test_outcome(move parsed: DiffTestArgs, json: bool) -> Outcome
-    needs { std.sys.Fs, ServerSession } {
-    if parsed.server_a == "" {
-        return refuse("diff-test", "diff-test: --server-a must not be empty", json)
+priv fn parse_server_port(value: str) -> Option<u16> {
+    let parsed: Option<u16> = try {
+        Option.Some(std.num.parse_u16(value)?)
+    } catch {
+        std.Malformed { .. } => { Option.None }
+        std.Overflow { .. } => { Option.None }
     }
-    if parsed.server_b == "" {
-        return refuse("diff-test", "diff-test: --server-b must not be empty", json)
+    if parsed is .Some(port) {
+        if port == 0u16 {
+            return Option.None
+        }
+        return Option.Some(port)
+    }
+    Option.None
+}
+
+/// Splits a `host` or `host:port` server argument. A bare host uses the
+/// default Minecraft port; an empty host or port, a non-numeric port, port 0
+/// and any port above 65535 are refused.
+pub fn parse_server_address(text: str) -> Result<ServerAddress, str> {
+    if text == "" {
+        return Result.Err { error: "must not be empty" }
+    }
+    let parts = std.text.split(text, ":")
+    if parts.len() > 2u64 {
+        return Result.Err { error: "must be host or host:port, got '$text'" }
+    }
+    if parts.len() == 1u64 {
+        return Result.Ok { value: ServerAddress { host: text.clone(), port: DEFAULT_PORT } }
+    }
+    let host = parts[0].clone()
+    let raw_port = parts[1].clone()
+    if host == "" {
+        return Result.Err { error: "host must not be empty in '$text'" }
+    }
+    let port = match parse_server_port(raw_port.clone()) {
+        Option.Some(value) => value,
+        Option.None => {
+            return Result.Err {
+                error: "port must be a number from 1 to 65535, got '$raw_port'",
+            }
+        }
+    }
+    Result.Ok { value: ServerAddress { host: host, port: port } }
+}
+
+priv fn scenario_login_user(steps: [ScenarioStep]) -> str {
+    for step in steps {
+        if step.action == ACTION_JOIN && step.user != "" {
+            return step.user.clone()
+        }
+    }
+    "bloodcraft"
+}
+
+/// Gives one side of a same-server self-check its own <=16-byte offline name
+/// so two simultaneous connections do not kick each other as duplicate logins.
+priv fn disambiguate_login_user(base: str, suffix: str) -> str {
+    let max_len = 16u64
+    if base.len() + suffix.len() <= max_len {
+        return "${base}${suffix}"
+    }
+    let keep = max_len - suffix.len()
+    let prefix = std.text.Builder.with_capacity(keep)
+    let count = 0u64
+    for ch in std.text.chars(base) {
+        if count >= keep {
+            break
+        }
+        prefix.push_char(ch)
+        count = count + 1u64
+    }
+    let head = prefix.finish()
+    "${head}${suffix}"
+}
+
+fn diff_test_outcome(move parsed: DiffTestArgs, json: bool) -> Outcome
+    needs { std.sys.Fs, ServerSession, std.tasks.Tasks } {
+    let address_a = match parse_server_address(parsed.server_a.clone()) {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            return refuse("diff-test", "diff-test: --server-a $error", json)
+        }
+    }
+    let address_b = match parse_server_address(parsed.server_b.clone()) {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            return refuse("diff-test", "diff-test: --server-b $error", json)
+        }
     }
     if parsed.scenario == "" {
         return refuse("diff-test", "diff-test: --scenario must not be empty", json)
@@ -955,7 +1088,11 @@ fn diff_test_outcome(move parsed: DiffTestArgs, json: bool) -> Outcome
         }
         let run = DiffRun {
             server_a: parsed.server_a.clone(),
+            host_a: address_a.host.clone(),
+            port_a: address_a.port,
             server_b: parsed.server_b.clone(),
+            host_b: address_b.host.clone(),
+            port_b: address_b.port,
             scenario: parsed.scenario.clone(),
             scenario_version: 0u64,
             scenario_name: "",
@@ -969,24 +1106,23 @@ fn diff_test_outcome(move parsed: DiffTestArgs, json: bool) -> Outcome
     let step_count = scenario.steps.len()
     let run = DiffRun {
         server_a: parsed.server_a.clone(),
+        host_a: address_a.host.clone(),
+        port_a: address_a.port,
         server_b: parsed.server_b.clone(),
+        host_b: address_b.host.clone(),
+        port_b: address_b.port,
         scenario: parsed.scenario.clone(),
         scenario_version: scenario.version,
         scenario_name: scenario.name.clone(),
     }
     let steps = scenario.steps.view_of()
-    let answer_a = ServerSession.record(run.server_a, steps)
-    let answer_b = ServerSession.record(run.server_b, steps)
-    if answer_a.status == RECORD_NOT_IMPLEMENTED || answer_b.status == RECORD_NOT_IMPLEMENTED {
-        let message = if answer_a.status == RECORD_NOT_IMPLEMENTED {
-            answer_a.message
-        } else {
-            answer_b.message
-        }
-        return diff_answer(
-            run, false, EXIT_NOT_IMPLEMENTED, STATUS_NOT_IMPLEMENTED,
-            message, step_count, empty_comparison(), json,
-        )
+    let same_target = run.host_a == run.host_b && run.port_a == run.port_b
+    let base_user = if same_target { scenario_login_user(steps) } else { "" }
+    let user_a = if same_target { disambiguate_login_user(base_user.clone(), "_a") } else { "" }
+    let user_b = if same_target { disambiguate_login_user(base_user, "_b") } else { "" }
+    let (answer_a, answer_b) = all {
+        ServerSession.record(run.host_a.clone(), run.port_a, user_a, steps),
+        ServerSession.record(run.host_b.clone(), run.port_b, user_b, steps),
     }
     if answer_a.status != RECORD_OK {
         return diff_answer(
@@ -1051,12 +1187,15 @@ fn diff_answer(
             inventory_differences: comparison.inventory_differences,
             particle_differences: comparison.particle_differences,
             snapshot_differences: comparison.snapshot_differences,
+            outcome_differences: comparison.outcome_differences,
+            blocks_dropped_a: comparison.blocks_dropped_a,
+            blocks_dropped_b: comparison.blocks_dropped_b,
             details: comparison.differences.clone(),
         }
         let text = std.json.encode(report)
         Outcome { code: code, text: "${text}\n" }
     } else {
-        let head = "diff-test: $status server-a=${run.server_a} server-b=${run.server_b} scenario=${run.scenario} version=${run.scenario_version} name=${run.scenario_name} steps=$steps differences=$total position=${comparison.position_differences} block=${comparison.block_differences} inventory=${comparison.inventory_differences} particle=${comparison.particle_differences} snapshot=${comparison.snapshot_differences} message=$message"
+        let head = "diff-test: $status server-a=${run.server_a} server-b=${run.server_b} scenario=${run.scenario} version=${run.scenario_version} name=${run.scenario_name} steps=$steps differences=$total position=${comparison.position_differences} block=${comparison.block_differences} inventory=${comparison.inventory_differences} particle=${comparison.particle_differences} snapshot=${comparison.snapshot_differences} outcome=${comparison.outcome_differences} blocks-dropped-a=${comparison.blocks_dropped_a} blocks-dropped-b=${comparison.blocks_dropped_b} message=$message"
         let lines = difference_lines(comparison.differences)
         Outcome { code: code, text: "${head}\n${lines}" }
     }
@@ -1081,15 +1220,47 @@ pub const STATUS_FAILED: str = "failed"
 /// What `render-selftest` reports when the rendered frame carries no pixels.
 pub const RENDER_EMPTY: str = "render-selftest: rendered image is empty"
 
-/// Flags of `mcbot render-selftest`.
+/// The backend words of `render-selftest`: what actually drew the frame.
+pub const BACKEND_CPU_DDA: str = "cpu_dda"
+pub const BACKEND_GPU_VULKAN: str = "vulkan"
+
+/// The plugin-status words of `render-selftest --render-plugin`: where the
+/// plugin attempt ended. The four the operator reads most:
+///   not_configured    no --render-plugin was given; Tier 1 rendered alone
+///   loaded            the plugin rendered the frame
+///   fallback_missing  the plugin path exists on the command line only
+///   fallback_no_vulkan  the plugin loaded, but this host has no Vulkan device
+pub const PLUGIN_NOT_CONFIGURED: str = "not_configured"
+pub const PLUGIN_LOADED: str = "loaded"
+pub const PLUGIN_FALLBACK_MISSING: str = "fallback_missing"
+pub const PLUGIN_FALLBACK_ABI: str = "fallback_abi"
+pub const PLUGIN_FALLBACK_NO_VULKAN: str = "fallback_no_vulkan"
+pub const PLUGIN_FALLBACK_ERROR: str = "fallback_error"
+
+/// What `render-selftest` reports when --require-gpu is set and no Vulkan
+/// render happened. The reason rides along in the message.
+pub const RENDER_GPU_REQUIRED: str = "render-selftest: --require-gpu set and the Vulkan render did not happen: "
+
+/// Flags of `bloodcraft render-selftest`.
 @derive(cli.Command)
 pub struct RenderSelftestArgs {
     pub out: str,
+    /// Path of the Tier 2 plugin (`libbloodcraft_render.so`/.dylib); empty means
+    /// the Tier 1 CPU renderer alone, byte-identical to before the flag.
+    pub render_plugin: std.Option<str>,
+    /// Directory of local PNG block overrides for the plugin. Without
+    /// --render-plugin it changes nothing: Tier 1 has no textures.
+    pub assets_dir: std.Option<str>,
+    /// Refuse (exit 1) instead of falling back to Tier 1 when the Vulkan
+    /// render does not happen for any reason.
+    pub require_gpu: bool,
     pub json: bool,
 }
 
-/// Structured answer of `mcbot render-selftest --json`: the image size, the
-/// PNG byte count and the number of pixels every channel marks.
+/// Structured answer of `bloodcraft render-selftest --json`: the image size, the
+/// PNG byte count, the number of pixels every channel marks, and - since the
+/// Tier 2 plugin exists - which backend actually drew the frame and what
+/// happened to the plugin when one was asked for.
 @derive(std.Json)
 pub struct RenderSelftestReport {
     pub ok: bool,
@@ -1107,11 +1278,18 @@ pub struct RenderSelftestReport {
     pub light_pixels: u64,
     pub entity_pixels: u64,
     pub particle_pixels: u64,
+    /// What drew the frame: "cpu_dda" or "vulkan".
+    pub backend: str,
+    /// Where the --render-plugin attempt ended; "not_configured" when no
+    /// plugin was asked for.
+    pub plugin_status: str,
+    /// The Vulkan device the plugin rendered through, "" on the CPU backend.
+    pub device: str,
 }
 
-/// `mcbot render-selftest --out PATH [--json]`
+/// `bloodcraft render-selftest --out PATH [--render-plugin PATH] [--assets-dir DIR] [--require-gpu] [--json]`
 pub fn run_render_selftest(args: std.Vec<str>) -> Outcome
-    needs { std.sys.Fs, mc_render.World, mc_render.Entities } {
+    needs { std.sys.Fs, mc_render.World, mc_render.Entities, mc_render.RenderPlugin } {
     let json = wants_flag(args, "--json")
     let outcome = try {
         let parsed: RenderSelftestArgs = cli.parse(args)?
@@ -1122,36 +1300,220 @@ pub fn run_render_selftest(args: std.Vec<str>) -> Outcome
     outcome
 }
 
-/// Renders the built-in in-memory scene, checks the frame is not empty, writes
-/// the PNG to `--out` and reports the channel counts. A frame that fails the
-/// check is never written, and a refused write is exit 1 rather than a panic.
+/// One render attempt, whichever backend ends up drawing it: the PNG stream
+/// (empty on a refusal), the stats to report, and the three Tier 2 words
+/// that say what actually happened.
+struct RenderAttempt {
+    png: Vec<u8>,
+    stats: RenderStats,
+    backend: str,
+    plugin_status: str,
+    device: str,
+    /// Why a plugin attempt did not happen, when it did not; "" when it did.
+    fallback_reason: str,
+    /// True when the attempt produced a frame worth writing.
+    ok: bool,
+    /// The message a failed attempt should report; "" when ok.
+    message: str,
+}
+
+/// The status word of a plugin refusal, or "" for codes that never come
+/// from a plugin attempt.
+fn plugin_status_of(code: i32) -> str {
+    if code == mc_render.RENDER_NO_PLUGIN || code == mc_render.RENDER_NOT_LOADED {
+        PLUGIN_FALLBACK_MISSING
+    } else if code == mc_render.RENDER_ABI_MISMATCH {
+        PLUGIN_FALLBACK_ABI
+    } else if code == mc_render.RENDER_NO_VULKAN_DEVICE {
+        PLUGIN_FALLBACK_NO_VULKAN
+    } else {
+        PLUGIN_FALLBACK_ERROR
+    }
+}
+
+/// What a plugin refusal means in one readable line, so the report says why
+/// it fell back and not only that it did.
+fn plugin_reason(code: i32) -> str {
+    if code == mc_render.RENDER_NO_PLUGIN || code == mc_render.RENDER_NOT_LOADED {
+        "the plugin file is missing or is not a render plugin"
+    } else if code == mc_render.RENDER_ABI_MISMATCH {
+        "the plugin speaks another ABI version"
+    } else if code == mc_render.RENDER_NO_VULKAN_DEVICE {
+        "no Vulkan loader or physical device on this machine"
+    } else {
+        "the plugin refused the render (code ${code})"
+    }
+}
+
+/// A plugin PNG is complete when it starts with the PNG signature and the
+/// frame is not empty: the plugin has no channel counts to lean on, so the
+/// signature is the honest check.
+fn plugin_png_is_complete(png: Vec<u8>, width: u32, height: u32) -> bool {
+    if png.len() < 8u64 || width == 0u32 || height == 0u32 {
+        return false
+    }
+    let raw = png.view_of()
+    raw[0u64] == 137u8 && raw[1u64] == 80u8 && raw[2u64] == 78u8 && raw[3u64] == 71u8
+        && raw[4u64] == 13u8 && raw[5u64] == 10u8 && raw[6u64] == 26u8 && raw[7u64] == 10u8
+}
+
+/// The Tier 1 CPU attempt, on its own for the no-plugin path and as the
+/// fallback body when a plugin attempt refused.
+fn render_attempt_cpu() -> RenderAttempt needs { mc_render.World, mc_render.Entities } {
+    let frame = selftest_frame()
+    RenderAttempt {
+        png: frame.png,
+        stats: frame.stats,
+        backend: BACKEND_CPU_DDA,
+        plugin_status: PLUGIN_NOT_CONFIGURED,
+        device: "",
+        fallback_reason: "",
+        ok: frame.complete,
+        message: RENDER_EMPTY,
+    }
+}
+
+/// Renders through the Tier 2 plugin at `path`. A refusal is answered as a
+/// CPU-shaped attempt whose plugin words carry what happened, so the caller
+/// decides between fallback and --require-gpu failure.
+fn render_attempt_with_plugin(path: str, assets_dir: str) -> RenderAttempt
+    needs { mc_render.RenderPlugin, mc_render.World, mc_render.Entities } {
+    match mc_render.render_selftest(path, assets_dir, SELFTEST_WIDTH, SELFTEST_HEIGHT) {
+        Result.Ok { value: frame } => {
+            let ok = plugin_png_is_complete(frame.png, frame.width, frame.height)
+            let pixels = frame.width.to_u64() * frame.height.to_u64()
+            RenderAttempt {
+                png: frame.png,
+                stats: RenderStats {
+                    width: frame.width, height: frame.height,
+                    bytes: 0u64, pixels: pixels,
+                    depth_pixels: 0u64, block_pixels: 0u64, light_pixels: 0u64,
+                    entity_pixels: 0u64, particle_pixels: 0u64,
+                },
+                backend: BACKEND_GPU_VULKAN,
+                plugin_status: PLUGIN_LOADED,
+                device: frame.device,
+                fallback_reason: "",
+                ok: ok,
+                message: if ok { "" } else { RENDER_EMPTY },
+            }
+        }
+        Result.Err { error: code } => {
+            let attempt = render_attempt_cpu()
+            attempt.plugin_status = plugin_status_of(code)
+            attempt.fallback_reason = plugin_reason(code)
+            attempt
+        }
+    }
+}
+
+/// Renders the built-in in-memory scene - through the Tier 2 plugin when
+/// --render-plugin names one, on the Tier 1 CPU renderer otherwise or after
+/// an honest plugin refusal - checks the frame is not empty, writes the PNG
+/// to `--out` and reports the channel counts.
+///
+/// Without --render-plugin the behaviour, the text line and the exit codes
+/// are exactly the pre-Tier 2 ones. With --require-gpu a fallback to Tier 1
+/// is a failure instead: the operator asked for a GPU render and gets an
+/// honest no.
 fn render_selftest_outcome(move parsed: RenderSelftestArgs, json: bool) -> Outcome
-    needs { std.sys.Fs, mc_render.World, mc_render.Entities } {
+    needs { std.sys.Fs, mc_render.World, mc_render.Entities, mc_render.RenderPlugin } {
     let out = parsed.out
     if out == "" {
         return refuse("render-selftest", "render-selftest: --out must not be empty", json)
     }
-    let frame = selftest_frame()
-    let stats = frame.stats
-    if !frame.complete {
-        return render_selftest_answer(false, EXIT_FAILED, RENDER_EMPTY, out, stats, json)
-    }
-    if !write_frame(out, frame.png) {
-        return render_selftest_answer(
-            false, EXIT_FAILED, "render-selftest: cannot write $out", out, stats, json,
+    let plugin = parsed.render_plugin.unwrap_or("")
+    let assets = parsed.assets_dir.unwrap_or("")
+    // A path that walks out of itself is refused here, in the operator's own
+    // words: the plugin refuses it too (MCBOT_RENDER_BAD_ARGUMENT), but the
+    // CLI is where the flag was written, so the CLI is where the mistake is
+    // answered - exit 2, before any render is attempted.
+    if assets_escapes(assets) {
+        return refuse(
+            "render-selftest",
+            "render-selftest: --assets-dir $assets must not contain a '..' segment",
+            json,
         )
     }
-    render_selftest_answer(true, EXIT_OK, "wrote a PNG frame", out, stats, json)
+    let attempt = if plugin != "" {
+        render_attempt_with_plugin(plugin, assets)
+    } else {
+        render_attempt_cpu()
+    }
+    // A plugin attempt that refused falls back to Tier 1 and says why,
+    // unless --require-gpu turns the fallback into a refusal.
+    if plugin != "" && attempt.plugin_status != PLUGIN_LOADED {
+        if parsed.require_gpu {
+            return render_selftest_answer(
+                false, EXIT_FAILED, "${RENDER_GPU_REQUIRED}${attempt.fallback_reason}",
+                out, attempt.stats, BACKEND_CPU_DDA, attempt.plugin_status, "", json,
+            )
+        }
+        let reason = attempt.fallback_reason
+        let status = attempt.plugin_status
+        let fallback = render_attempt_cpu()
+        fallback.fallback_reason = reason
+        fallback.plugin_status = status
+        let attempt = fallback
+        return finish_render_attempt(attempt, out, json)
+    }
+    finish_render_attempt(attempt, out, json)
+}
+
+/// Whether an --assets-dir path names a way out of itself: any segment
+/// spelled ".." is a path the operator did not name, so it is refused.
+fn assets_escapes(dir: str) -> bool {
+    if dir == "" {
+        return false
+    }
+    let segments = std.text.split(dir, "/")
+    let i = 0u64
+    while i < segments.len() {
+        if segments[i] == ".." {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// The tail every render attempt shares: empty check, write, answer.
+fn finish_render_attempt(move attempt: RenderAttempt, out: str, json: bool) -> Outcome
+    needs { std.sys.Fs } {
+    if !attempt.ok {
+        return render_selftest_answer(
+            false, EXIT_FAILED, RENDER_EMPTY,
+            out, attempt.stats, attempt.backend, attempt.plugin_status, attempt.device, json,
+        )
+    }
+    let stats = attempt.stats
+    stats.bytes = attempt.png.len()
+    if !write_frame(out, attempt.png) {
+        return render_selftest_answer(
+            false, EXIT_FAILED, "render-selftest: cannot write $out",
+            out, stats, attempt.backend, attempt.plugin_status, attempt.device, json,
+        )
+    }
+    render_selftest_answer(
+        true, EXIT_OK, "wrote a PNG frame",
+        out, stats, attempt.backend, attempt.plugin_status, attempt.device, json,
+    )
 }
 
 /// One answer of `render-selftest`: JSON when asked for, a single line
-/// otherwise, always carrying the exit code it hands back.
+/// otherwise, always carrying the exit code it hands back. The Tier 2 words
+/// ride in the JSON always; the text line grows the backend/plugin suffix
+/// only when a plugin was asked for, so the no-plugin line stays the one
+/// earlier releases printed.
 fn render_selftest_answer(
     ok: bool,
     code: u8,
     message: str,
     out: str,
     stats: RenderStats,
+    backend: str,
+    plugin_status: str,
+    device: str,
     json: bool,
 ) -> Outcome {
     let status = if ok { STATUS_OK } else { STATUS_FAILED }
@@ -1172,14 +1534,25 @@ fn render_selftest_answer(
             light_pixels: stats.light_pixels,
             entity_pixels: stats.entity_pixels,
             particle_pixels: stats.particle_pixels,
+            backend: backend.clone(),
+            plugin_status: plugin_status.clone(),
+            device: device.clone(),
         }
         let text = std.json.encode(report)
         return Outcome { code: code, text: "${text}\n" }
     }
     let detail = if ok { "" } else { " message=$message" }
+    // The suffix appears only when a plugin was asked for, keeping the
+    // Tier 1 line byte-identical to the pre-Tier 2 one.
+    let tier2 = if plugin_status == PLUGIN_NOT_CONFIGURED {
+        ""
+    } else {
+        " backend=$backend plugin=$plugin_status"
+    }
+    let tier2 = if device == "" { tier2 } else { "${tier2} device=$device" }
     Outcome {
         code: code,
-        text: "render-selftest: $status out=$out width=${stats.width} height=${stats.height} bytes=${stats.bytes} pixels=${stats.pixels} depth=${stats.depth_pixels} block=${stats.block_pixels} light=${stats.light_pixels} entity=${stats.entity_pixels} particle=${stats.particle_pixels}$detail\n",
+        text: "render-selftest: $status out=$out width=${stats.width} height=${stats.height} bytes=${stats.bytes} pixels=${stats.pixels} depth=${stats.depth_pixels} block=${stats.block_pixels} light=${stats.light_pixels} entity=${stats.entity_pixels} particle=${stats.particle_pixels}$detail$tier2\n",
     }
 }
 
@@ -1187,11 +1560,13 @@ fn render_selftest_answer(
 
 /// Routes one command line to the command that owns it. Nothing here prints or
 /// exits: the exit code and the text come back to the caller, which is what
-/// lets the tests drive every command.
+/// lets the tests drive every command. `daemon` and `mcp` are not here for that
+/// reason: see [[run_daemon]] and [[run_mcp]].
 pub fn run(args: std.Vec<str>) -> Outcome
     needs {
-        std.sys.Fs, std.sys.Net, std.sys.Clock, mc_render.World, mc_render.Entities,
-        ServerSession, runtime.Clock, runtime.Network, runtime.StateSink, std.tasks.Tasks,
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, mc_render.World, mc_render.Entities,
+        mc_render.RenderPlugin,
+        ServerSession, std.tasks.Tasks, mc_core.Shm,
     } {
     let command = if args.len() > 0u64 { args[0] } else { "" }
     if command == "--help" || command == "-h" || command == "help" {
@@ -1204,11 +1579,17 @@ pub fn run(args: std.Vec<str>) -> Outcome
     if command == "connect" {
         return run_connect(tail)
     }
-    if command == "daemon" {
-        return run_daemon(tail)
+    if command == "dig" {
+        return run_dig(tail)
     }
-    if command == "mcp" {
-        return run_mcp(tail)
+    if command == "attack" {
+        return run_attack(tail)
+    }
+    if command == "particles" {
+        return run_particles(tail)
+    }
+    if command == "survive" {
+        return run_survive(tail)
     }
     if command == "record" {
         return run_record(tail)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import tempfile
 import unittest
 from unittest import mock
 
@@ -44,6 +45,10 @@ class ConfigDefaultsTest(unittest.TestCase):
         self.assertTrue(cfg.flat)
         self.assertFalse(cfg.accept_eula)
         self.assertEqual(cfg.data_dir, pathlib.Path(tsconfig.DEFAULT_DATA_DIR).resolve())
+        self.assertEqual(
+            cfg.data_dir,
+            pathlib.Path(os.path.join(tempfile.gettempdir(), "bloodcraft-testserver")).resolve(),
+        )
         self.assertEqual(cfg.jar_path, cfg.data_dir / "server-26.1.2.jar")
         self.assertEqual(cfg.manifest_url, tsconfig.DEFAULT_MANIFEST_URL)
         self.assertIn("launchermeta.mojang.com/mc/game/version_manifest_v2.json", cfg.manifest_url)
@@ -236,7 +241,7 @@ class ServerPropertiesTest(unittest.TestCase):
         self.assertTrue(text.endswith(chr(10)))
 
     def test_non_flat_world_switches_level_type(self) -> None:
-        cfg = _support.make_config(self.scratch, MCBOT_TEST_FLAT="0")
+        cfg = _support.make_config(self.scratch, BLOODCRAFT_TEST_FLAT="0")
         values = self.parse(render_server_properties(cfg))
         self.assertEqual(values["level-type"], "minecraft" + chr(92) + ":normal")
         self.assertEqual(values["generate-structures"], "true")

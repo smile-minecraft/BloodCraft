@@ -1,0 +1,376 @@
+namespace mc_proto
+
+/// Hex text to bytes, for the published test vectors. A malformed literal shows
+/// up as an empty buffer, which every vector assertion then fails loudly.
+fn hex_bytes(text: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let written = out.push_hex_decoded(text) ?? 0u64
+    let _consumed = written
+    out
+}
+
+/// Bytes to lowercase hex text.
+fn hex_text(bytes: [u8]) -> str {
+    let out = Vec.new<u8>()
+    let at = 0u64
+    while at < bytes.len() {
+        out.push(std.enc.hex_digit_lower((bytes[at] >> 4u8).to_u64()))
+        out.push(std.enc.hex_digit_lower((bytes[at] & 0x0fu8).to_u64()))
+        at = at + 1u64
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// NIST SP 800-38A, appendix F.3.7 / F.3.8: CFB8-AES128 with the standard key,
+/// IV and first plaintext block.
+const NIST_KEY: str = "2b7e151628aed2a6abf7158809cf4f3c"
+const NIST_IV: str = "000102030405060708090a0b0c0d0e0f"
+const NIST_PLAIN: str = "6bc1bee22e409f96e93d7e117393172a"
+const NIST_CIPHER: str = "3b79424c9c0dd436bace9e0ed4586a4f"
+/// The same appendix's CFB8-AES256 ciphertext for the same plaintext (F.3.17).
+/// This ABI offers AES-128 only, so an AES-128 path that produced this would be
+/// using the wrong key schedule; the assertion in the encrypt test is that it
+/// does not.
+const NIST_256_CIPHER: str = "dc1f1a8520a64db55fcc8ac554844e88"
+
+test "AES-128-CFB8 matches the NIST F.3.7 encrypt vector" {
+    provide { Crypto } {
+        let key = hex_bytes(NIST_KEY)
+        let iv = hex_bytes(NIST_IV)
+        let block = hex_bytes(NIST_PLAIN)
+        let cipher = cfb8_open(key.slice(0u64, key.len()), iv.slice(0u64, iv.len()), 1i32)?
+        let cipher = AesCfb8.apply(move cipher, mut block.slice_mut(0u64, block.len()))?
+        AesCfb8.close(move cipher)?
+        assert hex_text(block.slice(0u64, block.len())) == NIST_CIPHER
+        assert hex_text(block.slice(0u64, block.len())) != NIST_256_CIPHER
+    }
+}
+
+test "AES-128-CFB8 matches the NIST F.3.8 decrypt vector" {
+    provide { Crypto } {
+        let key = hex_bytes(NIST_KEY)
+        let iv = hex_bytes(NIST_IV)
+        let block = hex_bytes(NIST_CIPHER)
+        let cipher = cfb8_open(key.slice(0u64, key.len()), iv.slice(0u64, iv.len()), 0i32)?
+        let cipher = AesCfb8.apply(move cipher, mut block.slice_mut(0u64, block.len()))?
+        AesCfb8.close(move cipher)?
+        assert hex_text(block.slice(0u64, block.len())) == NIST_PLAIN
+    }
+}
+
+test "CFB8 keeps one feedback state across split calls, as a TCP stream does" {
+    provide { Crypto } {
+        let key = hex_bytes(NIST_KEY)
+        let iv = hex_bytes(NIST_IV)
+        let whole = hex_bytes(NIST_PLAIN)
+        let one = hex_bytes(NIST_PLAIN)
+        let two = hex_bytes(NIST_PLAIN)
+        // Five bytes, then the rest, on one handle.
+        let split = cfb8_open(key.slice(0u64, key.len()), iv.slice(0u64, iv.len()), 1i32)?
+        let split = AesCfb8.apply(move split, mut one.slice_mut(0u64, 5u64))?
+        let split = AesCfb8.apply(move split, mut two.slice_mut(5u64, two.len()))?
+        AesCfb8.close(move split)?
+        // The same sixteen bytes on one handle.
+        let at_once = cfb8_open(key.slice(0u64, key.len()), iv.slice(0u64, iv.len()), 1i32)?
+        let at_once = AesCfb8.apply(move at_once, mut whole.slice_mut(0u64, whole.len()))?
+        AesCfb8.close(move at_once)?
+        let joined = Vec.new<u8>()
+        joined.push_bytes(one.slice(0u64, 5u64))
+        joined.push_bytes(two.slice(5u64, two.len()))
+        assert hex_text(joined.slice(0u64, joined.len())) == hex_text(whole.slice(0u64, whole.len()))
+        assert hex_text(joined.slice(0u64, joined.len())) == NIST_CIPHER
+    }
+}
+
+test "a CFB8 handle refuses a key or IV of the wrong width" {
+    provide { Crypto } {
+        let short = hex_bytes("2b7e151628aed2a6abf7158809cf4f")
+        let refused = cfb8_encryptor(short.slice(0u64, short.len()))
+        let rejected = match refused {
+            Result.Ok { value } => {
+                // No value should exist here; close it so the linear rule holds.
+                AesCfb8.close(move value)?
+                false
+            },
+            Result.Err { error } => match error {
+                AuthError.CipherFailed => true,
+                _ => false,
+            },
+        }
+        assert rejected
+    }
+}
+
+test "the boundary reports the library it bound" {
+    provide { Crypto } {
+        assert crypto_available()
+        assert crypto_version() != 0u64
+        assert crypto_missing_symbol() == 0i32
+    }
+}
+
+/// A fresh shared secret as plain bytes, which only a test may ask for.
+fn fresh_secret_bytes(mut ledger: WipeLedger) -> Vec<u8> needs { Crypto, KeyWiper } {
+    match new_shared_secret(mut ledger) {
+        Result.Ok { value } => {
+            let out = Secret.with_bytes(value, { bytes => bytes.to_vec() })
+            Secret.wipe(move value, mut ledger)
+            out
+        },
+        Result.Err { .. } => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+test "a fresh shared secret is the AES-128 width and does not repeat" {
+    provide { Crypto, KeyWiper.Audited } {
+        let ledger = WipeLedger.open()
+        let first = fresh_secret_bytes(mut ledger)
+        let second = fresh_secret_bytes(mut ledger)
+        assert first.len() == SHARED_SECRET_BYTES
+        assert first.slice(0u64, first.len()) != second.slice(0u64, second.len())
+        WipeLedger.close(move ledger)?
+    }
+}
+
+test "the wipe path reports a library behind it" {
+    provide { Crypto } {
+        let buf = hex_bytes(NIST_KEY)
+        let written = wipe(mut buf.slice_mut(0u64, buf.len()))?
+        let _ok = written
+        assert buf[0] == 0u8
+        assert buf[15] == 0u8
+    }
+}
+
+// --- the session-server digest encoding ----------------------------------
+//
+// These are the digests the protocol documentation publishes for three known
+// names. They cover both signs of the two's-complement reading: `jeb_` hashes
+// to a value whose top bit is set, so it is the case a naive hex encoder gets
+// wrong, and `Notch` and `simon` cover the positive case at both bit lengths.
+// The encoding is pure Blood, so these vectors need no crypto library at all.
+
+test "signed_hex renders Notch's published digest" {
+    let digest = hex_bytes("4ed1f46bbe04bc756bcb17c0c7ce3e4632f06a48")
+    assert signed_hex(digest.slice(0u64, digest.len())) == "4ed1f46bbe04bc756bcb17c0c7ce3e4632f06a48"
+}
+
+test "signed_hex renders jeb_'s published digest with its minus sign" {
+    let digest = hex_bytes("8362a4ffbb3ecfef65a284a04a3ce83fd4b1d73f")
+    assert signed_hex(digest.slice(0u64, digest.len())) == "-7c9d5b0044c130109a5d7b5fb5c317c02b4e28c1"
+}
+
+test "signed_hex renders simon's published digest" {
+    let digest = hex_bytes("088e16a1019277b15d58faf0541e11910eb756f6")
+    assert signed_hex(digest.slice(0u64, digest.len())) == "88e16a1019277b15d58faf0541e11910eb756f6"
+}
+
+test "signed_hex drops a leading zero byte and renders all-zero as 0" {
+    let leading = hex_bytes("0000ff")
+    assert signed_hex(leading.slice(0u64, leading.len())) == "ff"
+    let zero = hex_bytes("000000")
+    assert signed_hex(zero.slice(0u64, zero.len())) == "0"
+    let empty = Vec.new<u8>()
+    assert signed_hex(empty.slice(0u64, 0u64)) == "0"
+}
+
+test "the server hash of an empty id, secret and key is the digest of nothing" {
+    provide { Crypto } {
+        // SHA-1 of the empty string with an empty id, an empty secret and an
+        // empty key: the digest of nothing, which fixes the concatenation as
+        // "id, secret, key" against a value anyone can recompute. Its first
+        // byte has the high bit set, so the signed reading is negative — which
+        // is exactly the case a plain hexdigest would get wrong.
+        let empty = Vec.new<u8>()
+        let hash = server_hash("", empty.slice(0u64, 0u64), empty.slice(0u64, 0u64))?
+        assert hash == "-25c65c11a194b4f2cdaa40106a9fe76f5027f8f7"
+    }
+}
+
+test "the server hash of 'Notch' as the server id is Notch's published digest" {
+    provide { Crypto } {
+        // The protocol's example uses the name as the hash input, so a server id
+        // of "Notch" with no secret and no key must reproduce its digest: it
+        // proves the id is hashed as its ASCII bytes, not re-encoded.
+        let empty = Vec.new<u8>()
+        let hash = server_hash("Notch", empty.slice(0u64, 0u64), empty.slice(0u64, 0u64))?
+        assert hash == "4ed1f46bbe04bc756bcb17c0c7ce3e4632f06a48"
+    }
+}
+
+test "the server hash of 'jeb_' keeps the sign the session server expects" {
+    provide { Crypto } {
+        let empty = Vec.new<u8>()
+        let hash = server_hash("jeb_", empty.slice(0u64, 0u64), empty.slice(0u64, 0u64))?
+        assert hash == "-7c9d5b0044c130109a5d7b5fb5c317c02b4e28c1"
+    }
+}
+
+// --- the protocol's key/IV rule ------------------------------------------
+//
+// Minecraft has no IV field: both peers key CFB8 with the shared secret in the
+// key slot and in the IV slot. This test pins that, because a random IV would
+// still pass the NIST vectors above while producing a session the server could
+// never decrypt.
+
+test "cfb8_encryptor keys CFB8 with the shared secret as both the key and the IV" {
+    provide { Crypto } {
+        // The NIST vector at key == IV. Encrypting with `cfb8_encryptor` must
+        // match encrypting with the explicit pair (key, key), which is what the
+        // protocol does; and it must NOT match the (key, NIST_IV) vector.
+        let secret = hex_bytes(NIST_KEY)
+        let block = hex_bytes(NIST_PLAIN)
+        let via_public = cfb8_encryptor(secret.slice(0u64, secret.len()))?
+        let via_public = AesCfb8.apply(move via_public, mut block.slice_mut(0u64, block.len()))?
+        AesCfb8.close(move via_public)?
+        let public_text = hex_text(block.slice(0u64, block.len()))
+
+        let expected = hex_bytes(NIST_PLAIN)
+        let explicit = cfb8_open(secret.slice(0u64, secret.len()), secret.slice(0u64, secret.len()), 1i32)?
+        let explicit = AesCfb8.apply(move explicit, mut expected.slice_mut(0u64, expected.len()))?
+        AesCfb8.close(move explicit)?
+        assert public_text == hex_text(expected.slice(0u64, expected.len()))
+
+        // And it is not the different-IV answer, which is what a random-IV API
+        // would have produced.
+        assert public_text != NIST_CIPHER
+    }
+}
+
+test "a decryptor opened the same way reverses what an encryptor produced" {
+    provide { Crypto } {
+        // A round trip over the whole standard block, which is the property a
+        // session relies on for every frame after the handshake.
+        let secret = hex_bytes(NIST_KEY)
+        let wire = hex_bytes(NIST_PLAIN)
+        let out = cfb8_encryptor(secret.slice(0u64, secret.len()))?
+        let out = AesCfb8.apply(move out, mut wire.slice_mut(0u64, wire.len()))?
+        AesCfb8.close(move out)?
+        let back = cfb8_decryptor(secret.slice(0u64, secret.len()))?
+        let back = AesCfb8.apply(move back, mut wire.slice_mut(0u64, wire.len()))?
+        AesCfb8.close(move back)?
+        assert hex_text(wire.slice(0u64, wire.len())) == NIST_PLAIN
+    }
+}
+
+// --- RSA entry points ----------------------------------------------------
+//
+// The three RSA functions are the ones that touch a server's key, so each gets
+// a test for what it must refuse. The fixtures are throwaway public keys kept
+// in tests/auth/crypto_contract.c for the same reason; here the point is that
+// the Blood wrapper maps each C code to its own `AuthError` instead of
+// flattening them all into "key rejected".
+
+/// A real 1024-bit RSA SubjectPublicKeyInfo: the width the vanilla server
+/// generates, so it must be accepted and reported at 128 bytes.
+const RSA_1024_DER: str = "30819f300d06092a864886f70d010101050003818d0030818902818100d1ad8dafa7953b60b04091eff95275ffeafe66d3e8fda062216b7061e0b5c187f48c35372cee92740a574181eda69d813b9391478d60c0e707abcfd1fc034edf29a3e39b209899432a3dade005c142b9f4468a5036dc69fc8d1e86bec4e197c18289ddeb7e1334cf236d1903e53887e2a24bffc55f37b172ae6bbf35a6d14e990203010001"
+
+/// An EC P-256 SubjectPublicKeyInfo: parses as a key, is not RSA.
+const EC_DER: str = "3059301306072a8648ce3d020106082a8648ce3d03010703420004f86f205c38ddb99467358ff84606bc52d27535ab62f95e1387e412534ea8ea8898d5f7a0ae73af92d4fb8cdb4e642fbdb53092113cb3aa30f1347ca71cc49e08"
+
+/// A 512-bit RSA key: real RSA, below the protocol's floor.
+const RSA_512_DER: str = "305c300d06092a864886f70d0101010500034b003048024100c5872da7faf421c57d45b74e333146a5082f18c1cd7314de42e6ecc79188d272439a29e2f997f21ee6e2bf5af0d53a33c1c52c7c9f61125167e9fa4fa10c116f0203010001"
+
+test "rsa_key_bytes reports the width of a 1024-bit server key" {
+    provide { Crypto } {
+        let der = hex_bytes(RSA_1024_DER)
+        let width = rsa_key_bytes(der.slice(0u64, der.len()))?
+        assert width == 128u64
+    }
+}
+
+test "rsa_key_bytes refuses a non-RSA key as KeyRejected" {
+    provide { Crypto } {
+        let der = hex_bytes(EC_DER)
+        match rsa_key_bytes(der.slice(0u64, der.len())) {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => match error {
+                AuthError.KeyRejected => assert true,
+                _ => assert false,
+            },
+        }
+    }
+}
+
+test "rsa_key_bytes refuses a key below the protocol floor" {
+    provide { Crypto } {
+        let der = hex_bytes(RSA_512_DER)
+        match rsa_key_bytes(der.slice(0u64, der.len())) {
+            Result.Ok { value } => {
+                // If a 512-bit key were accepted the width would be 64, which is
+                // what the review asked to be refused.
+                assert value != 64u64
+            },
+            Result.Err { error } => match error {
+                AuthError.KeyRejected => assert true,
+                _ => assert false,
+            },
+        }
+    }
+}
+
+test "encrypt_shared_secret produces a ciphertext of the key width" {
+    provide { Crypto, KeyWiper.Audited } {
+        let ledger = WipeLedger.open()
+        let der = hex_bytes(RSA_1024_DER)
+        let secret = fresh_secret_bytes(mut ledger)
+        WipeLedger.close(move ledger)?
+        let cipher = encrypt_shared_secret(der.slice(0u64, der.len()), secret.slice(0u64, secret.len()))?
+        assert cipher.len() == 128u64
+        // PKCS#1 v1.5 padding is randomised, so two runs must differ.
+        let again = encrypt_shared_secret(der.slice(0u64, der.len()), secret.slice(0u64, secret.len()))?
+        assert cipher.slice(0u64, cipher.len()) != again.slice(0u64, again.len())
+    }
+}
+
+test "encrypt_shared_secret refuses a non-RSA key before using the secret" {
+    provide { Crypto, KeyWiper.Audited } {
+        let ledger = WipeLedger.open()
+        let der = hex_bytes(EC_DER)
+        let secret = fresh_secret_bytes(mut ledger)
+        WipeLedger.close(move ledger)?
+        match encrypt_shared_secret(der.slice(0u64, der.len()), secret.slice(0u64, secret.len())) {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => match error {
+                AuthError.KeyRejected => assert true,
+                _ => assert false,
+            },
+        }
+    }
+}
+
+test "verify_signature reports a wrong signature as not-verified, not an error" {
+    provide { Crypto } {
+        let der = hex_bytes(RSA_1024_DER)
+        let message = hex_bytes("68656c6c6f")
+        let signature = zeros(128u64)
+        let verified = verify_signature(
+            der.slice(0u64, der.len()),
+            message.slice(0u64, message.len()),
+            signature.slice(0u64, signature.len()),
+        )?
+        assert verified == false
+    }
+}
+
+test "verify_signature refuses a non-RSA key as KeyRejected" {
+    provide { Crypto } {
+        let der = hex_bytes(EC_DER)
+        let message = hex_bytes("68656c6c6f")
+        let signature = zeros(16u64)
+        match verify_signature(
+            der.slice(0u64, der.len()),
+            message.slice(0u64, message.len()),
+            signature.slice(0u64, signature.len()),
+        ) {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => match error {
+                AuthError.KeyRejected => assert true,
+                _ => assert false,
+            },
+        }
+    }
+}

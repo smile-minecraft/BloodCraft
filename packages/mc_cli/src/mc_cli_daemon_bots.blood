@@ -1,0 +1,242 @@
+namespace mc_cli
+
+// ── bots ────────────────────────────────────────────────────────────────────
+// A bot is one offline-mode session on a worker thread. The control loop hands
+// a worker a [[Seat]] and gets one [[SessionReport]] back when that session is
+// over; in between it can only raise the seat's stop flag. A session therefore
+// never waits on the control socket, and one bot's failure reaches the loop as
+// a report about that bot alone.
+
+/// The session thread is running. It says nothing about how far the login got.
+pub const BOT_RUNNING: str = "running"
+/// The bot was told to stop and its session has not returned yet.
+pub const BOT_STOPPING: str = "stopping"
+/// The daemon ended the session because a client asked for it.
+pub const BOT_STOPPED: str = "stopped"
+/// The session is over and nobody here asked for it: the reason says whether
+/// it never connected, lost its server, or was let go by it.
+pub const BOT_ENDED: str = "ended"
+
+/// Reason of a bot that was stopped on request.
+pub const REASON_STOP: str = "stop_requested"
+/// Reason of a bot whose session returned without a failure. Every other reason
+/// is a [[mc_core.ConnectFailure]] label.
+pub const REASON_ENDED: str = "session_ended"
+
+/// How many finished bots `list` still explains. The oldest is forgotten first,
+/// so a daemon that starts and stops bots for weeks holds no more than this.
+pub const FINISHED_KEPT: u64 = 32u64
+
+/// How long a bot's TCP connect may take. The kernel's own limit is over a
+/// minute.
+pub const BOT_CONNECT_NS: u64 = 15_000_000_000u64
+
+/// How often a pending connect looks at the stop flag.
+const STOP_POLL_NS: u64 = 20_000_000u64
+
+/// What a worker needs to run one bot, shared with the control loop.
+pub struct Seat {
+    pub id: u64,
+    pub host: str,
+    pub port: u16,
+    pub user: str,
+    pub shm: Option<str>,
+    pub stop: std.sync.Atomic<bool>,
+}
+
+/// Whether the control loop asked this bot to stop.
+fn Seat.stopping(seat: std.sync.Shared<Seat>) -> bool {
+    std.sync.Shared.with(seat) { s => s.stop.load(std.sync.Ordering.Acquire) }
+}
+
+/// Asks the bot in this seat to stop. Its session notices within one read slice.
+pub fn Seat.request_stop(seat: std.sync.Shared<Seat>) {
+    std.sync.Shared.with(seat) { s => s.stop.store(true, std.sync.Ordering.Release) }
+}
+
+/// Gives one hold on a seat back. A named function because a layer can only
+/// defer a call to one.
+pub fn Seat.release(move seat: std.sync.Shared<Seat>) {
+    std.sync.Shared.release(move seat)
+}
+
+/// The network one bot sees: the host's, until the bot is told to stop. From
+/// then on every read fails, which is how a session that knows nothing of the
+/// daemon ends. Cancelling the bot's task instead would not do: a task cancels
+/// the scope it was forked in, and every bot shares that one.
+layer BotNet(move seat: std.sync.Shared<Seat>): std.sys.Net needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer Seat.release(move seat)
+    fn connect(addr: std.sys.SocketAddr, _timeout: std.Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        dial(seat, addr)?
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if Seat.stopping(seat) {
+            fail stop_error()
+        }
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    ..
+}
+
+/// What a bot's socket answers once the bot was told to stop.
+fn stop_error() -> std.sys.IoError {
+    std.sys.IoError { kind: .BrokenPipe, path: "" }
+}
+
+/// Connects within [[BOT_CONNECT_NS]], and gives up early when the bot is told
+/// to stop: a plain connect to a host that never answers would hold the stop,
+/// and the daemon's own shutdown, for as long as the kernel keeps trying.
+fn dial(seat: std.sync.Shared<Seat>, addr: std.sys.SocketAddr) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = match std.sys.Net.connect_start(addr)? {
+        .Connected { fd } => fd,
+        .InProgress { fd } => {
+            errdefer std.sys.Net.close_quiet(move fd)
+            await_connect(seat, fd)?
+            fd
+        },
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, false)?
+    fd
+}
+
+/// Waits for a started connect to finish one way or the other.
+fn await_connect(seat: std.sync.Shared<Seat>, fd: std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Writable))?
+    let events: std.Vec<std.sys.PollEvent> = std.Vec.with_capacity(1u64)
+    let deadline = std.sys.Clock.now() + BOT_CONNECT_NS
+    while std.sys.Poll.wait(mut poller, mut events, .Some(STOP_POLL_NS))? == 0u64 {
+        if Seat.stopping(seat) {
+            fail stop_error()
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail std.sys.IoError { kind: .TimedOut, path: "" }
+        }
+    }
+    std.sys.Net.connect_finish(fd)?
+}
+
+/// Closes a readiness queue; there is nothing to do about one that refuses.
+fn close_poller(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// How one bot's session ended.
+pub struct SessionReport {
+    pub id: u64,
+    pub status: str,
+    pub reason: str,
+}
+
+/// Runs seats until the channel closes: one session at a time, one report each.
+pub fn bot_worker(seats: std.sync.Channel<std.sync.Shared<Seat>>, reports: std.sync.Channel<SessionReport>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let seat: std.sync.Shared<Seat> = try {
+            std.sync.Channel.recv(seats)?
+        } catch {
+            std.sync.ChannelClosed { .. } => return
+        }
+        let report = run_seat(seat)
+        Seat.release(move seat)
+        // The channel is unbounded and outlives every worker, so a report has
+        // nothing to be refused for.
+        let _ = reports.try_send(move report)
+    }
+}
+
+/// Runs the session of one seat to its end.
+fn run_seat(seat: std.sync.Shared<Seat>) -> SessionReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let (id, host, port, user) = std.sync.Shared.with(seat) { s => (s.id, s.host.clone(), s.port, s.user.clone()) }
+    let reason = try {
+        provide { BotNet(seat.share()) } {
+            // Zero means no time limit: the server or the daemon ends it.
+            let _ = mc_core.connect_offline(host, port, user, 0u64)?
+        }
+        REASON_ENDED.clone()
+    } catch {
+        failure => mc_core.ConnectFailure.label(failure)
+    }
+    if Seat.stopping(seat) {
+        return SessionReport { id: id, status: BOT_STOPPED.clone(), reason: REASON_STOP.clone() }
+    }
+    SessionReport { id: id, status: BOT_ENDED.clone(), reason: reason }
+}
+
+// ── roster ──────────────────────────────────────────────────────────────────
+
+/// What the daemon knows about its bots: the running ones, never more than
+/// `capacity`, and the last [[FINISHED_KEPT]] that are over.
+pub struct Roster {
+    pub capacity: u64,
+    next_id: u64,
+    live: std.Vec<BotView>,
+    finished: std.Vec<BotView>,
+}
+
+/// An empty roster for at most `capacity` running bots.
+pub fn Roster.of(capacity: u64) -> Roster {
+    Roster { capacity: capacity, next_id: 1u64, live: [], finished: [] }
+}
+
+/// How many bots are running, the ones that are stopping included.
+pub fn Roster.count(roster: Roster) -> u64 {
+    roster.live.len()
+}
+
+/// Takes a slot for one more bot and answers its id, or nothing when every slot
+/// is taken. An id is never used twice.
+pub fn Roster.admit(mut roster: Roster, host: str, port: u16, user: str) -> std.Option<u64> {
+    if roster.live.len() >= roster.capacity {
+        return .None
+    }
+    let id = roster.next_id
+    roster.next_id = id + 1u64
+    roster.live.push(BotView {
+        id: id,
+        host: host.clone(),
+        port: port,
+        user: user.clone(),
+        active: true,
+        status: BOT_RUNNING.clone(),
+        reason: "",
+    })
+    .Some(id)
+}
+
+/// Notes that a running bot was told to stop.
+pub fn Roster.stopping(mut roster: Roster, id: u64) {
+    for bot in mut roster.live {
+        if bot.id == id {
+            bot.status = BOT_STOPPING.clone()
+        }
+    }
+}
+
+/// Files a bot whose session is over, which frees its slot.
+pub fn Roster.finish(mut roster: Roster, report: SessionReport) {
+    let at = roster.live.find_index { bot => bot.id == report.id }
+    if at is .Some(i) && roster.live.try_remove(i) is .Some(bot) {
+        bot.active = false
+        bot.status = report.status.clone()
+        bot.reason = report.reason.clone()
+        roster.finished.push(move bot)
+    }
+    if roster.finished.len() > FINISHED_KEPT {
+        let _ = roster.finished.try_remove(0u64)
+    }
+}
+
+/// The running bots, then the finished ones still remembered, oldest first.
+pub fn Roster.views(roster: Roster) -> std.Vec<BotView> {
+    let views = roster.live.clone()
+    for bot in roster.finished {
+        views.push(bot.clone())
+    }
+    views
+}

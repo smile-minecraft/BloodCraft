@@ -32,7 +32,7 @@ class CliCase(unittest.TestCase):
         self.addCleanup(_support.cleanup, self.scratch)
         self.fake_repo = self.scratch / "repo"
         self.fake_repo.mkdir()
-        self.env = _support.make_env(self.scratch, MCBOT_TEST_JAVA="/nonexistent/java")
+        self.env = _support.make_env(self.scratch, BLOODCRAFT_TEST_JAVA="/nonexistent/java")
         self.config = None
 
     def run_cli(self, argv: list[str], env: dict[str, str] | None = None):
@@ -51,17 +51,17 @@ class CliOfflineTest(CliCase):
         self.assertEqual(err, "")
 
     def test_start_without_eula_environment_exits_4_and_prints_eula_url(self) -> None:
-        env = _support.make_env(self.scratch, accept_eula=False, MCBOT_TEST_JAVA="/nonexistent/java")
+        env = _support.make_env(self.scratch, accept_eula=False, BLOODCRAFT_TEST_JAVA="/nonexistent/java")
         code, out, err = self.run_cli(["start"], env=env)
         self.assertEqual(code, cli.EXIT_EULA)
         self.assertEqual(out, "")
         self.assertIn(EULA_URL, err)
-        self.assertIn("MCBOT_ACCEPT_EULA", err)
+        self.assertIn("BLOODCRAFT_ACCEPT_EULA", err)
         self.assertFalse((self.scratch / "data" / "eula.txt").exists())
         self.assertFalse((self.scratch / "data" / "run").exists())
 
     def test_fetch_with_data_dir_inside_repo_is_refused_without_network(self) -> None:
-        env = dict(self.env, MCBOT_TEST_DATA_DIR=str(self.fake_repo / "data"))
+        env = dict(self.env, BLOODCRAFT_TEST_DATA_DIR=str(self.fake_repo / "data"))
         code, out, err = self.run_cli(["fetch"], env=env)
         self.assertEqual(code, cli.EXIT_ERROR)
         self.assertIn("repository", err)
@@ -73,7 +73,7 @@ class CliOfflineTest(CliCase):
         self.assertIn("repository", err)
 
     def test_fetch_with_jar_inside_repo_is_refused_without_network(self) -> None:
-        env = dict(self.env, MCBOT_TEST_JAR=str(self.fake_repo / "server.jar"))
+        env = dict(self.env, BLOODCRAFT_TEST_JAR=str(self.fake_repo / "server.jar"))
         code, out, err = self.run_cli(["fetch"], env=env)
         self.assertEqual(code, cli.EXIT_ERROR)
         self.assertIn("server jar", err)
@@ -122,7 +122,7 @@ class CliEndToEndTest(CliCase):
     def setUp(self) -> None:
         super().setUp()
         self.java = _support.write_fake_java(self.scratch)
-        self.env = _support.make_env(self.scratch, MCBOT_TEST_JAVA=str(self.java))
+        self.env = _support.make_env(self.scratch, BLOODCRAFT_TEST_JAVA=str(self.java))
         self.data_dir = (self.scratch / "data").resolve()
         self.jar = self.data_dir / "server-26.1.2.jar"
         self.data_dir.mkdir(parents=True, exist_ok=True)

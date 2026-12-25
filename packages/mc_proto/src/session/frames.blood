@@ -1,0 +1,135 @@
+namespace mc_proto
+
+// A tap on the session loop's own frame boundary, so a recording holds each
+// frame exactly as it came off the wire and exactly where the ticks fell.
+//
+// It is a service with a no-op default layer, so a session that does not record
+// pays nothing for it: the default does nothing and inlines away. A run that
+// records provides the capturing layer instead, and the loop's two call sites
+// are one line each.
+//
+// What it collects is one ordered log of two things: a whole frame (length
+// prefix included, and the zlib stream when the connection is compressing) as
+// it arrived, and a tick the loop ran. The order is the whole point. A replay
+// feeds a frame back between the same two ticks it arrived between, so a tick
+// that decided something from it decides the same thing again.
+//
+// A frame, not a decoded packet: a replay re-runs the frame extraction and the
+// inflate on everything it is handed, so a recording whose bytes were damaged
+// is caught there instead of replaying a packet nobody could have received.
+
+/// One entry of a recording's log.
+pub struct TapRecord {
+    /// `TAP_FRAME` or `TAP_TICK`.
+    pub kind: u8
+    /// How many ticks the loop had run when this entry was made.
+    pub ticks_before: u32
+    /// One whole frame, length prefix included. Empty for a tick.
+    pub bytes: Vec<u8>
+}
+
+pub const TAP_FRAME: u8 = 1u8
+pub const TAP_TICK: u8 = 2u8
+
+/// Where the session loop hands every frame and every tick it runs.
+///
+/// The default is `Tap.Off`, so every existing caller of the session loop keeps
+/// its behaviour and a recording has to ask for the capturing layer.
+pub service Tap {
+    /// One whole frame, length prefix included, as it arrived.
+    fn frame(bytes: [u8]) -> ()
+    /// The loop has just run one tick of the hook.
+    fn tick() -> ()
+    /// Everything collected so far, in the order it happened.
+    fn taken() -> Vec<TapRecord>
+    /// How many ticks the loop has run so far. Cheap: one counter, no copy.
+    fn ticks() -> u64
+    /// Drops everything collected so far.
+    fn reset() -> ()
+}
+
+/// The layer every ordinary session runs on: nothing is kept and nothing is
+/// copied.
+pub layer Tap.Off: Tap {
+    fn frame(bytes: [u8]) -> () {
+        let _ = bytes
+    }
+    fn tick() -> () {
+        ()
+    }
+    fn taken() -> Vec<TapRecord> {
+        Vec.new<TapRecord>()
+    }
+    fn ticks() -> u64 {
+        0u64
+    }
+    fn reset() -> () {
+        ()
+    }
+}
+
+/// The layer a recording runs on. The log belongs to the layer, so the run that
+/// recorded it reads it back through `taken()` and releases nothing.
+pub layer Tap.Capture: Tap {
+    let log: std.sync.Shared<std.sync.Mutex<std.Vec<TapRecord>>> =
+        std.sync.Shared.new_mutex<std.Vec<TapRecord>>(Vec.new<TapRecord>())
+    /// A counter beside the log, so a caller that only wants the tick count
+    /// reads one word instead of walking the log.
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn frame(bytes: [u8]) -> () {
+        let copy = Vec.with_capacity<u8>(bytes.len())
+        copy.push_bytes(bytes)
+        // The stamp is the counter and not a scan of the log: counting the tick
+        // records on every frame made a recording cost the square of its length
+        // (43,000 frames over a two minute run is a billion records read).
+        let stamp = std.sync.Shared.with_mutex(count, { |n| n }).to_u32()
+        std.sync.Shared.with_mutex(log, { |mut records| records.push(TapRecord {
+            kind: TAP_FRAME,
+            ticks_before: stamp,
+            bytes: copy,
+        }) })
+        ()
+    }
+    fn tick() -> () {
+        std.sync.Shared.with_mutex(log, { |mut records| records.push(TapRecord {
+            kind: TAP_TICK,
+            ticks_before: 0u32,
+            bytes: Vec.new<u8>(),
+        }) })
+        std.sync.Shared.with_mutex(count, { |mut n| n = n + 1u64 })
+        ()
+    }
+    fn taken() -> Vec<TapRecord> {
+        std.sync.Shared.with_mutex(log, { |records| records.clone() })
+    }
+    fn ticks() -> u64 {
+        std.sync.Shared.with_mutex(count, { |n| n })
+    }
+    fn reset() -> () {
+        std.sync.Shared.with_mutex(log, { |mut records| records = Vec.new<TapRecord>() })
+        std.sync.Shared.with_mutex(count, { |mut n| n = 0u64 })
+        ()
+    }
+}
+
+/// How many frames a log holds.
+pub fn tap_frames(records: [TapRecord]) -> u64 {
+    let n = 0u64
+    for record in records {
+        if record.kind == TAP_FRAME {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+/// How many ticks a log holds.
+pub fn tap_ticks(records: [TapRecord]) -> u64 {
+    let n = 0u64
+    for record in records {
+        if record.kind == TAP_TICK {
+            n = n + 1u64
+        }
+    }
+    n
+}

@@ -7,10 +7,10 @@
  * belongs to the Blood side (or, for the policy, to the Python peer).
  */
 
-/* The Makefile compiles this file with -std=c11, which on glibc turns off the
- * declarations of shm_open, clock_gettime, nanosleep, ftruncate and kill
- * unless a POSIX feature-test macro asks for them. 200809L covers every one
- * of them and macOS exposes the same symbols with or without it. */
+/* The Makefile compiles this file with -std=c11, which on glibc hides
+ * shm_open, clock_gettime, nanosleep, ftruncate and kill unless a POSIX
+ * feature-test macro is defined. 200809L covers all of them and macOS exposes
+ * the same symbols with or without it. */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -20,6 +20,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -29,7 +30,13 @@
 #include <unistd.h>
 
 /* Handles are slots 1..MCBOT_SHM_MAX_HANDLES in this process's table. */
-#define MCBOT_SHM_MAX_HANDLES 8
+#define MCBOT_SHM_MAX_HANDLES 32
+
+enum {
+    MCBOT_SHM_SLOT_FREE = 0,
+    MCBOT_SHM_SLOT_LIVE = 1,
+    MCBOT_SHM_SLOT_CLOSING = 2
+};
 
 /* create() retries when another process wins the name while we are claiming
  * a stale segment; it never loops without a limit. */
@@ -67,8 +74,29 @@ struct mcbot_shm_handle {
     int32_t control_open;    /* a control-block update is open */
 };
 
-static struct mcbot_shm_handle g_handles[MCBOT_SHM_MAX_HANDLES];
-static int32_t g_last_error = MCBOT_SHM_OK;
+struct mcbot_shm_slot {
+    _Alignas(64) pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int32_t state;
+    uint32_t active;
+    _Atomic int32_t closing;
+    struct mcbot_shm_handle handle;
+};
+
+static pthread_once_t g_slots_once = PTHREAD_ONCE_INIT;
+static struct mcbot_shm_slot g_slots[MCBOT_SHM_MAX_HANDLES];
+static _Thread_local int32_t g_last_error = MCBOT_SHM_OK;
+
+static void mcbot_shm_init_slots(void) {
+    for (int32_t i = 0; i < MCBOT_SHM_MAX_HANDLES; i += 1) {
+        (void)pthread_mutex_init(&g_slots[i].mu, NULL);
+        (void)pthread_cond_init(&g_slots[i].cv, NULL);
+    }
+}
+
+static void mcbot_shm_ensure_init(void) {
+    (void)pthread_once(&g_slots_once, mcbot_shm_init_slots);
+}
 
 static int32_t fail(int32_t code) {
     g_last_error = code;
@@ -153,15 +181,20 @@ static void mcbot_shm_geometry(uint64_t obs_slots, uint64_t act_slots, uint64_t 
 
 /* ---- handles -------------------------------------------------------------- */
 
-static struct mcbot_shm_handle *mcbot_shm_handle_of(int64_t channel) {
+/* Acquires the slot's per-handle mutex and verifies it is LIVE.
+ * Returns the locked slot, or NULL (unlocked) if the channel is invalid or closing. */
+static struct mcbot_shm_slot *mcbot_shm_lock_live(int64_t channel) {
+    mcbot_shm_ensure_init();
     if (channel < 1 || channel > MCBOT_SHM_MAX_HANDLES) {
         return NULL;
     }
-    struct mcbot_shm_handle *handle = &g_handles[channel - 1];
-    if (!handle->live) {
+    struct mcbot_shm_slot *slot = &g_slots[channel - 1];
+    (void)pthread_mutex_lock(&slot->mu);
+    if (slot->state != MCBOT_SHM_SLOT_LIVE) {
+        (void)pthread_mutex_unlock(&slot->mu);
         return NULL;
     }
-    return handle;
+    return slot;
 }
 
 static struct mcbot_shm_ring *mcbot_shm_ring_of(struct mcbot_shm_handle *handle, int32_t ring) {
@@ -323,13 +356,21 @@ static int32_t mcbot_shm_attach(struct mcbot_shm_handle *handle, int32_t fd, int
 }
 
 static int64_t mcbot_shm_install(struct mcbot_shm_handle *handle, uint64_t token) {
-    for (int32_t slot = 0; slot < MCBOT_SHM_MAX_HANDLES; slot += 1) {
-        if (!g_handles[slot].live) {
-            g_handles[slot] = *handle;
-            g_handles[slot].live = 1;
-            g_handles[slot].token = token;
-            return (int64_t)slot + 1;
+    mcbot_shm_ensure_init();
+    for (int32_t i = 0; i < MCBOT_SHM_MAX_HANDLES; i += 1) {
+        struct mcbot_shm_slot *slot = &g_slots[i];
+        (void)pthread_mutex_lock(&slot->mu);
+        if (slot->state == MCBOT_SHM_SLOT_FREE) {
+            slot->handle = *handle;
+            slot->handle.live = 1;
+            slot->handle.token = token;
+            slot->active = 0u;
+            atomic_store_explicit(&slot->closing, 0, memory_order_relaxed);
+            slot->state = MCBOT_SHM_SLOT_LIVE;
+            (void)pthread_mutex_unlock(&slot->mu);
+            return (int64_t)i + 1;
         }
+        (void)pthread_mutex_unlock(&slot->mu);
     }
     return 0;
 }
@@ -618,14 +659,29 @@ uint64_t mcbot_shm_open(uint64_t token) {
 }
 
 int32_t mcbot_shm_destroy(int64_t channel) {
-    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
-    if (handle == NULL) {
+    struct mcbot_shm_slot *slot = mcbot_shm_lock_live(channel);
+    if (slot == NULL) {
         return fail(MCBOT_SHM_BAD_HANDLE);
     }
+    /* Transition to CLOSING under the slot mutex so no new operations or
+     * concurrent destroy() calls can enter, and wait until any in-flight
+     * mcbot_shm_wait() drops its active reference before munmap(). */
+    slot->state = MCBOT_SHM_SLOT_CLOSING;
+    atomic_store_explicit(&slot->closing, 1, memory_order_release);
+    while (slot->active > 0u) {
+        (void)pthread_cond_wait(&slot->cv, &slot->mu);
+    }
+    int32_t creator = slot->handle.creator;
+    uint64_t token = slot->handle.token;
+    uint8_t *base = slot->handle.base;
+    uint64_t segment_bytes = slot->handle.segment_bytes;
+    int32_t fd = slot->handle.fd;
+    (void)pthread_mutex_unlock(&slot->mu);
+
     int32_t code = MCBOT_SHM_OK;
-    if (handle->creator) {
+    if (creator) {
         char name[64];
-        if (mcbot_shm_name(handle->token, name, sizeof name) == MCBOT_SHM_OK) {
+        if (mcbot_shm_name(token, name, sizeof name) == MCBOT_SHM_OK) {
             /* Unlink only a segment that still records us as its owner, so a
              * stale handle can never remove a successor's segment. */
             if (mcbot_shm_owner_of(name) == (uint32_t)getpid()) {
@@ -635,9 +691,14 @@ int32_t mcbot_shm_destroy(int64_t channel) {
             }
         }
     }
-    (void)munmap(handle->base, (size_t)handle->segment_bytes);
-    (void)close(handle->fd);
-    memset(handle, 0, sizeof *handle); /* live = 0: the slot is free again */
+    (void)munmap(base, (size_t)segment_bytes);
+    (void)close(fd);
+
+    (void)pthread_mutex_lock(&slot->mu);
+    memset(&slot->handle, 0, sizeof slot->handle);
+    atomic_store_explicit(&slot->closing, 0, memory_order_relaxed);
+    slot->state = MCBOT_SHM_SLOT_FREE;
+    (void)pthread_mutex_unlock(&slot->mu);
     return code;
 }
 
@@ -662,278 +723,331 @@ static _Atomic uint64_t *mcbot_shm_slot(const struct mcbot_shm_ring *ring, uint6
     return (_Atomic uint64_t *)(void *)(ring->payload + offset);
 }
 
-static int32_t mcbot_shm_ring_for(int64_t channel, int32_t ring, struct mcbot_shm_handle **out_handle,
-                                 struct mcbot_shm_ring **out_ring) {
-    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
-    if (handle == NULL) {
+/* Locks the slot and validates the header and ring selection.
+ * On MCBOT_SHM_OK, (*out_slot)->mu remains locked and the caller must unlock it. */
+static int32_t mcbot_shm_ring_for(int64_t channel, int32_t ring, struct mcbot_shm_slot **out_slot,
+                                  struct mcbot_shm_ring **out_ring) {
+    struct mcbot_shm_slot *slot = mcbot_shm_lock_live(channel);
+    if (slot == NULL) {
         return fail(MCBOT_SHM_BAD_HANDLE);
     }
-    int32_t ok = mcbot_shm_published(handle);
+    int32_t ok = mcbot_shm_published(&slot->handle);
     if (ok != MCBOT_SHM_OK) {
+        (void)pthread_mutex_unlock(&slot->mu);
         return ok;
     }
-    struct mcbot_shm_ring *selected = mcbot_shm_ring_of(handle, ring);
+    struct mcbot_shm_ring *selected = mcbot_shm_ring_of(&slot->handle, ring);
     if (selected == NULL || selected->capacity == 0u) {
+        (void)pthread_mutex_unlock(&slot->mu);
         return fail(MCBOT_SHM_BAD_ARGUMENT);
     }
-    *out_handle = handle;
+    *out_slot = slot;
     *out_ring = selected;
     return MCBOT_SHM_OK;
 }
 
 int32_t mcbot_shm_produce_reserve(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = NULL;
+    struct mcbot_shm_slot *slot = NULL;
     struct mcbot_shm_ring *selected = NULL;
-    int32_t code = mcbot_shm_ring_for(channel, ring, &handle, &selected);
+    int32_t code = mcbot_shm_ring_for(channel, ring, &slot, &selected);
     if (code != MCBOT_SHM_OK) {
         return code;
     }
+    struct mcbot_shm_handle *handle = &slot->handle;
+    int32_t result = MCBOT_SHM_OK;
     if (!selected->producer) {
-        return fail(MCBOT_SHM_WRONG_ROLE);
-    }
-    if (handle->reserving >= 0) {
-        return fail(MCBOT_SHM_BAD_ARGUMENT);
-    }
-    uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
-    uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
-    if (head < tail) {
-        return fail(MCBOT_SHM_CORRUPT);
-    }
-    if (head - tail >= selected->capacity) {
-        return fail(MCBOT_SHM_FULL);
-    }
-    handle->reserving = ring;
-    handle->reserved_index = head;
-    return MCBOT_SHM_OK;
-}
-
-uint64_t mcbot_shm_produce_address(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = NULL;
-    struct mcbot_shm_ring *selected = NULL;
-    if (mcbot_shm_ring_for(channel, ring, &handle, &selected) != MCBOT_SHM_OK) {
-        return 0u;
-    }
-    if (!selected->producer || handle->reserving != ring) {
-        return 0u;
-    }
-    return (uint64_t)(uintptr_t)mcbot_shm_slot(selected, handle->reserved_index);
-}
-
-int32_t mcbot_shm_produce_put(int64_t channel, int32_t ring, uint32_t word, uint64_t value) {
-    struct mcbot_shm_handle *handle = NULL;
-    struct mcbot_shm_ring *selected = NULL;
-    int32_t code = mcbot_shm_ring_for(channel, ring, &handle, &selected);
-    if (code != MCBOT_SHM_OK) {
-        return code;
-    }
-    if (!selected->producer || handle->reserving != ring) {
-        return fail(MCBOT_SHM_BAD_ARGUMENT);
-    }
-    if (word >= selected->words) {
-        return fail(MCBOT_SHM_BAD_ARGUMENT);
-    }
-    _Atomic uint64_t *slot = mcbot_shm_slot(selected, handle->reserved_index);
-    atomic_store_explicit(&slot[word], value, memory_order_relaxed);
-    return MCBOT_SHM_OK;
-}
-
-int32_t mcbot_shm_produce_commit(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = NULL;
-    struct mcbot_shm_ring *selected = NULL;
-    int32_t code = mcbot_shm_ring_for(channel, ring, &handle, &selected);
-    if (code != MCBOT_SHM_OK) {
-        return code;
-    }
-    if (!selected->producer || handle->reserving != ring) {
-        return fail(MCBOT_SHM_BAD_ARGUMENT);
-    }
-    /* Release store: every relaxed word store of the slot happens before a
-     * consumer's acquire load of this head can see the new value. */
-    atomic_store_explicit(selected->head, handle->reserved_index + 1u, memory_order_release);
-    handle->reserving = -1;
-    handle->reserved_index = 0u;
-    return MCBOT_SHM_OK;
-}
-
-int32_t mcbot_shm_produce_abort(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = NULL;
-    struct mcbot_shm_ring *selected = NULL;
-    int32_t code = mcbot_shm_ring_for(channel, ring, &handle, &selected);
-    if (code != MCBOT_SHM_OK) {
-        return code;
-    }
-    if (!selected->producer || handle->reserving != ring) {
-        return fail(MCBOT_SHM_BAD_ARGUMENT);
-    }
-    handle->reserving = -1;
-    handle->reserved_index = 0u;
-    return MCBOT_SHM_OK;
-}
-
-int32_t mcbot_shm_consume_ready(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = NULL;
-    struct mcbot_shm_ring *selected = NULL;
-    int32_t code = mcbot_shm_ring_for(channel, ring, &handle, &selected);
-    if (code != MCBOT_SHM_OK) {
-        return code;
-    }
-    (void)handle;
-    if (selected->producer) {
-        return fail(MCBOT_SHM_WRONG_ROLE);
-    }
-    uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
-    uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
-    if (head < tail) {
-        return fail(MCBOT_SHM_CORRUPT);
-    }
-    return head > tail ? 1 : 0;
-}
-
-uint64_t mcbot_shm_consume_address(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = NULL;
-    struct mcbot_shm_ring *selected = NULL;
-    if (mcbot_shm_ring_for(channel, ring, &handle, &selected) != MCBOT_SHM_OK) {
-        return 0u;
-    }
-    (void)handle;
-    if (selected->producer) {
-        (void)fail(MCBOT_SHM_WRONG_ROLE);
-        return 0u;
-    }
-    uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
-    uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
-    if (head <= tail) {
-        if (head < tail) {
-            (void)fail(MCBOT_SHM_CORRUPT);
-        }
-        return 0u;
-    }
-    return (uint64_t)(uintptr_t)mcbot_shm_slot(selected, tail);
-}
-
-uint64_t mcbot_shm_consume_get(int64_t channel, int32_t ring, uint32_t word) {
-    struct mcbot_shm_handle *handle = NULL;
-    struct mcbot_shm_ring *selected = NULL;
-    if (mcbot_shm_ring_for(channel, ring, &handle, &selected) != MCBOT_SHM_OK) {
-        return 0u;
-    }
-    (void)handle;
-    if (selected->producer) {
-        (void)fail(MCBOT_SHM_WRONG_ROLE);
-        return 0u;
-    }
-    if (word >= selected->words) {
-        return 0u;
-    }
-    uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
-    uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
-    if (head <= tail) {
-        return 0u;
-    }
-    _Atomic uint64_t *slot = mcbot_shm_slot(selected, tail);
-    return atomic_load_explicit(&slot[word], memory_order_relaxed);
-}
-
-int32_t mcbot_shm_consume_release(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = NULL;
-    struct mcbot_shm_ring *selected = NULL;
-    int32_t code = mcbot_shm_ring_for(channel, ring, &handle, &selected);
-    if (code != MCBOT_SHM_OK) {
-        return code;
-    }
-    (void)handle;
-    if (selected->producer) {
-        return fail(MCBOT_SHM_WRONG_ROLE);
-    }
-    uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
-    uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
-    if (head < tail) {
-        return fail(MCBOT_SHM_CORRUPT);
-    }
-    if (head == tail) {
-        return fail(MCBOT_SHM_EMPTY);
-    }
-    /* Release store: the next slot this frees for the producer cannot be
-     * reused before our reads of it are complete. */
-    atomic_store_explicit(selected->tail, tail + 1u, memory_order_release);
-    return MCBOT_SHM_OK;
-}
-
-int32_t mcbot_shm_wait(int64_t channel, int32_t ring, int32_t what, uint64_t timeout_ms) {
-    struct mcbot_shm_handle *handle = NULL;
-    struct mcbot_shm_ring *selected = NULL;
-    int32_t code = mcbot_shm_ring_for(channel, ring, &handle, &selected);
-    if (code != MCBOT_SHM_OK) {
-        return code;
-    }
-    (void)handle;
-    if (what != MCBOT_SHM_WAIT_READY && what != MCBOT_SHM_WAIT_SPACE) {
-        return fail(MCBOT_SHM_BAD_ARGUMENT);
-    }
-    if (what == MCBOT_SHM_WAIT_READY && selected->producer) {
-        return fail(MCBOT_SHM_WRONG_ROLE);
-    }
-    if (what == MCBOT_SHM_WAIT_SPACE && !selected->producer) {
-        return fail(MCBOT_SHM_WRONG_ROLE);
-    }
-    uint64_t started = mcbot_shm_monotonic_ms();
-    uint64_t delay = MCBOT_SHM_POLL_US;
-    for (;;) {
+        result = fail(MCBOT_SHM_WRONG_ROLE);
+    } else if (handle->reserving >= 0) {
+        result = fail(MCBOT_SHM_BAD_ARGUMENT);
+    } else {
         uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
         uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
         if (head < tail) {
-            return fail(MCBOT_SHM_CORRUPT);
+            result = fail(MCBOT_SHM_CORRUPT);
+        } else if (head - tail >= selected->capacity) {
+            result = fail(MCBOT_SHM_FULL);
+        } else {
+            handle->reserving = ring;
+            handle->reserved_index = head;
+        }
+    }
+    (void)pthread_mutex_unlock(&slot->mu);
+    return result;
+}
+
+uint64_t mcbot_shm_produce_address(int64_t channel, int32_t ring) {
+    struct mcbot_shm_slot *slot = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    if (mcbot_shm_ring_for(channel, ring, &slot, &selected) != MCBOT_SHM_OK) {
+        return 0u;
+    }
+    struct mcbot_shm_handle *handle = &slot->handle;
+    uint64_t address = 0u;
+    if (selected->producer && handle->reserving == ring) {
+        address = (uint64_t)(uintptr_t)mcbot_shm_slot(selected, handle->reserved_index);
+    }
+    (void)pthread_mutex_unlock(&slot->mu);
+    return address;
+}
+
+int32_t mcbot_shm_produce_put(int64_t channel, int32_t ring, uint32_t word, uint64_t value) {
+    struct mcbot_shm_slot *slot = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    int32_t code = mcbot_shm_ring_for(channel, ring, &slot, &selected);
+    if (code != MCBOT_SHM_OK) {
+        return code;
+    }
+    struct mcbot_shm_handle *handle = &slot->handle;
+    int32_t result = MCBOT_SHM_OK;
+    if (!selected->producer || handle->reserving != ring || word >= selected->words) {
+        result = fail(MCBOT_SHM_BAD_ARGUMENT);
+    } else {
+        _Atomic uint64_t *frame = mcbot_shm_slot(selected, handle->reserved_index);
+        atomic_store_explicit(&frame[word], value, memory_order_relaxed);
+    }
+    (void)pthread_mutex_unlock(&slot->mu);
+    return result;
+}
+
+int32_t mcbot_shm_produce_commit(int64_t channel, int32_t ring) {
+    struct mcbot_shm_slot *slot = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    int32_t code = mcbot_shm_ring_for(channel, ring, &slot, &selected);
+    if (code != MCBOT_SHM_OK) {
+        return code;
+    }
+    struct mcbot_shm_handle *handle = &slot->handle;
+    int32_t result = MCBOT_SHM_OK;
+    if (!selected->producer || handle->reserving != ring) {
+        result = fail(MCBOT_SHM_BAD_ARGUMENT);
+    } else {
+        /* Release store: every relaxed word store of the slot happens before a
+         * consumer's acquire load of this head can see the new value. */
+        atomic_store_explicit(selected->head, handle->reserved_index + 1u, memory_order_release);
+        handle->reserving = -1;
+        handle->reserved_index = 0u;
+    }
+    (void)pthread_mutex_unlock(&slot->mu);
+    return result;
+}
+
+int32_t mcbot_shm_produce_abort(int64_t channel, int32_t ring) {
+    struct mcbot_shm_slot *slot = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    int32_t code = mcbot_shm_ring_for(channel, ring, &slot, &selected);
+    if (code != MCBOT_SHM_OK) {
+        return code;
+    }
+    struct mcbot_shm_handle *handle = &slot->handle;
+    int32_t result = MCBOT_SHM_OK;
+    if (!selected->producer || handle->reserving != ring) {
+        result = fail(MCBOT_SHM_BAD_ARGUMENT);
+    } else {
+        handle->reserving = -1;
+        handle->reserved_index = 0u;
+    }
+    (void)pthread_mutex_unlock(&slot->mu);
+    return result;
+}
+
+int32_t mcbot_shm_consume_ready(int64_t channel, int32_t ring) {
+    struct mcbot_shm_slot *slot = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    int32_t code = mcbot_shm_ring_for(channel, ring, &slot, &selected);
+    if (code != MCBOT_SHM_OK) {
+        return code;
+    }
+    int32_t result;
+    if (selected->producer) {
+        result = fail(MCBOT_SHM_WRONG_ROLE);
+    } else {
+        uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
+        uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
+        if (head < tail) {
+            result = fail(MCBOT_SHM_CORRUPT);
+        } else {
+            result = head > tail ? 1 : 0;
+        }
+    }
+    (void)pthread_mutex_unlock(&slot->mu);
+    return result;
+}
+
+uint64_t mcbot_shm_consume_address(int64_t channel, int32_t ring) {
+    struct mcbot_shm_slot *slot = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    if (mcbot_shm_ring_for(channel, ring, &slot, &selected) != MCBOT_SHM_OK) {
+        return 0u;
+    }
+    uint64_t address = 0u;
+    if (selected->producer) {
+        (void)fail(MCBOT_SHM_WRONG_ROLE);
+    } else {
+        uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
+        uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
+        if (head > tail) {
+            address = (uint64_t)(uintptr_t)mcbot_shm_slot(selected, tail);
+        } else if (head < tail) {
+            (void)fail(MCBOT_SHM_CORRUPT);
+        }
+    }
+    (void)pthread_mutex_unlock(&slot->mu);
+    return address;
+}
+
+uint64_t mcbot_shm_consume_get(int64_t channel, int32_t ring, uint32_t word) {
+    struct mcbot_shm_slot *slot = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    if (mcbot_shm_ring_for(channel, ring, &slot, &selected) != MCBOT_SHM_OK) {
+        return 0u;
+    }
+    uint64_t value = 0u;
+    if (selected->producer) {
+        (void)fail(MCBOT_SHM_WRONG_ROLE);
+    } else if (word < selected->words) {
+        uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
+        uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
+        if (head > tail) {
+            _Atomic uint64_t *frame = mcbot_shm_slot(selected, tail);
+            value = atomic_load_explicit(&frame[word], memory_order_relaxed);
+        }
+    }
+    (void)pthread_mutex_unlock(&slot->mu);
+    return value;
+}
+
+int32_t mcbot_shm_consume_release(int64_t channel, int32_t ring) {
+    struct mcbot_shm_slot *slot = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    int32_t code = mcbot_shm_ring_for(channel, ring, &slot, &selected);
+    if (code != MCBOT_SHM_OK) {
+        return code;
+    }
+    int32_t result = MCBOT_SHM_OK;
+    if (selected->producer) {
+        result = fail(MCBOT_SHM_WRONG_ROLE);
+    } else {
+        uint64_t head = atomic_load_explicit(selected->head, memory_order_acquire);
+        uint64_t tail = atomic_load_explicit(selected->tail, memory_order_acquire);
+        if (head < tail) {
+            result = fail(MCBOT_SHM_CORRUPT);
+        } else if (head == tail) {
+            result = fail(MCBOT_SHM_EMPTY);
+        } else {
+            /* Release store: the next slot this frees for the producer cannot be
+             * reused before our reads of it are complete. */
+            atomic_store_explicit(selected->tail, tail + 1u, memory_order_release);
+        }
+    }
+    (void)pthread_mutex_unlock(&slot->mu);
+    return result;
+}
+
+int32_t mcbot_shm_wait(int64_t channel, int32_t ring, int32_t what, uint64_t timeout_ms) {
+    struct mcbot_shm_slot *slot = NULL;
+    struct mcbot_shm_ring *selected = NULL;
+    int32_t code = mcbot_shm_ring_for(channel, ring, &slot, &selected);
+    if (code != MCBOT_SHM_OK) {
+        return code;
+    }
+    if (what != MCBOT_SHM_WAIT_READY && what != MCBOT_SHM_WAIT_SPACE) {
+        (void)pthread_mutex_unlock(&slot->mu);
+        return fail(MCBOT_SHM_BAD_ARGUMENT);
+    }
+    if (what == MCBOT_SHM_WAIT_READY && selected->producer) {
+        (void)pthread_mutex_unlock(&slot->mu);
+        return fail(MCBOT_SHM_WRONG_ROLE);
+    }
+    if (what == MCBOT_SHM_WAIT_SPACE && !selected->producer) {
+        (void)pthread_mutex_unlock(&slot->mu);
+        return fail(MCBOT_SHM_WRONG_ROLE);
+    }
+    /* Pin the mapping across the sleep loop via active refcount, then release
+     * slot->mu so other calls and concurrent destroy() are never blocked. */
+    struct mcbot_shm_ring ring_copy = *selected;
+    slot->active += 1u;
+    (void)pthread_mutex_unlock(&slot->mu);
+
+    uint64_t started = mcbot_shm_monotonic_ms();
+    uint64_t delay = MCBOT_SHM_POLL_US;
+    int32_t result = 0;
+    for (;;) {
+        if (atomic_load_explicit(&slot->closing, memory_order_acquire) != 0) {
+            result = fail(MCBOT_SHM_BAD_HANDLE);
+            break;
+        }
+        uint64_t head = atomic_load_explicit(ring_copy.head, memory_order_acquire);
+        uint64_t tail = atomic_load_explicit(ring_copy.tail, memory_order_acquire);
+        if (head < tail) {
+            result = fail(MCBOT_SHM_CORRUPT);
+            break;
         }
         uint64_t pending = head - tail;
-        if (what == MCBOT_SHM_WAIT_READY ? pending > 0u : pending < selected->capacity) {
-            return 1;
+        if (what == MCBOT_SHM_WAIT_READY ? pending > 0u : pending < ring_copy.capacity) {
+            result = 1;
+            break;
         }
         if (mcbot_shm_monotonic_ms() - started >= timeout_ms) {
-            return 0;
+            result = 0;
+            break;
         }
         mcbot_shm_sleep_us(delay);
         if (delay < (uint64_t)MCBOT_SHM_POLL_MAX_US) {
             delay *= 2u;
         }
     }
+
+    (void)pthread_mutex_lock(&slot->mu);
+    slot->active -= 1u;
+    if (slot->active == 0u && slot->state == MCBOT_SHM_SLOT_CLOSING) {
+        (void)pthread_cond_broadcast(&slot->cv);
+    }
+    (void)pthread_mutex_unlock(&slot->mu);
+    return result;
 }
 
 int32_t mcbot_shm_status(int64_t channel) {
-    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
-    if (handle == NULL) {
+    struct mcbot_shm_slot *slot = mcbot_shm_lock_live(channel);
+    if (slot == NULL) {
         return fail(MCBOT_SHM_BAD_HANDLE);
     }
-    return mcbot_shm_validate(handle, NULL);
+    int32_t result = mcbot_shm_validate(&slot->handle, NULL);
+    (void)pthread_mutex_unlock(&slot->mu);
+    return result;
 }
 
 uint64_t mcbot_shm_live_channels(void) {
+    mcbot_shm_ensure_init();
     uint64_t live = 0u;
-    for (int32_t slot = 0; slot < MCBOT_SHM_MAX_HANDLES; slot += 1) {
-        if (g_handles[slot].live) {
+    for (int32_t i = 0; i < MCBOT_SHM_MAX_HANDLES; i += 1) {
+        (void)pthread_mutex_lock(&g_slots[i].mu);
+        if (g_slots[i].state == MCBOT_SHM_SLOT_LIVE) {
             live += 1u;
         }
+        (void)pthread_mutex_unlock(&g_slots[i].mu);
     }
     return live;
 }
 
 uint64_t mcbot_shm_capacity(int64_t channel, int32_t ring) {
-    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
-    if (handle == NULL) {
+    struct mcbot_shm_slot *slot = mcbot_shm_lock_live(channel);
+    if (slot == NULL) {
         return 0u;
     }
-    struct mcbot_shm_ring *selected = mcbot_shm_ring_of(handle, ring);
-    if (selected == NULL) {
-        return 0u;
-    }
-    return selected->capacity;
+    struct mcbot_shm_ring *selected = mcbot_shm_ring_of(&slot->handle, ring);
+    uint64_t cap = selected != NULL ? selected->capacity : 0u;
+    (void)pthread_mutex_unlock(&slot->mu);
+    return cap;
 }
 
 uint64_t mcbot_shm_base_address(int64_t channel) {
-    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
-    if (handle == NULL) {
+    struct mcbot_shm_slot *slot = mcbot_shm_lock_live(channel);
+    if (slot == NULL) {
         return 0u;
     }
-    return (uint64_t)(uintptr_t)handle->base;
+    uint64_t addr = (uint64_t)(uintptr_t)slot->handle.base;
+    (void)pthread_mutex_unlock(&slot->mu);
+    return addr;
 }
 
 /* ---- the sequence-locked control block ------------------------------------ */
@@ -977,148 +1091,163 @@ static void mcbot_shm_sequence_close(struct mcbot_shm_control *control) {
 }
 
 int32_t mcbot_shm_control_begin(int64_t channel) {
-    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
-    if (handle == NULL) {
+    struct mcbot_shm_slot *slot = mcbot_shm_lock_live(channel);
+    if (slot == NULL) {
         return fail(MCBOT_SHM_BAD_HANDLE);
     }
-    int32_t code = mcbot_shm_published(handle);
-    if (code != MCBOT_SHM_OK) {
-        return code;
+    struct mcbot_shm_handle *handle = &slot->handle;
+    int32_t result = mcbot_shm_published(handle);
+    if (result == MCBOT_SHM_OK) {
+        if (!handle->creator) {
+            result = fail(MCBOT_SHM_WRONG_ROLE);
+        } else if (handle->control_open) {
+            result = fail(MCBOT_SHM_BAD_ARGUMENT);
+        } else {
+            mcbot_shm_sequence_open(&handle->header->control);
+            handle->control_open = 1;
+        }
     }
-    if (!handle->creator) {
-        return fail(MCBOT_SHM_WRONG_ROLE);
-    }
-    if (handle->control_open) {
-        return fail(MCBOT_SHM_BAD_ARGUMENT);
-    }
-    mcbot_shm_sequence_open(&handle->header->control);
-    handle->control_open = 1;
-    return MCBOT_SHM_OK;
+    (void)pthread_mutex_unlock(&slot->mu);
+    return result;
 }
 
 int32_t mcbot_shm_control_put(int64_t channel, uint32_t field, uint64_t value) {
-    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
-    if (handle == NULL) {
+    struct mcbot_shm_slot *slot = mcbot_shm_lock_live(channel);
+    if (slot == NULL) {
         return fail(MCBOT_SHM_BAD_HANDLE);
     }
-    int32_t code = mcbot_shm_published(handle);
-    if (code != MCBOT_SHM_OK) {
-        return code;
+    struct mcbot_shm_handle *handle = &slot->handle;
+    int32_t result = mcbot_shm_published(handle);
+    if (result == MCBOT_SHM_OK) {
+        if (!handle->creator || !handle->control_open) {
+            result = fail(MCBOT_SHM_BAD_ARGUMENT);
+        } else {
+            _Atomic uint64_t *target = mcbot_shm_control_field(&handle->header->control, field);
+            if (target == NULL) {
+                result = fail(MCBOT_SHM_BAD_ARGUMENT);
+            } else {
+                atomic_store_explicit(target, value, memory_order_relaxed);
+            }
+        }
     }
-    if (!handle->creator || !handle->control_open) {
-        return fail(MCBOT_SHM_BAD_ARGUMENT);
-    }
-    _Atomic uint64_t *slot = mcbot_shm_control_field(&handle->header->control, field);
-    if (slot == NULL) {
-        return fail(MCBOT_SHM_BAD_ARGUMENT);
-    }
-    atomic_store_explicit(slot, value, memory_order_relaxed);
-    return MCBOT_SHM_OK;
+    (void)pthread_mutex_unlock(&slot->mu);
+    return result;
 }
 
 int32_t mcbot_shm_control_commit(int64_t channel) {
-    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
-    if (handle == NULL) {
+    struct mcbot_shm_slot *slot = mcbot_shm_lock_live(channel);
+    if (slot == NULL) {
         return fail(MCBOT_SHM_BAD_HANDLE);
     }
-    int32_t code = mcbot_shm_published(handle);
-    if (code != MCBOT_SHM_OK) {
-        return code;
+    struct mcbot_shm_handle *handle = &slot->handle;
+    int32_t result = mcbot_shm_published(handle);
+    if (result == MCBOT_SHM_OK) {
+        if (!handle->creator || !handle->control_open) {
+            result = fail(MCBOT_SHM_BAD_ARGUMENT);
+        } else {
+            mcbot_shm_sequence_close(&handle->header->control);
+            handle->control_open = 0;
+        }
     }
-    if (!handle->creator || !handle->control_open) {
-        return fail(MCBOT_SHM_BAD_ARGUMENT);
-    }
-    mcbot_shm_sequence_close(&handle->header->control);
-    handle->control_open = 0;
-    return MCBOT_SHM_OK;
+    (void)pthread_mutex_unlock(&slot->mu);
+    return result;
 }
 
 int32_t mcbot_shm_heartbeat(int64_t channel, uint64_t tick) {
-    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
-    if (handle == NULL) {
+    struct mcbot_shm_slot *slot = mcbot_shm_lock_live(channel);
+    if (slot == NULL) {
         return fail(MCBOT_SHM_BAD_HANDLE);
     }
-    int32_t code = mcbot_shm_published(handle);
-    if (code != MCBOT_SHM_OK) {
-        return code;
+    struct mcbot_shm_handle *handle = &slot->handle;
+    int32_t result = mcbot_shm_published(handle);
+    if (result == MCBOT_SHM_OK) {
+        if (!handle->creator) {
+            result = fail(MCBOT_SHM_WRONG_ROLE);
+        } else if (handle->control_open) {
+            result = fail(MCBOT_SHM_BAD_ARGUMENT);
+        } else {
+            struct mcbot_shm_control *control = &handle->header->control;
+            mcbot_shm_sequence_open(control);
+            atomic_store_explicit(&control->heartbeat, tick, memory_order_relaxed);
+            atomic_store_explicit(&control->heartbeat_ms, mcbot_shm_monotonic_ms(), memory_order_relaxed);
+            mcbot_shm_sequence_close(control);
+        }
     }
-    if (!handle->creator) {
-        return fail(MCBOT_SHM_WRONG_ROLE);
-    }
-    if (handle->control_open) {
-        return fail(MCBOT_SHM_BAD_ARGUMENT);
-    }
-    struct mcbot_shm_control *control = &handle->header->control;
-    mcbot_shm_sequence_open(control);
-    atomic_store_explicit(&control->heartbeat, tick, memory_order_relaxed);
-    atomic_store_explicit(&control->heartbeat_ms, mcbot_shm_monotonic_ms(), memory_order_relaxed);
-    mcbot_shm_sequence_close(control);
-    return MCBOT_SHM_OK;
+    (void)pthread_mutex_unlock(&slot->mu);
+    return result;
 }
 
 uint64_t mcbot_shm_control_get(int64_t channel, uint32_t field) {
-    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
-    if (handle == NULL) {
-        return 0u;
-    }
-    if (mcbot_shm_published(handle) != MCBOT_SHM_OK) {
-        return 0u;
-    }
-    struct mcbot_shm_control *control = &handle->header->control;
-    _Atomic uint64_t *slot = mcbot_shm_control_field(control, field);
+    struct mcbot_shm_slot *slot = mcbot_shm_lock_live(channel);
     if (slot == NULL) {
         return 0u;
     }
-    for (uint32_t attempt = 0; attempt < MCBOT_SHM_SEQLOCK_TRIES; attempt += 1) {
-        uint64_t first = atomic_load_explicit(&control->seq, memory_order_acquire);
-        if ((first & 1u) != 0u) {
-            continue;
-        }
-        uint64_t value = atomic_load_explicit(slot, memory_order_relaxed);
-        atomic_thread_fence(memory_order_acquire);
-        uint64_t second = atomic_load_explicit(&control->seq, memory_order_relaxed);
-        if (first == second) {
-            return value;
+    struct mcbot_shm_handle *handle = &slot->handle;
+    uint64_t out_value = 0u;
+    if (mcbot_shm_published(handle) == MCBOT_SHM_OK) {
+        struct mcbot_shm_control *control = &handle->header->control;
+        _Atomic uint64_t *target = mcbot_shm_control_field(control, field);
+        if (target != NULL) {
+            for (uint32_t attempt = 0; attempt < MCBOT_SHM_SEQLOCK_TRIES; attempt += 1) {
+                uint64_t first = atomic_load_explicit(&control->seq, memory_order_acquire);
+                if ((first & 1u) != 0u) {
+                    continue;
+                }
+                uint64_t value = atomic_load_explicit(target, memory_order_relaxed);
+                atomic_thread_fence(memory_order_acquire);
+                uint64_t second = atomic_load_explicit(&control->seq, memory_order_relaxed);
+                if (first == second) {
+                    out_value = value;
+                    break;
+                }
+            }
         }
     }
-    return 0u;
+    (void)pthread_mutex_unlock(&slot->mu);
+    return out_value;
 }
 
 int32_t mcbot_shm_control_snapshot(int64_t channel, uint64_t *out) {
     if (out == NULL) {
         return fail(MCBOT_SHM_BAD_ARGUMENT);
     }
-    struct mcbot_shm_handle *handle = mcbot_shm_handle_of(channel);
-    if (handle == NULL) {
+    struct mcbot_shm_slot *slot = mcbot_shm_lock_live(channel);
+    if (slot == NULL) {
         return fail(MCBOT_SHM_BAD_HANDLE);
     }
-    int32_t code = mcbot_shm_published(handle);
-    if (code != MCBOT_SHM_OK) {
-        return code;
-    }
-    struct mcbot_shm_control *control = &handle->header->control;
-    for (uint32_t attempt = 0; attempt < MCBOT_SHM_SEQLOCK_TRIES; attempt += 1) {
-        uint64_t first = atomic_load_explicit(&control->seq, memory_order_acquire);
-        if ((first & 1u) != 0u) {
-            continue;
+    struct mcbot_shm_handle *handle = &slot->handle;
+    int32_t result = mcbot_shm_published(handle);
+    if (result == MCBOT_SHM_OK) {
+        struct mcbot_shm_control *control = &handle->header->control;
+        result = fail(MCBOT_SHM_CORRUPT);
+        for (uint32_t attempt = 0; attempt < MCBOT_SHM_SEQLOCK_TRIES; attempt += 1) {
+            uint64_t first = atomic_load_explicit(&control->seq, memory_order_acquire);
+            if ((first & 1u) != 0u) {
+                continue;
+            }
+            uint64_t snapshot[MCBOT_SHM_CONTROL_WORDS];
+            snapshot[MCBOT_SHM_CONTROL_SEQ] = first;
+            snapshot[MCBOT_SHM_CONTROL_HEARTBEAT] = atomic_load_explicit(&control->heartbeat, memory_order_relaxed);
+            snapshot[MCBOT_SHM_CONTROL_HEARTBEAT_MS] =
+                atomic_load_explicit(&control->heartbeat_ms, memory_order_relaxed);
+            snapshot[MCBOT_SHM_CONTROL_POLICY_SEQ] = atomic_load_explicit(&control->policy_seq, memory_order_relaxed);
+            snapshot[MCBOT_SHM_CONTROL_POLICY_MS] = atomic_load_explicit(&control->policy_ms, memory_order_relaxed);
+            snapshot[MCBOT_SHM_CONTROL_POLICY_COUNT] =
+                atomic_load_explicit(&control->policy_count, memory_order_relaxed);
+            snapshot[MCBOT_SHM_CONTROL_DEFAULT_COUNT] =
+                atomic_load_explicit(&control->default_count, memory_order_relaxed);
+            snapshot[MCBOT_SHM_CONTROL_STALE_COUNT] = atomic_load_explicit(&control->stale_count, memory_order_relaxed);
+            atomic_thread_fence(memory_order_acquire);
+            uint64_t second = atomic_load_explicit(&control->seq, memory_order_relaxed);
+            if (first == second) {
+                memcpy(out, snapshot, sizeof snapshot);
+                result = MCBOT_SHM_OK;
+                break;
+            }
         }
-        uint64_t snapshot[MCBOT_SHM_CONTROL_WORDS];
-        snapshot[MCBOT_SHM_CONTROL_SEQ] = first;
-        snapshot[MCBOT_SHM_CONTROL_HEARTBEAT] = atomic_load_explicit(&control->heartbeat, memory_order_relaxed);
-        snapshot[MCBOT_SHM_CONTROL_HEARTBEAT_MS] = atomic_load_explicit(&control->heartbeat_ms, memory_order_relaxed);
-        snapshot[MCBOT_SHM_CONTROL_POLICY_SEQ] = atomic_load_explicit(&control->policy_seq, memory_order_relaxed);
-        snapshot[MCBOT_SHM_CONTROL_POLICY_MS] = atomic_load_explicit(&control->policy_ms, memory_order_relaxed);
-        snapshot[MCBOT_SHM_CONTROL_POLICY_COUNT] = atomic_load_explicit(&control->policy_count, memory_order_relaxed);
-        snapshot[MCBOT_SHM_CONTROL_DEFAULT_COUNT] = atomic_load_explicit(&control->default_count, memory_order_relaxed);
-        snapshot[MCBOT_SHM_CONTROL_STALE_COUNT] = atomic_load_explicit(&control->stale_count, memory_order_relaxed);
-        atomic_thread_fence(memory_order_acquire);
-        uint64_t second = atomic_load_explicit(&control->seq, memory_order_relaxed);
-        if (first == second) {
-            memcpy(out, snapshot, sizeof snapshot);
-            return MCBOT_SHM_OK;
-        }
     }
-    return fail(MCBOT_SHM_CORRUPT);
+    (void)pthread_mutex_unlock(&slot->mu);
+    return result;
 }
 
 /* ---- introspection -------------------------------------------------------- */

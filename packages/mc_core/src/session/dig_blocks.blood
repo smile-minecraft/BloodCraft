@@ -1,0 +1,161 @@
+namespace mc_core
+
+// The mining formula lives in `interact` against a small, auditable block
+// table. The wire never names a block kind, only a vanilla block-state id, so
+// a live dig needs one mapping between the two. It is built from the generated
+// block table (`mc_proto.BLOCK_NAMES` and `mc_proto.BLOCK_STATE_RANGES`), the
+// same source `BlockClass` uses for physics, so a codegen refresh moves both.
+//
+// A block the mining table has no entry for maps to None instead of to a
+// guessed hardness: digging it with Stone's 1.5 hardness would report a tick
+// count that belongs to a different block.
+
+/// The vanilla block names each modelled mining kind stands for. Variants with
+/// identical hardness, effective tool and harvest level share a kind, which is
+/// why the stone family and every plank are listed under one name each.
+fn dig_kind(name: str) -> Option<interact.BlockKind> {
+    if name == "air" || name == "cave_air" || name == "void_air" {
+        Option.Some(interact.BlockKind.Air)
+    } else if name == "short_grass" {
+        Option.Some(interact.BlockKind.ShortGrass)
+    } else if name == "glass" {
+        Option.Some(interact.BlockKind.Glass)
+    } else if name == "dirt" || name == "coarse_dirt" || name == "rooted_dirt" || name == "podzol" {
+        Option.Some(interact.BlockKind.Dirt)
+    } else if name == "sand" || name == "red_sand" {
+        // Gravel is 0.6 hardness, not the 0.5 of sand, so it is deliberately
+        // not folded in here: the dig would report sand's tick count for it.
+        Option.Some(interact.BlockKind.Sand)
+    } else if name == "grass_block" || name == "mycelium" {
+        Option.Some(interact.BlockKind.GrassBlock)
+        // Stone is 1.5. Calcite (0.75) and smooth stone (2.0) are not, so they
+        // stay out even though they look like the same family.
+    } else if name == "stone" || name == "granite" || name == "diorite" || name == "andesite"
+        || name == "polished_granite" || name == "polished_diorite" || name == "polished_andesite"
+        || name == "tuff" || name == "dripstone_block" {
+        Option.Some(interact.BlockKind.Stone)
+    } else if name == "cobblestone" || name == "mossy_cobblestone" {
+        Option.Some(interact.BlockKind.Cobblestone)
+        // Deepslate is 3.0. Cobbled, polished, brick and tile deepslate are 3.5
+        // and reinforced deepslate is 55, so only the plain block is claimed.
+    } else if name == "deepslate" {
+        Option.Some(interact.BlockKind.Deepslate)
+    } else if name == "obsidian" || name == "crying_obsidian" {
+        Option.Some(interact.BlockKind.Obsidian)
+    } else if name == "oak_log" || name == "spruce_log" || name == "birch_log"
+        || name == "jungle_log" || name == "acacia_log" || name == "cherry_log"
+        || name == "dark_oak_log" || name == "pale_oak_log" || name == "mangrove_log"
+        || name == "oak_wood" || name == "spruce_wood" || name == "birch_wood"
+        || name == "jungle_wood" || name == "acacia_wood" || name == "cherry_wood"
+        || name == "dark_oak_wood" || name == "pale_oak_wood" || name == "mangrove_wood" {
+        Option.Some(interact.BlockKind.OakLog)
+    } else if name == "oak_planks" || name == "spruce_planks" || name == "birch_planks"
+        || name == "jungle_planks" || name == "acacia_planks" || name == "cherry_planks"
+        || name == "dark_oak_planks" || name == "pale_oak_planks" || name == "mangrove_planks"
+        || name == "bamboo_planks" || name == "crimson_planks" || name == "warped_planks" {
+        Option.Some(interact.BlockKind.OakPlanks)
+    } else if name == "cobweb" {
+        Option.Some(interact.BlockKind.Cobweb)
+    } else if name == "bedrock" {
+        Option.Some(interact.BlockKind.Bedrock)
+    } else {
+        Option.None
+    }
+}
+
+/// Vanilla block-state id to mining kind, built once per session.
+pub struct DigBlocks {
+    by_state: Map<u64, u8>,
+}
+
+/// Kind ordinals stored in the state table. The map stores a u8 rather than the
+/// enum so the table stays a plain scalar table; `kind_from_ordinal` is the
+/// only reader.
+fn kind_ordinal(b: interact.BlockKind) -> u8 {
+    match b {
+        interact.BlockKind.Air => 0u8,
+        interact.BlockKind.ShortGrass => 1u8,
+        interact.BlockKind.Glass => 2u8,
+        interact.BlockKind.Dirt => 3u8,
+        interact.BlockKind.Sand => 4u8,
+        interact.BlockKind.GrassBlock => 5u8,
+        interact.BlockKind.Stone => 6u8,
+        interact.BlockKind.Cobblestone => 7u8,
+        interact.BlockKind.Deepslate => 8u8,
+        interact.BlockKind.Obsidian => 9u8,
+        interact.BlockKind.OakLog => 10u8,
+        interact.BlockKind.OakPlanks => 11u8,
+        interact.BlockKind.Cobweb => 12u8,
+        interact.BlockKind.Bedrock => 13u8,
+    }
+}
+
+fn kind_from_ordinal(o: u8) -> interact.BlockKind {
+    match o {
+        0u8 => interact.BlockKind.Air,
+        1u8 => interact.BlockKind.ShortGrass,
+        2u8 => interact.BlockKind.Glass,
+        3u8 => interact.BlockKind.Dirt,
+        4u8 => interact.BlockKind.Sand,
+        5u8 => interact.BlockKind.GrassBlock,
+        6u8 => interact.BlockKind.Stone,
+        7u8 => interact.BlockKind.Cobblestone,
+        8u8 => interact.BlockKind.Deepslate,
+        9u8 => interact.BlockKind.Obsidian,
+        10u8 => interact.BlockKind.OakLog,
+        11u8 => interact.BlockKind.OakPlanks,
+        12u8 => interact.BlockKind.Cobweb,
+        _ => interact.BlockKind.Bedrock,
+    }
+}
+
+/// Builds the vanilla-state to mining-kind table from the generated block
+/// snapshot. Blocks outside the mining table are left out, so a lookup for one
+/// comes back as None rather than as a neighbouring block's hardness.
+pub fn DigBlocks.new() -> DigBlocks {
+    let by_state = Map.new<u64, u8>()
+    let names = std.text.split(mc_proto.BLOCK_NAMES, "\n")
+    for range in mc_proto.BLOCK_STATE_RANGES {
+        let name = names[std.u16.to_u64(range.block)]
+        let kind = dig_kind(name)
+        if kind is .Some(found) {
+            let ordinal = kind_ordinal(found)
+            let s = std.u16.to_u64(range.min_state)
+            let hi = std.u16.to_u64(range.max_state)
+            while s <= hi {
+                by_state.insert(s, ordinal)
+                s = s + 1u64
+            }
+        }
+    }
+    DigBlocks { by_state: by_state }
+}
+
+/// The mining kind of a vanilla block-state id, or None when the mining table
+/// does not model that block.
+pub fn DigBlocks.kind_of(c: DigBlocks, vanilla_state: u32) -> Option<interact.BlockKind> {
+    match c.by_state.lookup(std.u32.to_u64(vanilla_state)) {
+        Option.Some(ordinal) => Option.Some(kind_from_ordinal(ordinal)),
+        Option.None => Option.None,
+    }
+}
+
+/// A stable name for each mining kind, for the CLI's text and JSON output.
+pub fn block_kind_name(b: interact.BlockKind) -> str {
+    match b {
+        interact.BlockKind.Air => "air",
+        interact.BlockKind.ShortGrass => "short_grass",
+        interact.BlockKind.Glass => "glass",
+        interact.BlockKind.Dirt => "dirt",
+        interact.BlockKind.Sand => "sand",
+        interact.BlockKind.GrassBlock => "grass_block",
+        interact.BlockKind.Stone => "stone",
+        interact.BlockKind.Cobblestone => "cobblestone",
+        interact.BlockKind.Deepslate => "deepslate",
+        interact.BlockKind.Obsidian => "obsidian",
+        interact.BlockKind.OakLog => "oak_log",
+        interact.BlockKind.OakPlanks => "oak_planks",
+        interact.BlockKind.Cobweb => "cobweb",
+        interact.BlockKind.Bedrock => "bedrock",
+    }
+}

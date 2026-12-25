@@ -93,3 +93,29 @@ pub fn Face.opposite(f: Face) -> Face {
         Face.East => Face.West,
     }
 }
+
+/// The wire face index of a face: the vanilla `Direction` ordinal the dig and
+/// place packets carry (0 down, 1 up, 2 north, 3 south, 4 west, 5 east).
+pub fn Face.index(f: Face) -> i8 {
+    match f {
+        Face.Down => 0i8,
+        Face.Up => 1i8,
+        Face.North => 2i8,
+        Face.South => 3i8,
+        Face.West => 4i8,
+        Face.East => 5i8,
+    }
+}
+
+/// The face a wire index names, or None when the index is past the six.
+pub fn face_from_index(index: i8) -> Option<Face> {
+    match index {
+        0i8 => Option.Some(Face.Down),
+        1i8 => Option.Some(Face.Up),
+        2i8 => Option.Some(Face.North),
+        3i8 => Option.Some(Face.South),
+        4i8 => Option.Some(Face.West),
+        5i8 => Option.Some(Face.East),
+        _ => Option.None,
+    }
+}

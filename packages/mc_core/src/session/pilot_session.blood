@@ -1,0 +1,332 @@
+namespace mc_core
+
+// A piloted bot on a live connection.
+//
+// Other threads reach the bot only through its mailbox. A letter carries one
+// question and the channel its answer goes back on; the session's own tick
+// reads the mailbox, so every answer describes a single tick and no lock is
+// ever held on the world. The mailbox is bounded: when it is full the sender
+// learns that at once, and a bot with a slow connection costs the others
+// nothing.
+//
+// The SHM bridge is stepped only by the variant of the hooks that takes the
+// bridge, and the session picks that variant once the channel is attached: a
+// session without a bridge never mentions the SHM service at all.
+
+/// Letters one mailbox holds. A tick reads all of them, so more than this only
+/// pile up behind a session that has stopped ticking.
+pub const MAILBOX_LETTERS: u64 = 16u64
+
+/// One question on its way to a bot.
+pub linear struct PilotLetter {
+    pub ask: PilotAsk
+    pub reply: std.sync.Sink<PilotAnswer>
+}
+
+pub fn PilotLetter.new(move ask: PilotAsk, move reply: std.sync.Sink<PilotAnswer>) -> PilotLetter {
+    PilotLetter { ask: ask, reply: reply }
+}
+
+/// Throws a letter away. Whoever waits for its answer sees the channel close.
+pub fn PilotLetter.drop(move letter: PilotLetter) {
+    let PilotLetter { ask: _, reply } = letter
+    std.sync.Sink.release(move reply)
+}
+
+/// The channels of the callers still waiting, by ticket. The two lists run in
+/// step.
+priv linear struct Desk {
+    tickets: Vec<u64>
+    replies: Vec<std.sync.Sink<PilotAnswer>>
+    next: u64
+}
+
+fn Desk.new() -> Desk {
+    Desk {
+        tickets: Vec.new<u64>(),
+        replies: Vec.new_linear<std.sync.Sink<PilotAnswer>>(),
+        next: 1u64,
+    }
+}
+
+/// Keeps the way back for one question and answers its ticket.
+fn Desk.admit(mut d: Desk, move reply: std.sync.Sink<PilotAnswer>) -> u64 {
+    let ticket = d.next
+    d.next = ticket + 1u64
+    d.tickets.push(ticket)
+    d.replies.push_linear(move reply)
+    ticket
+}
+
+/// Sends every finished answer to the caller it belongs to. A caller that gave
+/// up waiting has closed its end, and its answer is dropped.
+fn Desk.deliver(mut d: Desk, mut p: Pilot) {
+    while p.answers.try_remove(0u64) is .Some((ticket, answer)) {
+        if d.tickets.find_index({ |held| held == ticket }) is .Some(i) {
+            let _ = d.tickets.try_remove(i)
+            if d.replies.try_remove(i) is .Some(reply) {
+                let _ = std.sync.Sink.try_send(reply, move answer)
+                std.sync.Sink.release(move reply)
+            }
+        }
+    }
+}
+
+fn Desk.drop(move d: Desk) {
+    let Desk { tickets: _, replies, next: _ } = d
+    Vec.drain_with(move replies, { |move reply| std.sync.Sink.release(move reply) })
+}
+
+/// Reads the mailbox and answers what can be answered right away.
+fn read_mail(mut p: Pilot, mut d: Desk, mail: std.sync.Receiver<PilotLetter>) needs { std.sys.Clock } {
+    for _ in 0u64..MAILBOX_LETTERS {
+        match std.sync.Receiver.try_recv(mail) {
+            .Ok(letter) => {
+                let PilotLetter { ask, reply } = letter
+                let ticket = Desk.admit(mut d, move reply)
+                Pilot.ask(mut p, ticket, ask)
+            },
+            .Err(_) => return,
+        }
+    }
+}
+
+/// One tick of a piloted session without a SHM bridge.
+fn pilot_input(mut p: Pilot, mut d: Desk, mail: std.sync.Receiver<PilotLetter>, input: mc_proto.PlayInput) -> mc_proto.PlayReply needs { std.sys.Clock } {
+    match input {
+        .Event(event) => {
+            if Pilot.hear(mut p, event) == mc_proto.PlayApply.BadChunk {
+                return mc_proto.PlayReply.BadChunk
+            }
+            mc_proto.PlayReply.Ok
+        },
+        .Tick => {
+            read_mail(mut p, mut d, mail)
+            let reply = Pilot.tick(mut p)
+            Desk.deliver(mut d, mut p)
+            move reply
+        },
+    }
+}
+
+/// One tick of a piloted session whose SHM bridge publishes the observation
+/// and applies whatever the model answered.
+fn pilot_input_shm(mut p: Pilot, mut d: Desk, mail: std.sync.Receiver<PilotLetter>, input: mc_proto.PlayInput) -> mc_proto.PlayReply needs { std.sys.Clock, Shm } {
+    match input {
+        .Event(event) => {
+            if Pilot.hear(mut p, event) == mc_proto.PlayApply.BadChunk {
+                return mc_proto.PlayReply.BadChunk
+            }
+            mc_proto.PlayReply.Ok
+        },
+        .Tick => {
+            read_mail(mut p, mut d, mail)
+            let reply = Pilot.tick(mut p)
+            shm_after_tick(mut p)
+            Desk.deliver(mut d, mut p)
+            move reply
+        },
+    }
+}
+
+/// One tick without a mailbox or a SHM bridge.
+fn pilot_input_alone(mut p: Pilot, input: mc_proto.PlayInput) -> mc_proto.PlayReply needs { std.sys.Clock } {
+    match input {
+        .Event(event) => {
+            if Pilot.hear(mut p, event) == mc_proto.PlayApply.BadChunk {
+                return mc_proto.PlayReply.BadChunk
+            }
+            mc_proto.PlayReply.Ok
+        },
+        .Tick => Pilot.tick(mut p),
+    }
+}
+
+/// One tick without a mailbox, with the SHM bridge stepped.
+fn pilot_input_alone_shm(mut p: Pilot, input: mc_proto.PlayInput) -> mc_proto.PlayReply needs { std.sys.Clock, Shm } {
+    match input {
+        .Event(event) => {
+            if Pilot.hear(mut p, event) == mc_proto.PlayApply.BadChunk {
+                return mc_proto.PlayReply.BadChunk
+            }
+            mc_proto.PlayReply.Ok
+        },
+        .Tick => {
+            let reply = Pilot.tick(mut p)
+            shm_after_tick(mut p)
+            reply
+        },
+    }
+}
+
+/// Answers everybody who still waits, with the reason the session ended for.
+fn sign_off(mut p: Pilot, move d: Desk, reason: str) -> str {
+    let why = if p.over is .Some(own) { own.clone() } else { reason.clone() }
+    Pilot.close(mut p, why)
+    Desk.deliver(mut d, mut p)
+    Desk.drop(move d)
+    why
+}
+
+/// Answers everybody who still waits after releasing a SHM bridge.
+fn sign_off_shm(mut p: Pilot, move d: Desk, reason: str) -> str needs { std.sys.Clock, Shm } {
+    let why = if p.over is .Some(own) { own.clone() } else { reason.clone() }
+    Pilot.close(mut p, why)
+    shm_close(mut p)
+    Desk.deliver(mut d, mut p)
+    Desk.drop(move d)
+    why
+}
+
+/// The reason of a session that ended without a failure of its own.
+pub const PILOT_ENDED: str = "session_ended"
+
+/// Flies a bot over an already connected link until the session ends, and
+/// answers why it did. The caller keeps the link and the mailbox.
+pub fn run_pilot_on_link(
+    link: mc_proto.WireLink, host: str, port: u16, user: str, heartbeat_ns: u64, deadline: Option<u64>,
+    mail: std.sync.Receiver<PilotLetter>
+) -> str needs { mc_proto.Wire, std.tasks.Tasks, std.sys.Clock } {
+    let p = Pilot.new(user)
+    let d = Desk.new()
+    let reason = try {
+        let _ = mc_proto.run_session_loop(
+            link, host, port, user, heartbeat_ns, deadline, Option.None, LIVE_TICK_NS,
+            { |input| pilot_input(mut p, mut d, mail, input) }
+        )?
+        PILOT_ENDED.clone()
+    } catch {
+        e => ConnectFailure.label(from_session_error(e))
+    }
+    sign_off(mut p, move d, reason)
+}
+
+/// Flies a bot over an already connected link with the named SHM bridge
+/// attached until the session ends, and answers why it did.
+pub fn run_pilot_on_link_shm(
+    link: mc_proto.WireLink, host: str, port: u16, user: str, heartbeat_ns: u64, deadline: Option<u64>,
+    mail: std.sync.Receiver<PilotLetter>, shm_name: str
+) -> str needs { mc_proto.Wire, std.tasks.Tasks, std.sys.Clock, Shm } {
+    let p = Pilot.new(user.clone())
+    let d = Desk.new()
+    let attached = attach_bridge(mut p, Option.Some(shm_name.clone()))
+    if attached != 0i32 {
+        let why = if attached == -3i32 { "shm_invalid_name" } else { "shm_unavailable" }
+        return sign_off_shm(mut p, move d, why)
+    }
+    let reason = try {
+        let _ = mc_proto.run_session_loop(
+            link, host, port, user, heartbeat_ns, deadline, Option.None, LIVE_TICK_NS,
+            { |input| pilot_input_shm(mut p, mut d, mail, input) }
+        )?
+        PILOT_ENDED.clone()
+    } catch {
+        e => ConnectFailure.label(from_session_error(e))
+    }
+    sign_off_shm(mut p, move d, reason)
+}
+
+/// Joins a server in offline mode and flies a bot there until the session ends,
+/// and answers why it did.
+pub fn connect_pilot_offline(host: str, port: u16, user: str, mail: std.sync.Receiver<PilotLetter>, shm_name: Option<str>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Shm } {
+    let p = Pilot.new(user.clone())
+    let d = Desk.new()
+    let attached = attach_bridge(mut p, shm_name)
+    if attached != 0i32 {
+        let why = if attached == -3i32 { "shm_invalid_name" } else { "shm_unavailable" }
+        return sign_off_shm(mut p, move d, why)
+    }
+    if p.shm is .Some(_) {
+        let reason = try {
+            provide { mc_proto.Wire = mc_proto.Wire.Tcp } {
+                let _ = mc_proto.run_offline_loop(
+                    host, port, user, HEARTBEAT_NS, Option.None, Option.None, LIVE_TICK_NS,
+                    { |input| pilot_input_shm(mut p, mut d, mail, input) }
+                )?
+            }
+            PILOT_ENDED.clone()
+        } catch {
+            e => ConnectFailure.label(from_session_error(e))
+        }
+        sign_off_shm(mut p, move d, reason)
+    } else {
+        let reason = try {
+            provide { mc_proto.Wire = mc_proto.Wire.Tcp } {
+                let _ = mc_proto.run_offline_loop(
+                    host, port, user, HEARTBEAT_NS, Option.None, Option.None, LIVE_TICK_NS,
+                    { |input| pilot_input(mut p, mut d, mail, input) }
+                )?
+            }
+            PILOT_ENDED.clone()
+        } catch {
+            e => ConnectFailure.label(from_session_error(e))
+        }
+        sign_off(mut p, move d, reason)
+    }
+}
+
+/// Joins a server in offline mode with the SHM channel named by `shm_name`
+/// attached, and reports what the piloted session saw. A missing or bad
+/// channel is refused rather than flown without a bridge.
+pub fn connect_pilot_offline_outcome(
+    host: str, port: u16, user: str, duration_ms: u64, shm_name: Option<str>
+) -> SessionOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Shm } fails { ConnectFailure } {
+    let asked = match shm_name {
+        Option.Some(name) => name,
+        Option.None => fail ConnectFailure.ShmUnavailable,
+    }
+    let p = Pilot.new(user.clone())
+    let attached = attach_bridge(mut p, Option.Some(asked.clone()))
+    if attached != 0i32 {
+        Pilot.close(mut p, "shm_unavailable")
+        shm_close(mut p)
+        fail ConnectFailure.ShmUnavailable
+    }
+    p.mode = PilotMode.Policy
+    provide { mc_proto.Wire = mc_proto.Wire.Tcp } {
+        let answer: Result<mc_proto.SessionReport, ConnectFailure> = try {
+            let deadline = session_deadline(duration_ms, std.sys.Clock.now())
+            let report = mc_proto.run_offline_loop(
+                host, port, user.clone(), HEARTBEAT_NS, deadline, Option.None, LIVE_TICK_NS,
+                { |input| pilot_input_alone_shm(mut p, input) }
+            )?
+            Result.Ok { value: report }
+        } catch {
+            e => Result.Err { error: from_session_error(e) }
+        }
+        match answer {
+            Result.Ok { value: report } => {
+                let dimension = WorldSession.dimension_name(p.rig.world)
+                let loaded = WorldSession.loaded_chunks(p.rig.world)
+                let has_position = WorldSession.has_position(p.rig.world)
+                let final_x = WorldSession.pos_x(p.rig.world)
+                let final_y = WorldSession.pos_y(p.rig.world)
+                let final_z = WorldSession.pos_z(p.rig.world)
+                let pulls = WorldSession.pulls(p.rig.world)
+                Pilot.close(mut p, PILOT_ENDED)
+                shm_close(mut p)
+                SessionOutcome {
+                    world: move p.rig.world,
+                    dimension: dimension,
+                    loaded_chunks: loaded,
+                    frames_sent: report.frames_sent,
+                    frames_received: report.frames_received,
+                    keep_alives_answered: report.keep_alives_answered,
+                    teleports_confirmed: report.teleports_confirmed,
+                    chunk_batches_answered: report.chunk_batches_answered,
+                    has_position: has_position,
+                    final_x: final_x,
+                    final_y: final_y,
+                    final_z: final_z,
+                    pulls: pulls,
+                }
+            },
+            Result.Err { error } => {
+                Pilot.close(mut p, "session_failed")
+                shm_close(mut p)
+                fail error
+            },
+        }
+    }
+}

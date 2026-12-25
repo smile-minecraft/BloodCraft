@@ -1,0 +1,406 @@
+namespace mc_core
+
+// The state hash of one tick: what the session knows, folded into one 64-bit
+// word, and the field-by-field comparison that says which part of it disagreed.
+//
+// The hash exists to catch a decision that changed. A replay that only compared
+// the packets it sent would miss a wrong turn that never reached the wire; a
+// replay that only compared the walk position would miss a crafting step that
+// picked a different recipe. So the hash covers everything the core decides
+// from: where the body is and where it is looking, what it is holding, which
+// window is open, and what it saw in the air around it.
+
+/// The fields the hash covers, in the order they are folded. The names are what
+/// a mismatch reports, so a failing replay says "inventory differs at tick 812"
+/// instead of handing back two numbers.
+pub const PART_NONE: u8 = 0u8
+pub const PART_POSITION: u8 = 1u8
+pub const PART_LOOK: u8 = 2u8
+pub const PART_VITALS: u8 = 3u8
+pub const PART_INVENTORY: u8 = 4u8
+pub const PART_WINDOW: u8 = 5u8
+pub const PART_PARTICLES: u8 = 6u8
+pub const PART_PACKETS: u8 = 7u8
+pub const PART_PLAN: u8 = 8u8
+
+/// A name for a hash part, for the report of a mismatched tick.
+pub fn hash_part_name(part: u8) -> str {
+    match part {
+        PART_POSITION => "position",
+        PART_LOOK => "look",
+        PART_VITALS => "vitals",
+        PART_INVENTORY => "inventory",
+        PART_WINDOW => "window",
+        PART_PARTICLES => "particles",
+        PART_PACKETS => "packets",
+        PART_PLAN => "plan",
+        _ => "none",
+    }
+}
+
+/// The nine hashes of one tick. Folding them gives the tick's hash; keeping them
+/// apart is what lets a mismatch name the part that disagreed.
+@derive(Copy)
+pub struct StateParts {
+    pub tick: u32
+    pub position: u64
+    pub look: u64
+    pub vitals: u64
+    pub inventory: u64
+    pub window: u64
+    pub particles: u64
+    pub packets: u64
+    pub plan: u64
+}
+
+/// The fold of every part. A single changed part changes this.
+pub fn StateParts.hash(p: StateParts) -> u64 {
+    let h = TICK_HASH_SEED
+    h = hash_mix(h, p.tick.to_u64())
+    h = hash_mix(h, p.position)
+    h = hash_mix(h, p.look)
+    h = hash_mix(h, p.vitals)
+    h = hash_mix(h, p.inventory)
+    h = hash_mix(h, p.window)
+    h = hash_mix(h, p.particles)
+    h = hash_mix(h, p.packets)
+    h = hash_mix(h, p.plan)
+    h
+}
+
+/// The part of a stored hash that disagreed first, or PART_NONE when nothing
+/// did. `a` is the recorded state, `b` the replayed one.
+pub fn first_part_difference(a: StateParts, b: StateParts) -> u8 {
+    if a.position != b.position {
+        return PART_POSITION
+    }
+    if a.look != b.look {
+        return PART_LOOK
+    }
+    if a.vitals != b.vitals {
+        return PART_VITALS
+    }
+    if a.inventory != b.inventory {
+        return PART_INVENTORY
+    }
+    if a.window != b.window {
+        return PART_WINDOW
+    }
+    if a.particles != b.particles {
+        return PART_PARTICLES
+    }
+    if a.packets != b.packets {
+        return PART_PACKETS
+    }
+    if a.plan != b.plan {
+        return PART_PLAN
+    }
+    PART_NONE
+}
+
+/// The accumulator every hash here starts from: a fixed non-zero seed, so an
+/// empty sequence still has a value of its own.
+pub const TICK_HASH_SEED: u64 = 0x9E3779B97F4A7C15u64
+
+/// Folds one 64-bit word into an accumulator with xor, multiply and rotation
+/// only. Nothing here can trap: every result is a u64 and the multiplies are
+/// wrapping by construction.
+@overflow(wrap)
+pub fn hash_mix(acc: u64, word: u64) -> u64 {
+    let a = acc ^ word
+    let b = a * 0x100000001B3u64
+    let c = b ^ (b >> 29u64)
+    (c << 31u64) | (c >> 33u64)
+}
+
+/// Added to every signed field before it is folded, so a negative coordinate
+/// still becomes an exact non-negative word. Wrapping, so nothing traps.
+pub const HASH_SIGNED_BIAS: i64 = 1000000000i64
+
+/// A signed coordinate or angle as the exact word it folds as. The addition
+/// wraps: a value far enough below the bias becomes a different word, never a
+/// failure, which is all a hash needs.
+@overflow(wrap)
+pub fn hash_signed(v: i64) -> u64 {
+    (v + HASH_SIGNED_BIAS).to_u64()
+}
+
+fn hash_f64(v: f64) -> u64 {
+    std.f64.to_bits(v)
+}
+
+fn hash_f32(v: f32) -> u64 {
+    std.f32.to_bits(v).to_u64()
+}
+
+fn hash_bool(v: bool) -> u64 {
+    if v { 1u64 } else { 0u64 }
+}
+
+/// The hash of a body's position: three signed milliblock coordinates.
+pub fn hash_position(x: i64, y: i64, z: i64) -> u64 {
+    let h = TICK_HASH_SEED
+    h = hash_mix(h, hash_signed(x))
+    h = hash_mix(h, hash_signed(y))
+    h = hash_mix(h, hash_signed(z))
+    h
+}
+
+/// The hash of where the body looks and which way it is moving.
+pub fn hash_look(yaw: f64, pitch: f64, vx: f64, vy: f64, vz: f64, on_ground: bool) -> u64 {
+    let h = TICK_HASH_SEED
+    h = hash_mix(h, hash_f64(yaw))
+    h = hash_mix(h, hash_f64(pitch))
+    h = hash_mix(h, hash_f64(vx))
+    h = hash_mix(h, hash_f64(vy))
+    h = hash_mix(h, hash_f64(vz))
+    h = hash_mix(h, hash_bool(on_ground))
+    h
+}
+
+/// The hash of health and food. `health` is the raw f32 the server sent, or
+/// `None` while no health packet has arrived: an unknown health is a different
+/// state from a full one, and the two must not fold to the same word.
+pub fn hash_vitals(health: Option<f32>, food: u32) -> u64 {
+    let h = TICK_HASH_SEED
+    match health {
+        Option.Some(value) => {
+            h = hash_mix(h, 1u64)
+            h = hash_mix(h, hash_f32(value))
+        },
+        Option.None => {
+            h = hash_mix(h, 0u64)
+        },
+    }
+    h = hash_mix(h, food.to_u64())
+    h
+}
+
+/// The hash of every inventory slot and the cursor. A slot's item id and count
+/// both fold, so a stack that lost one item differs from one that lost none.
+pub fn hash_inventory(slots: [inventory.Item], cursor: inventory.Item) -> u64 {
+    let h = TICK_HASH_SEED
+    h = hash_mix(h, slots.len())
+    let i = 0u64
+    while i < slots.len() {
+        let item = slots[i]
+        h = hash_mix(h, item.id.to_u64())
+        h = hash_mix(h, item.count.to_u64())
+        i = i + 1u64
+    }
+    h = hash_mix(h, cursor.id.to_u64())
+    h = hash_mix(h, cursor.count.to_u64())
+    h
+}
+
+/// The hash of the open window: its identity, its state number and its contents.
+pub fn hash_window(window_id: u32, state_id: u32, open: bool, slots: [inventory.Item]) -> u64 {
+    let h = TICK_HASH_SEED
+    h = hash_mix(h, hash_bool(open))
+    h = hash_mix(h, window_id.to_u64())
+    h = hash_mix(h, state_id.to_u64())
+    h = hash_mix(h, slots.len())
+    let i = 0u64
+    while i < slots.len() {
+        let item = slots[i]
+        h = hash_mix(h, item.id.to_u64())
+        h = hash_mix(h, item.count.to_u64())
+        i = i + 1u64
+    }
+    h
+}
+
+/// The hash of a particle summary: how many of each kind are alive, plus each
+/// cluster's kind, count and rounded centre. Rounded, because two clusterings of
+/// the same buffer must agree exactly and a float's last bit is not part of the
+/// decision the core makes from it.
+pub fn hash_particles(counts: [u64], clusters: [particles.ParticleCluster]) -> u64 {
+    let h = TICK_HASH_SEED
+    h = hash_mix(h, counts.len())
+    let i = 0u64
+    while i < counts.len() {
+        h = hash_mix(h, counts[i])
+        i = i + 1u64
+    }
+    h = hash_mix(h, clusters.len())
+    let c = 0u64
+    while c < clusters.len() {
+        let cluster = clusters[c]
+        h = hash_mix(h, cluster.kind.to_u64())
+        h = hash_mix(h, cluster.count.to_u64())
+        h = hash_mix(h, hash_milli(cluster.centroid_x))
+        h = hash_mix(h, hash_milli(cluster.centroid_y))
+        h = hash_mix(h, hash_milli(cluster.centroid_z))
+        h = hash_mix(h, hash_milli(cluster.radius))
+        c = c + 1u64
+    }
+    h
+}
+
+/// A float as thousandths of a unit, which is the precision a cluster centre is
+/// compared at.
+fn hash_milli(v: f32) -> u64 {
+    let scaled = v * 1000.0f32
+    let rounded = if scaled < 0.0f32 { scaled - 0.5f32 } else { scaled + 0.5f32 }
+    std.f64.to_bits(std.f32.to_f64(rounded).floor())
+}
+
+/// The hash of the packets one tick sent: how many there were, and a fold of
+/// each one's bytes. This is what catches a decision that changed without
+/// changing the state it was made from.
+pub fn hash_packets(bodies: [Vec<u8>]) -> u64 {
+    let h = TICK_HASH_SEED
+    h = hash_mix(h, bodies.len())
+    let i = 0u64
+    while i < bodies.len() {
+        let body = bodies[i]
+        h = hash_mix(h, body.len())
+        h = hash_bytes(h, body.view_of())
+        i = i + 1u64
+    }
+    h
+}
+
+/// Folds every byte of a buffer into an accumulator, eight at a time with a
+/// tail of the remainder. Reading whole words keeps a chunk-heavy tick cheap.
+fn hash_bytes(acc: u64, bytes: [u8]) -> u64 {
+    let h = acc
+    let i = 0u64
+    while i + 8u64 <= bytes.len() {
+        let word = 0u64
+        let b = 0u64
+        while b < 8u64 {
+            word = word | (bytes[i + b].to_u64() << (b * 8u64))
+            b = b + 1u64
+        }
+        h = hash_mix(h, word)
+        i = i + 8u64
+    }
+    let tail = 0u64
+    let b = 0u64
+    while i + b < bytes.len() {
+        tail = tail | (bytes[i + b].to_u64() << (b * 8u64))
+        b = b + 1u64
+    }
+    if b > 0u64 {
+        h = hash_mix(h, tail)
+    }
+    h
+}
+
+/// The hash of where the plan stands: the step by name, its stage, and how many
+/// times it has retried. The name comes from `Step.label`, so this file holds no
+/// second list of steps to fall out of step with the plan.
+pub fn hash_plan(step: str, stage: u32, retries: u32, busy: bool) -> u64 {
+    let h = hash_bytes(TICK_HASH_SEED, std.bytes.of_str(step).view_of())
+    h = hash_mix(h, stage.to_u64())
+    h = hash_mix(h, retries.to_u64())
+    h = hash_mix(h, hash_bool(busy))
+    h
+}
+
+// ── the rig's own state ────────────────────────────────────────────────────
+
+/// How many particle-kind buckets the summary keeps. The buffer's kind table
+/// stops there, so a kind past it is counted as unknown rather than dropped.
+pub const HASH_PARTICLE_KINDS: u64 = 17u64
+
+/// A coordinate in milliblocks, which is the precision the hash compares at.
+fn hash_milli_i64(v: f64) -> i64 {
+    let scaled = v * 1000.0f64
+    let rounded = if scaled < 0.0f64 { scaled - 0.5f64 } else { scaled + 0.5f64 }
+    std.f64.floor(rounded).to_i64()
+}
+
+/// The per-kind alive counts of a particle buffer at `tick`.
+pub fn hash_particle_counts(buf: particles.ParticleBuffer, tick: u32) -> Vec<u64> {
+    let counts = Vec.with_capacity<u64>(HASH_PARTICLE_KINDS)
+    let k = 0u64
+    while k < HASH_PARTICLE_KINDS {
+        counts.push(0u64)
+        k = k + 1u64
+    }
+    let slot = 0u64
+    while slot < particles.PARTICLE_CAPACITY {
+        if particles.particle_alive(buf, slot, tick) {
+            match particles.particle_at_slot(buf, slot) {
+                Option.Some(p) => {
+                    let k = std.u16.to_u64(p.kind)
+                    if k < HASH_PARTICLE_KINDS {
+                        counts[k] = counts[k] + 1u64
+                    } else {
+                        counts[0u64] = counts[0u64] + 1u64
+                    }
+                },
+                Option.None => (),
+            }
+        }
+        slot = slot + 1u64
+    }
+    counts
+}
+
+/// The clusters a clusterer holds, in the order it holds them.
+pub fn hash_clusters(c: particles.Clusterer) -> Vec<particles.ParticleCluster> {
+    let out = Vec.with_capacity<particles.ParticleCluster>(particles.Clusterer.cluster_count(c))
+    let i = 0u64
+    while i < particles.Clusterer.cluster_count(c) {
+        match particles.Clusterer.cluster_at(c, i) {
+            Option.Some(cluster) => out.push(cluster),
+            Option.None => (),
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// The word the order under way folds to. Two runs chasing different things
+/// are different runs even when the body stands in the same place.
+fn order_word(order: Order) -> u64 {
+    match order {
+        Order.Rest(ticks) => 1u64 ^ ticks.to_u64(),
+        Order.WalkTo(at) => 2u64 ^ (std.i32.to_u64(at.x) << 8u64) ^ (std.i32.to_u64(at.y) << 24u64) ^ (std.i32.to_u64(at.z) << 40u64),
+        Order.Dig(at) => 3u64 ^ (std.i32.to_u64(at.x) << 8u64) ^ (std.i32.to_u64(at.y) << 24u64) ^ (std.i32.to_u64(at.z) << 40u64),
+        Order.Place { ground, hotbar, want } => 4u64 ^ want.min.to_u64() ^ (want.max.to_u64() << 32u64) ^ std.i32.to_u64(ground.x) ^ inventory.index_of(inventory.WindowSlot(hotbar)),
+        Order.Open { at, slots } => 5u64 ^ slots ^ (std.i32.to_u64(at.x) << 8u64) ^ (std.i32.to_u64(at.y) << 24u64),
+        Order.Click(click) => 6u64 ^ inventory.index_of(click.slot),
+        Order.Close => 7u64,
+        Order.Hunt(target) => 8u64 ^ target.to_u64(),
+    }
+}
+
+/// The hash of everything one tick's state consists of, part by part.
+///
+/// `packets` is what this tick sent, and `step`/`stage` are where the plan
+/// stands, so a decision that changed without changing the state it was read
+/// from is still caught.
+pub fn hash_rig(r: Rig, step: str, stage: u32, retries: u32, packets: [Vec<u8>]) -> StateParts {
+    let feet = Rig.feet(r)
+    let active = Bag.active(r.bag)
+    StateParts {
+        tick: r.tick,
+        position: hash_position(hash_milli_i64(feet.x), hash_milli_i64(feet.y), hash_milli_i64(feet.z)),
+        look: hash_look(
+            r.walk.entity.yaw,
+            r.walk.entity.pitch,
+            r.walk.entity.vx,
+            r.walk.entity.vy,
+            r.walk.entity.vz,
+            r.walk.entity.on_ground,
+        ),
+        vitals: hash_vitals(r.health, 0u32),
+        inventory: hash_inventory(r.bag.own.slots.view_of(), r.bag.own.cursor),
+        window: hash_window(
+            active.window_id,
+            active.state_id,
+            r.bag.ready,
+            active.slots.view_of(),
+        ),
+        particles: hash_particles(
+            hash_particle_counts(r.particles, r.tick).view_of(),
+            hash_clusters(r.clusters).view_of(),
+        ),
+        packets: hash_packets(packets),
+        plan: hash_plan(step, stage, retries, r.busy) ^ order_word(r.act.order),
+    }
+}

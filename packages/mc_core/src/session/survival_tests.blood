@@ -1,0 +1,415 @@
+namespace mc_core
+
+// The whole survival chain against the in-memory world.
+//
+// The world itself is production code (see memory_world.blood); what is here is
+// what each failure a live server can cause does to the chain. Each test breaks
+// one thing and checks the run reports it the way it should.
+
+/// Runs a survivor in the yard until its run is over.
+fn play(mut y: MemoryWorld, limit: u32) -> Survivor needs { std.sys.Clock } {
+    let planned = Plan.new()
+    assert planned.is_some()
+    let s = survivor_new(move planned ?? plan_placeholder(), limit, 0u64)
+    MemoryWorld.join(mut y)
+    // Twice the limit: a run that does not end by itself must fail the test
+    // rather than hang it.
+    for _ in 0u32..limit * 2u32 + 10u32 {
+        for event in y.out {
+            assert Rig.hear(mut s.rig, event) == mc_proto.PlayApply.Ok
+        }
+        y.out.clear()
+        match survive_tick(mut s, Option.None) {
+            mc_proto.PlayReply.SendAll(bodies) => {
+                for body in bodies {
+                    MemoryWorld.read(mut y, body.clone())
+                }
+            },
+            mc_proto.PlayReply.Done => return s,
+            _ => (),
+        }
+        MemoryWorld.pass(mut y)
+    }
+    assert false
+    s
+}
+
+fn plan_placeholder() -> Plan {
+    assert false
+    plan_placeholder()
+}
+
+fn step_named(s: Survivor, name: str) -> u64 {
+    for i in 0u64..s.steps.len() {
+        if s.steps[i].name == name {
+            return i
+        }
+    }
+    assert false
+    0u64
+}
+
+test "the chain runs from an empty inventory to a hit animal" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let y = memory_world_new(world_faults(), [(4i32, 4i32)], [(12.5, 12.5)])
+        let s = play(mut y, 4000u32)
+        assert s.reason == ""
+        assert s.won
+        let names = [step.name.clone() for step in s.steps]
+        assert std.text.join(names, " ") == "find_tree walk_to_tree gather_logs craft_planks craft_table place_table open_table craft_sticks craft_tool craft_chest place_chest open_chest store_item take_item find_animal attack_animal"
+        for step in s.steps {
+            assert step.ok
+            assert step.retries == 0u32
+        }
+        // The server's own books, not the client's.
+        assert y.strays == 0u32
+        assert y.hits == 1u32
+        assert inventory.count_item(y.own, OWN_FIRST, OWN_END, known_id("wooden_pickaxe")) == 1u32
+        assert inventory.count_item(y.own, OWN_FIRST, OWN_END, y.wood.planks) == 3u32
+        let tables = 0u32
+        let chests = 0u32
+        for state in y.blocks.values_view() {
+            if y.table.holds(state) { tables = tables + 1u32 }
+            if y.chests.holds(state) { chests = chests + 1u32 }
+        }
+        assert tables == 1u32
+        assert chests == 1u32
+        assert s.cluster_ns.len() == std.u32.to_u64(s.rig.tick)
+    }
+}
+
+test "a refused window click is sent again and a server that keeps refusing fails the step" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let bad = world_faults()
+        bad.clicks = 2u32
+        let y = memory_world_new(move bad, [(4i32, 4i32)], [(12.5, 12.5)])
+        let s = play(mut y, 4000u32)
+        assert s.won
+        assert s.steps[step_named(s, "craft_planks")].retries == 2u32
+
+        let worse = world_faults()
+        worse.clicks = 0xffffu32
+        let shut = memory_world_new(move worse, [(4i32, 4i32)], [(12.5, 12.5)])
+        let lost = play(mut shut, 4000u32)
+        assert !lost.won
+        assert lost.failed_step == "craft_planks"
+        assert lost.reason == "click_refused"
+        // Four tries of two seconds each, not the whole time limit.
+        assert lost.steps[step_named(lost, "craft_planks")].ticks < 200u32
+        assert Bag.count(lost.rig.bag, shut.wood.planks) == 0u32
+    }
+}
+
+test "a refused placement moves on to another cell and never counts as placed" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let bad = world_faults()
+        bad.places = 1u32
+        let y = memory_world_new(move bad, [(4i32, 4i32)], [(12.5, 12.5)])
+        let s = play(mut y, 4000u32)
+        assert s.won
+        assert s.steps[step_named(s, "place_table")].retries == 1u32
+        assert y.strays == 0u32
+
+        let worse = world_faults()
+        worse.places = 0xffffu32
+        let shut = memory_world_new(move worse, [(4i32, 4i32)], [(12.5, 12.5)])
+        let lost = play(mut shut, 4000u32)
+        assert lost.failed_step == "place_table"
+        assert lost.reason == "placement_refused"
+        assert inventory.count_item(shut.own, OWN_FIRST, OWN_END, known_id("crafting_table")) == 1u32
+    }
+}
+
+test "what the player already carries does not pass for what the run made" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let y = memory_world_new(world_faults(), [(4i32, 4i32)], [(12.5, 12.5)])
+        // The leftovers of an earlier run under the same name.
+        y.own.slots.set(9u64, inventory.Item { id: y.wood.log, count: 5u32 }) ?? ()
+        y.own.slots.set(10u64, inventory.Item { id: known_id("wooden_pickaxe"), count: 1u32 }) ?? ()
+        y.own.slots.set(11u64, inventory.Item { id: known_id("stick"), count: 6u32 }) ?? ()
+        let s = play(mut y, 4000u32)
+        assert s.reason == ""
+        assert s.won
+        assert MemoryWorld.state(y, 4i32, 65i32, 4i32) == 0u32
+        assert inventory.count_item(y.own, OWN_FIRST, OWN_END, known_id("wooden_pickaxe")) == 2u32
+        assert inventory.count_item(y.own, OWN_FIRST, OWN_END, y.wood.log) == 5u32
+        for step in s.steps {
+            if step.name.starts_with("craft") { assert step.ticks > 0u32 }
+        }
+    }
+}
+
+test "a spot with no room for a block is left for one that has some" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        // Flowers cover everything the player reaches from the tree. They stop
+        // no walk, but no block goes where one grows. The tree itself stands on
+        // a crafting table, so its own place is no use either once it is gone.
+        let y = memory_world_new(world_faults(), [(3i32, 8i32)], [(20.5, 8.5)])
+        let flower = block_states("dandelion") ?? StateRange { min: 0u32, max: 0u32 }
+        for x in 0i32..10i32 {
+            for z in 0i32..16i32 {
+                if x != 3i32 || z != 8i32 { y.blocks.insert((x, 64i32, z), flower.min) }
+            }
+        }
+        y.blocks.insert((3i32, 63i32, 8i32), y.table.min)
+        let s = play(mut y, 4000u32)
+        assert s.reason == ""
+        assert s.won
+        assert s.steps[step_named(s, "place_table")].retries == 1u32
+        assert y.strays == 0u32
+    }
+}
+
+test "a container that does not open fails its step within its retries" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let bad = world_faults()
+        bad.opens = 1u32
+        let y = memory_world_new(move bad, [(4i32, 4i32)], [(12.5, 12.5)])
+        let s = play(mut y, 4000u32)
+        assert s.won
+        assert s.steps[step_named(s, "open_table")].retries == 1u32
+
+        let worse = world_faults()
+        worse.opens = 0xffffu32
+        let shut = memory_world_new(move worse, [(4i32, 4i32)], [(12.5, 12.5)])
+        let lost = play(mut shut, 4000u32)
+        assert lost.failed_step == "open_table"
+        assert lost.reason == "window_not_opened"
+    }
+}
+
+test "an animal that disappears is replaced by the next one, or the step says it is gone" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let bad = world_faults()
+        bad.vanishing = 1u32
+        let y = memory_world_new(move bad, [(4i32, 4i32)], [(12.5, 12.5), (20.5, 12.5)])
+        let s = play(mut y, 4000u32)
+        assert s.won
+        assert s.steps[step_named(s, "attack_animal")].retries == 1u32
+        assert y.hits == 1u32
+
+        let alone = world_faults()
+        alone.vanishing = 1u32
+        let empty_yard = memory_world_new(move alone, [(4i32, 4i32)], [(12.5, 12.5)])
+        let lost = play(mut empty_yard, 4000u32)
+        assert lost.failed_step == "attack_animal"
+        assert lost.reason == "target_gone"
+        assert empty_yard.hits == 0u32
+    }
+}
+
+test "a yard without animals ends the search instead of walking forever" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let y = memory_world_new(world_faults(), [(4i32, 4i32)], [])
+        let s = play(mut y, 6000u32)
+        assert s.failed_step == "find_animal"
+        assert s.reason == "no_animal_found"
+    }
+}
+
+test "hits that hurt nothing end the hunt" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let bad = world_faults()
+        bad.blocked_hits = 0xffffu32
+        let y = memory_world_new(move bad, [(4i32, 4i32)], [(12.5, 12.5)])
+        let s = play(mut y, 6000u32)
+        assert s.failed_step == "attack_animal"
+        assert s.reason == "no_damage"
+    }
+}
+
+test "damage another player did does not pass for the bot's own hit" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let bad = world_faults()
+        bad.others_hits = 0xffffu32
+        let y = memory_world_new(move bad, [(4i32, 4i32)], [(12.5, 12.5)])
+        let s = play(mut y, 6000u32)
+        assert s.failed_step == "attack_animal"
+        assert s.reason == "no_damage"
+    }
+}
+
+test "a click counts once every slot it touched has changed" {
+    let w = inventory.open(inventory.WindowKind.Inventory, 0u32, 1u32)
+    let logs = inventory.Item { id: memory_world_wood().log, count: 5u32 }
+    w.slots.set(OWN_FIRST, logs) ?? ()
+    let bag = Bag.new()
+    Bag.apply(mut bag, listing(w))
+    let from = inventory.window_slot(OWN_FIRST)
+    let .Some(slot) = from else { assert false; return }
+    let predicted = Bag.predict(bag, SlotClick { slot: slot, how: inventory.Click.Left })
+    let .Some(expected) = move predicted else { assert false; return }
+    assert !Bag.shows(bag, expected)
+    // The stack is on the cursor, but the server has not emptied its slot yet.
+    Bag.apply(mut bag, mc_proto.PlayEvent.CursorItem(wire_slot(logs)))
+    assert !Bag.shows(bag, expected)
+    Bag.apply(mut bag, mc_proto.PlayEvent.WindowSlot(mc_proto.PlaySetSlot {
+        window_id: 0u32, state_id: 2u32, slot: OWN_FIRST.to_i16(), item: wire_slot(inventory.empty()),
+    }))
+    assert Bag.shows(bag, expected)
+}
+
+test "a tree another player fells is given up for the next one" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let bad = world_faults()
+        bad.felled_by_others = 1u32
+        let y = memory_world_new(move bad, [(4i32, 4i32), (12i32, 4i32)], [(12.5, 12.5)])
+        let s = play(mut y, 4000u32)
+        assert s.reason == ""
+        assert s.won
+        assert s.steps[step_named(s, "gather_logs")].retries == 1u32
+
+        let last = world_faults()
+        last.felled_by_others = 1u32
+        let bare = memory_world_new(move last, [(4i32, 4i32)], [(12.5, 12.5)])
+        let lost = play(mut bare, 4000u32)
+        assert lost.failed_step == "gather_logs"
+        assert lost.reason == "no_tree_found"
+    }
+}
+
+test "a log behind leaves does not cost the logs in front of them" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        // Leaves hang around the second log. The only place to stand is one
+        // block lower, on the west side, from where the lowest log is in sight.
+        // Nobody can jump up there under the leaves, so two logs are what this
+        // tree gives and the other one makes up the rest.
+        let y = memory_world_new(world_faults(), [(8i32, 3i32), (28i32, 12i32)], [(12.5, 12.5)])
+        let leaf = (block_states("oak_leaves") ?? StateRange { min: 0u32, max: 0u32 }).min
+        for (x, z) in [(7i32, 3i32), (9i32, 3i32), (8i32, 2i32), (8i32, 4i32)] {
+            y.blocks.insert((x, 65i32, z), leaf)
+        }
+        for x in 5i32..8i32 { y.blocks.insert((x, 63i32, 3i32), 0u32) }
+        let s = play(mut y, 4000u32)
+        assert s.reason == ""
+        assert s.won
+        assert s.steps[step_named(s, "gather_logs")].retries == 1u32
+        for up in 0i32..2i32 { assert MemoryWorld.state(y, 8i32, 64i32 + up, 3i32) == 0u32 }
+    }
+}
+
+test "a tree with no way to it is never walked to" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        // Two trees stand on a ledge three blocks up, nearer than the third.
+        let y = memory_world_new(world_faults(), [(14i32, 14i32)], [(12.5, 12.5)])
+        for x in 1i32..7i32 {
+            for z in 6i32..11i32 {
+                for up in 0i32..3i32 { y.blocks.insert((x, 64i32 + up, z), 1u32) }
+            }
+        }
+        for (tx, tz) in [(3i32, 8i32), (5i32, 8i32)] {
+            for up in 0i32..6i32 { y.blocks.insert((tx, 67i32 + up, tz), y.wood.states.min) }
+        }
+        let s = play(mut y, 4000u32)
+        assert s.reason == ""
+        assert s.won
+        let walk = step_named(s, "walk_to_tree")
+        assert s.steps[walk].retries == 0u32
+        assert s.steps[walk].ticks < 200u32
+        assert MemoryWorld.state(y, 14i32, 65i32, 14i32) == 0u32
+    }
+}
+
+test "a full inventory stops the gathering before it starts to dig" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let y = memory_world_new(world_faults(), [(4i32, 4i32)], [(12.5, 12.5)])
+        let dirt = known_id("dirt")
+        for i in OWN_FIRST..OWN_END {
+            y.own.slots.set(i, inventory.Item { id: dirt, count: 64u32 }) ?? ()
+        }
+        let s = play(mut y, 4000u32)
+        assert s.failed_step == "gather_logs"
+        assert s.reason == "inventory_full"
+        assert MemoryWorld.state(y, 4i32, 65i32, 4i32) == y.wood.states.min
+    }
+}
+
+test "death, silence and the time limit each end the run with their own reason" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let bad = world_faults()
+        bad.dies_at = 100u32
+        let y = memory_world_new(move bad, [(4i32, 4i32)], [(12.5, 12.5)])
+        let dead = play(mut y, 4000u32)
+        assert dead.reason == "died"
+
+        let silent = world_faults()
+        silent.mute = true
+        let deaf = memory_world_new(move silent, [(4i32, 4i32)], [(12.5, 12.5)])
+        let ignored = play(mut deaf, 4000u32)
+        assert ignored.failed_step == "gather_logs"
+        assert ignored.reason == "block_not_broken"
+
+        let short = memory_world_new(world_faults(), [(4i32, 4i32)], [(12.5, 12.5)])
+        let late = play(mut short, 120u32)
+        assert late.reason == "deadline"
+        assert late.rig.tick == 121u32
+    }
+}
+
+test "a run over a link that closes reports the step it broke in" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        queue_live_login(server)
+        mc_proto.Wire.close(move server)
+        let ran: Result<SurvivalReport, ConnectFailure> = try {
+            Result.Ok { value: run_survival_on_link(client, "localhost", 25599u16, "surv-test", 5_000_000_000u64, 10_000u64)? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        mc_proto.Wire.close(move client)
+        mc_proto.release_memory(move keep)
+        match ran {
+            Result.Ok { value: report } => {
+                assert !report.ok
+                assert report.failed_step == "find_tree"
+                assert report.reason != ""
+                assert report.steps.len() == 1u64
+            },
+            Result.Err { .. } => assert false,
+        }
+    }
+}
+
+test "the seeded world is the same world every time, and a reset is a fresh one" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let one = memory_world_seeded(7u64)
+        let two = memory_world_seeded(7u64)
+        assert one.seed == 7u64
+        assert one.blocks.len() == two.blocks.len()
+        let same = true
+        for (x, y, z) in one.blocks.keys_view() {
+            if one.blocks.lookup((x, y, z)) != two.blocks.lookup((x, y, z)) {
+                same = false
+            }
+        }
+        assert same
+        assert one.trees.len() == two.trees.len()
+        assert one.beasts.len() == two.beasts.len()
+        // A different seed is a different world.
+        let other = memory_world_seeded(9u64)
+        assert other.blocks.len() == one.blocks.len()
+        assert other.trees[0u64].x != one.trees[0u64].x || other.trees[0u64].z != one.trees[0u64].z
+        // Play one out, reset it, and it is the world it started as again.
+        let fresh = memory_world_seeded(7u64)
+        let played = memory_world_seeded(7u64)
+        let s = play(mut played, 4000u32)
+        assert s.won
+        assert played.blocks.len() != fresh.blocks.len()
+        memory_world_reset(mut played)
+        assert played.blocks.len() == fresh.blocks.len()
+        let back = true
+        for (x, y, z) in fresh.blocks.keys_view() {
+            if played.blocks.lookup((x, y, z)) != fresh.blocks.lookup((x, y, z)) {
+                back = false
+            }
+        }
+        assert back
+        assert played.beasts.len() == fresh.beasts.len()
+        assert played.tick == 0u32
+        assert played.out.len() == 0u64
+        assert played.strays == 0u32
+        assert played.hits == 0u32
+        assert played.seed == 7u64
+        assert inventory.count_item(played.own, OWN_FIRST, OWN_END, known_id("wooden_pickaxe")) == 0u32
+    }
+}

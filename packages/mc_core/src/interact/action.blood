@@ -203,6 +203,11 @@ fn Interactions.take_sequence(mut i: Interactions) -> u32 {
     sequence
 }
 
+/// Counts the next action sequence out for a caller outside this module.
+pub fn Interactions.reserve_sequence(mut i: Interactions) -> u32 {
+    i.take_sequence()
+}
+
 /// Records the local prediction an action with this sequence carries. The block
 /// currently in the world is the server-known state a rollback falls back to.
 fn Interactions.predict(mut i: Interactions, sequence: u32, pos: BlockPos, predicted: BlockKind) needs { World } {
@@ -313,6 +318,20 @@ pub fn Interactions.place(
     })
 }
 
+/// Right-clicks the block a ray hit: emits USE_ITEM_ON with a fresh sequence and
+/// predicts nothing. This opens a container, or places a block this model has no
+/// kind for; either way the server's answer is the only evidence it worked.
+pub fn Interactions.use_on(mut i: Interactions, hit: RayHit, hand: Hand) -> UseItemOn {
+    UseItemOn {
+        pos: hit.pos,
+        face: hit.face,
+        cursor: hit.cursor(),
+        inside_block: false,
+        hand: hand,
+        sequence: i.take_sequence(),
+    }
+}
+
 /// `ClientboundBlockChangedAckPacket`: the server has processed every action up
 /// to this sequence, so the counter moves forward and stays there.
 ///
@@ -388,4 +407,22 @@ pub fn Interactions.reject(mut i: Interactions, sequence: u32) -> Option<Rollbac
     }
     i.pending = kept
     rollback
+}
+
+/// Ends the dig now, whatever the local accumulation says, and emits
+/// STOP_DESTROY_BLOCK under a fresh sequence.
+///
+/// `continue_destroy` is the vanilla client: it stops only on the tick its own
+/// f32 progress reaches 1.0F. A measurement run needs the other case as well,
+/// because the question "does the server accept a stop one tick early" can
+/// only be answered by sending one. No prediction is recorded: the server has
+/// not agreed to anything yet, so the local world keeps the block until the
+/// server's own block change arrives.
+pub fn Interactions.stop_destroy(mut i: Interactions, tick: u32) -> Option<PlayerAction> {
+    let current = i.destroying
+    let .Some(active) = current else { return Option.None }
+    let sequence = i.take_sequence()
+    i.destroying = Option.None
+    i.cooldown_until = tick + DESTROY_DELAY_TICKS
+    Option.Some(PlayerAction { action: ActionKind.StopDestroy, pos: active.pos, face: active.face, sequence: sequence })
 }

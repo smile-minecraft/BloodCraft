@@ -1,0 +1,134 @@
+namespace mc_core
+
+// A whole run recorded and then replayed: the property the format exists for.
+//
+// These run over the in-memory world, so they are fast enough to be ordinary
+// tests and need no server. What they prove is what the live run proves: the
+// same bytes, fed to the same loop with the same virtual time, hash to the same
+// words tick after tick.
+
+test "a recording whose frame was flipped is caught, not replayed" {
+    let body = memory_body_for_replay()
+    let bytes = encode_trace(body.setup, body.frames.view_of(), body.ticks.view_of())
+    let loaded = decode_trace(bytes.view_of())
+    assert loaded.code == TRACE_OK
+    // One byte inside a frame: the checksum catches it before any replay runs,
+    // which is why a replay never has to decode a damaged frame.
+    let flipped = trace_flip_byte(bytes, TRACE_HEADER_BYTES + 40u64, 0x01u8)
+    let refused = decode_trace(flipped.view_of())
+    assert refused.code == TRACE_BAD_CHECKSUM
+}
+
+test "a recording with one tick removed is refused by the tick sequence" {
+    let body = memory_body_for_replay()
+    // Drop a middle tick: the remaining ones no longer run 0, 1, 2, ...
+    let ticks = Vec.new<TraceTick>()
+    let i = 0u64
+    for tick in body.ticks {
+        if i != 1u64 {
+            ticks.push(tick)
+        }
+        i = i + 1u64
+    }
+    let frames = body.frames
+    let bytes = encode_trace(body.setup, frames.view_of(), ticks.view_of())
+    let loaded = decode_trace(bytes.view_of())
+    // The writer keeps the index each tick carries, so the gap survives to the
+    // reader and is refused there.
+    assert loaded.code == TRACE_BAD_PAYLOAD
+}
+
+test "a recorded tick whose hashes disagree with each other is refused" {
+    let body = memory_body_for_replay()
+    // Rewrite the second tick's packet hash on its own: the state is the same,
+    // the decision is not, and the fold no longer matches the parts beside it.
+    let ticks = Vec.new<TraceTick>()
+    let i = 0u64
+    for tick in body.ticks {
+        if i == 1u64 {
+            ticks.push(TraceTick { hash: tick.hash ^ 0xFFFFu64, ..tick })
+        } else {
+            ticks.push(tick)
+        }
+        i = i + 1u64
+    }
+    let frames = body.frames
+    let bytes = encode_trace(body.setup, frames.view_of(), ticks.view_of())
+    let loaded = decode_trace(bytes.view_of())
+    assert loaded.code == TRACE_TICK_INCONSISTENT
+}
+
+test "a decision that diverged from the recording is named at its tick" {
+    let body = memory_body_for_replay()
+    let watch = replay_watch_new(body)
+    // Every tick matches until the second, where the packets differ.
+    let at = 0u64
+    for tick in body.ticks {
+        let parts = replay_watch_parts(tick)
+        let got = if at == 1u64 {
+            StateParts { packets: tick.packets ^ 0xFFFFu64, ..parts }
+        } else {
+            parts
+        }
+        let ok = replay_watch_tick(mut watch, got)
+        if !ok {
+            assert at == 1u64
+            assert watch.failed_part == PART_PACKETS
+            assert watch.failed_at == 1u64
+            assert replay_problem(REPLAY_HASH_MISMATCH, watch.failed_at.to_u32(), watch.failed_part) == "tick 1 differs in packets"
+            break
+        }
+        at = at + 1u64
+    }
+    assert watch.failed_part == PART_PACKETS
+    assert !replay_watch_complete(watch)
+}
+
+test "the same recording hashes the same way twice" {
+    let body = memory_body_for_replay()
+    let first = encode_trace(body.setup, body.frames.view_of(), body.ticks.view_of())
+    let second = encode_trace(body.setup, body.frames.view_of(), body.ticks.view_of())
+    assert first.view_of() == second.view_of()
+}
+
+/// A recording of the memory world's opening, with a few ticks whose hashes are
+/// derived from their own parts.
+fn memory_body_for_replay() -> TraceBody {
+    let frames = Vec.new<TraceFrame>()
+    let opening = memory_opening_frames()
+    let i = 0u64
+    for frame in opening {
+        frames.push(TraceFrame { ticks_before: std.u64.to_u32(i / 2u64), bytes: frame.clone() })
+        i = i + 1u64
+    }
+    let ticks = Vec.new<TraceTick>()
+    let t = 0u32
+    while t < 4u32 {
+        ticks.push(recording_tick(StateParts {
+            tick: t,
+            position: 100u64 + std.u32.to_u64(t),
+            look: 200u64,
+            vitals: 300u64,
+            inventory: 400u64,
+            window: 500u64,
+            particles: 600u64,
+            packets: 700u64,
+            plan: 800u64,
+        }))
+        t = t + 1u32
+    }
+    TraceBody {
+        setup: TraceSetup {
+            wire: TRACE_WIRE_MEMORY,
+            tick_hz: 20u32,
+            heartbeat_ns: 5_000_000_000u64,
+            user: "Player",
+            host: "localhost",
+            port: 25565u16,
+            seed: 0u64,
+            limit_ticks: 0u32,
+        },
+        frames: frames,
+        ticks: ticks,
+    }
+}

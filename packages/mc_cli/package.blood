@@ -4,6 +4,7 @@ Package {
     src: "src"
     entry: "mc_cli.main"
     deps: [
+        Dep { name: "mc_proto", allow_ffi: true }
         Dep { name: "mc_core", allow_ffi: true }
         Dep { name: "mc_mcp" }
         Dep { name: "mc_render" }

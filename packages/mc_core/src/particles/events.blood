@@ -86,9 +86,22 @@ pub struct EntityAnimation {
 /// (2000 starts the mining animation and carries progress in data).
 /// 未驗證: protocol.json types effectId as i32 but does not list id values.
 pub const WORLD_EVENT_BLOCK_BREAK: i32 = 2001i32
+/// world_event effectId for the splash-potion particle burst: 2002. Verified
+/// against the Folia test server: summoning a splash potion emits exactly one
+/// world_event with effect_id 2002, whose `data` carries the potion colour
+/// (-13083194 for water). This id was previously unhandled, so every splash
+/// packet converted to no particles at all.
+pub const WORLD_EVENT_POTION_SPLASH: i32 = 2002i32
+/// The same burst for a potion that acts at once, such as healing: 2007.
+/// Verified against the Folia test server.
+pub const WORLD_EVENT_INSTANT_POTION_SPLASH: i32 = 2007i32
 /// Debris particles one block-break world event expands into. The packet has
 /// no count field; this fixed burst size is ours. 未驗證 heuristic.
 pub const WORLD_EVENT_DEBRIS_COUNT: u64 = 16u64
+/// Particles one splash-potion world event expands into. Vanilla scatters the
+/// potion colour as ``effect`` particles; the exact count has no packet field,
+/// so this matches the debris burst. 未驗證 heuristic.
+pub const WORLD_EVENT_POTION_SPLASH_COUNT: u64 = 16u64
 
 /// entity_status id for a living entity's heart pop (vanilla 18).
 /// 未驗證: protocol.json types entityStatus as i8 but lists no id values; the
@@ -176,13 +189,22 @@ pub fn apply_level_particles(mut buf: ParticleBuffer, ev: LevelParticles, tick: 
     n
 }
 
-/// Expands a world_event packet into ring entries. Only the block-break
-/// effect (2001) emits particles this phase: WORLD_EVENT_DEBRIS_COUNT debris
-/// spread around the block centre; every other effect id converts to nothing.
+/// Whether a world event is a splash potion bursting, whatever the potion does.
+pub fn is_potion_splash(effect_id: i32) -> bool {
+    effect_id == WORLD_EVENT_POTION_SPLASH || effect_id == WORLD_EVENT_INSTANT_POTION_SPLASH
+}
+
+/// Expands a world_event packet into ring entries. A splash potion becomes a
+/// potion cloud and the block-break effect (2001) WORLD_EVENT_DEBRIS_COUNT
+/// debris spread around the block centre; every other effect id converts to
+/// nothing.
 /// 未驗證: the snapshot only defines effectId as i32; the 2001 id, the 16-piece
 /// burst and the +/-0.5 spread are heuristics (the block state carried in data
 /// is only folded into the seed, not turned into state-specific debris).
 pub fn apply_world_event(mut buf: ParticleBuffer, ev: WorldEvent, tick: u32) -> u64 {
+    if is_potion_splash(ev.effect_id) {
+        return apply_potion_splash(mut buf, ev, tick)
+    }
     if ev.effect_id != WORLD_EVENT_BLOCK_BREAK {
         return 0u64
     }
@@ -214,6 +236,42 @@ pub fn apply_world_event(mut buf: ParticleBuffer, ev: WorldEvent, tick: u32) -> 
         i = i + 1u64
     }
     WORLD_EVENT_DEBRIS_COUNT
+}
+
+/// Expands a splash-potion world event (2002 or 2007) into ring entries: a cloud of
+/// ``effect`` particles around the splash point, seeded by the potion colour
+/// the server puts in `data` so two different potions never expand identically.
+/// The colour itself is only folded into the seed; the ring stores kinds, not
+/// RGB, so the cloud is reported as a potion_cloud cluster by its kind.
+pub fn apply_potion_splash(mut buf: ParticleBuffer, ev: WorldEvent, tick: u32) -> u64 {
+    let bx = ev.x.to_f32() + 0.5f32
+    let by = ev.y.to_f32() + 0.5f32
+    let bz = ev.z.to_f32() + 0.5f32
+    let seed = mix64(
+        ev.data.to_i64().to_u64()
+            ^ (ev.x.to_i64().to_u64() << 12u64)
+            ^ (ev.y.to_i64().to_u64() << 28u64)
+            ^ (ev.z.to_i64().to_u64() << 44u64)
+            ^ (tick.to_u64() << 4u64)
+    )
+    let i = 0u64
+    while i < WORLD_EVENT_POTION_SPLASH_COUNT {
+        let h = index_seed(seed, i)
+        let hv = mix64(h ^ 0xA0761D6478BD642Fu64)
+        let p = Particle {
+            x: bx + unit_signed(h) * 0.5f32,
+            y: by + unit_signed(h >> 24u64) * 0.5f32,
+            z: bz + unit_signed(h >> 40u64) * 0.5f32,
+            vx: unit_signed(hv) * 0.25f32,
+            vy: 0.05f32 + unit_signed(hv >> 24u64) * 0.1f32,
+            vz: unit_signed(hv >> 40u64) * 0.25f32,
+            kind: KIND_EFFECT, ttl_ticks: 0u16,
+            source: SOURCE_WORLD_EVENT, born_tick: tick,
+        }
+        push_particle(mut buf, p, tick)
+        i = i + 1u64
+    }
+    WORLD_EVENT_POTION_SPLASH_COUNT
 }
 
 /// Expands an entity_status packet into ring entries around (x, y, z), the

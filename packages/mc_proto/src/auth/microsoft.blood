@@ -1,0 +1,463 @@
+namespace mc_proto
+
+/// The five requests a Microsoft-account login makes before the Minecraft
+/// handshake starts, in the order the endpoint documentation gives them.
+///
+/// Every URL, scope and client id lives here and nowhere else, so a test can
+/// assert the exact call sequence and a reader can see the whole flow on one
+/// screen. Nothing in this file reads a file, an environment variable or a
+/// token store: the caller supplies the account identity, and the transport
+/// supplies the answers.
+pub const MICROSOFT_DEVICE_CODE_URL: str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode"
+pub const MICROSOFT_TOKEN_URL: str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+pub const XBOX_LIVE_USER_URL: str = "https://user.auth.xboxlive.com/user/authenticate"
+pub const XSTS_URL: str = "https://xsts.auth.xboxlive.com/xsts/authorize"
+pub const MINECRAFT_LOGIN_URL: str = "https://api.minecraftservices.com/authentication/login_with_xbox"
+pub const MINECRAFT_PROFILE_URL: str = "https://api.minecraftservices.com/minecraft/profile"
+pub const SESSION_JOIN_URL: str = "https://sessionserver.mojang.com/session/minecraft/join"
+pub const SESSION_HAS_JOINED_URL: str = "https://sessionserver.mojang.com/session/minecraft/hasJoined"
+pub const DEFAULT_CLIENT_ID: str = "00000000402b5328"
+pub const SCOPE: str = "XboxLive.signin offline_access"
+pub const MINECRAFT_AUDIENCE: str = "rp://api.minecraftservices.com/"
+
+/// The literal prefix every `identityToken` starts with, before the Xbox Live
+/// user hash: the letters XBL, the protocol version, a space, and `x=`. It is
+/// spelled as a constant because the endpoint rejects the request without it
+/// and a reader must be able to see it in one piece.
+pub const IDENTITY_TOKEN_PREFIX: str = "XBL3.0 x="
+
+// The structs below that hold a `Secret` are linear because it is: whoever takes
+// one apart has to pass on or clear every credential inside.
+
+/// The device-code response: what the user is told and how often to poll.
+pub linear struct DeviceCode {
+    /// The code the user types in at `verification_uri`.
+    pub user_code: str
+    /// Where the user types it.
+    pub verification_uri: str
+    /// Survives paste into a terminal: the code plus the instructions.
+    pub message: str
+    /// How long to wait between polls, in seconds.
+    pub interval_s: u64
+    /// When the code stops being usable, in seconds from issue.
+    pub expires_in_s: u64
+    /// The handle to poll with. A secret, so it cannot be printed.
+    pub device_code: Secret
+}
+
+/// A Microsoft identity token, and the refresh token that outlives it.
+pub linear struct MicrosoftToken {
+    pub access_token: Secret
+    pub refresh_token: Option<Secret>
+    pub expires_in_s: u64
+}
+
+/// The Xbox Live user token, and the user hash that names the account.
+pub linear struct XboxUserToken {
+    pub token: Secret
+    pub user_hash: str
+}
+
+/// The XSTS token: the one the Minecraft login endpoint accepts.
+pub linear struct XstsToken {
+    pub token: Secret
+    pub user_hash: str
+}
+
+/// A Minecraft access token, which names the Minecraft profile it grants.
+pub linear struct MinecraftToken {
+    pub access_token: Secret
+}
+
+/// The account's Minecraft profile.
+pub struct MinecraftProfile {
+    pub id: str
+    pub name: str
+}
+
+// --- encoding ------------------------------------------------------------
+//
+// Two encodings, both written out here rather than assumed:
+//
+//   push_form   for form bodies. The OAuth endpoints want
+//               application/x-www-form-urlencoded, where a space is `+` and
+//               anything outside the unreserved set is %XX. A client id or a
+//               device code that happens to contain `&` or `+` would otherwise
+//               change the meaning of the body.
+//   push_json   for JSON strings. A token is opaque text that may contain a quote,
+//               a backslash or a control character, and a raw splice would produce
+//               a body the endpoint rejects, or worse, one whose fields moved.
+//
+// Both go byte by byte from the source straight into the body that will be sent,
+// so an encoded credential exists in that one buffer and nowhere else. Each body
+// is allocated at its worst-case size first, because a body that had to grow would
+// leave its old storage behind with the credential still in it.
+
+/// The most bytes one byte can become in each encoding: `%XX` and `\u00XX`.
+const FORM_GROWTH: u64 = 3u64
+const JSON_GROWTH: u64 = 6u64
+
+/// Room for the literal parts of any body below, which are all under 200 bytes.
+const BODY_LITERALS: u64 = 256u64
+
+/// The unreserved characters of RFC 3986, which a form body may carry as-is.
+fn is_unreserved(byte: u8) -> bool {
+    if byte >= 0x41u8 && byte <= 0x5au8 {
+        return true
+    }
+    if byte >= 0x61u8 && byte <= 0x7au8 {
+        return true
+    }
+    if byte >= 0x30u8 && byte <= 0x39u8 {
+        return true
+    }
+    byte == 0x2du8 || byte == 0x2eu8 || byte == 0x5fu8 || byte == 0x7eu8
+}
+
+/// Appends a byte as two upper-case hex digits.
+fn push_hex_upper(mut out: Secret, byte: u8) {
+    Secret.append_byte(mut out, std.enc.hex_digit_upper((byte >> 4u8).to_u64()))
+    Secret.append_byte(mut out, std.enc.hex_digit_upper((byte & 0x0fu8).to_u64()))
+}
+
+/// Form-encodes a value: unreserved bytes as-is, a space as `+`, everything else,
+/// including each byte of a multi-byte character, as `%XX`.
+fn push_form(mut out: Secret, value: [u8]) {
+    let at = 0u64
+    while at < value.len() {
+        let byte = value[at]
+        if is_unreserved(byte) {
+            Secret.append_byte(mut out, byte)
+        } else if byte == 0x20u8 {
+            Secret.append_byte(mut out, 0x2bu8)
+        } else {
+            Secret.append_byte(mut out, 0x25u8)
+            push_hex_upper(mut out, byte)
+        }
+        at = at + 1u64
+    }
+}
+
+/// Escapes a value for use inside a JSON string literal. Quotes, backslashes and
+/// control characters are escaped; every other byte, including each byte of a
+/// multi-byte character, is copied unchanged, which is what a JSON string allows.
+///
+/// A value that is not UTF-8 has no JSON form at all, so it spoils the body and
+/// the request is refused instead of being sent in a shape nobody can parse.
+fn push_json(mut out: Secret, value: [u8]) {
+    let valid = try {
+        std.bytes.validate_utf8(value)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if !valid {
+        Secret.spoil(mut out)
+        return
+    }
+    let at = 0u64
+    while at < value.len() {
+        let byte = value[at]
+        let short = match byte {
+            0x22u8 => 0x22u8,
+            0x5cu8 => 0x5cu8,
+            0x08u8 => 0x62u8,
+            0x0cu8 => 0x66u8,
+            0x0au8 => 0x6eu8,
+            0x0du8 => 0x72u8,
+            0x09u8 => 0x74u8,
+            _ => 0u8,
+        }
+        if short != 0u8 {
+            Secret.append_byte(mut out, 0x5cu8)
+            Secret.append_byte(mut out, short)
+        } else if byte < 0x20u8 {
+            Secret.append(mut out, "\\u00")
+            push_hex_upper(mut out, byte)
+        } else {
+            Secret.append_byte(mut out, byte)
+        }
+        at = at + 1u64
+    }
+}
+
+// --- request bodies ------------------------------------------------------
+//
+// Every body is a `Secret`, whether or not it holds a credential, so there is one
+// type to send and one rule for clearing it. The builder allocates; `exchange`
+// clears.
+
+/// `client_id`, `scope` and the grant type, as a form body.
+pub fn device_code_body(client_id: str) -> Secret {
+    let out = Secret.with_room(BODY_LITERALS + FORM_GROWTH * client_id.len())
+    Secret.append(mut out, "client_id=")
+    push_form(mut out, client_id)
+    Secret.append(mut out, "&scope=XboxLive.signin+offline_access")
+    out
+}
+
+/// The polling body: the device code plus the polling grant.
+pub fn device_token_body(client_id: str, device_code: Secret) -> Secret {
+    let out = Secret.with_room(BODY_LITERALS + FORM_GROWTH * (client_id.len() + Secret.len(device_code)))
+    Secret.append(mut out, "client_id=")
+    push_form(mut out, client_id)
+    Secret.append(mut out, "&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=")
+    Secret.with_bytes(device_code, { code => push_form(mut out, code) })
+    out
+}
+
+/// The refresh body, used when a caller brings a stored refresh token instead
+/// of going through the device flow again.
+pub fn refresh_body(client_id: str, refresh_token: Secret) -> Secret {
+    let out = Secret.with_room(BODY_LITERALS + FORM_GROWTH * (client_id.len() + Secret.len(refresh_token)))
+    Secret.append(mut out, "client_id=")
+    push_form(mut out, client_id)
+    Secret.append(mut out, "&grant_type=refresh_token&refresh_token=")
+    Secret.with_bytes(refresh_token, { token => push_form(mut out, token) })
+    out
+}
+
+/// The Xbox Live user-authenticate body: the Microsoft token as a RPS ticket.
+pub fn xbox_user_body(microsoft_token: Secret) -> Secret {
+    let out = Secret.with_room(BODY_LITERALS + JSON_GROWTH * Secret.len(microsoft_token))
+    Secret.append(mut out, "{\"Properties\":{\"AuthMethod\":\"RPS\",\"SiteName\":\"user.auth.xboxlive.com\",\"RpsTicket\":\"d=")
+    Secret.with_bytes(microsoft_token, { token => push_json(mut out, token) })
+    Secret.append(mut out, "\"},\"RelyingParty\":\"http://auth.xboxlive.com\",\"TokenType\":\"JWT\"}")
+    out
+}
+
+/// The XSTS authorize body: the Xbox Live user token, asking for a Minecraft
+/// relying party.
+pub fn xsts_body(xbox_token: Secret) -> Secret {
+    let out = Secret.with_room(BODY_LITERALS + JSON_GROWTH * Secret.len(xbox_token))
+    Secret.append(mut out, "{\"Properties\":{\"SandboxId\":\"RETAIL\",\"UserTokens\":[\"")
+    Secret.with_bytes(xbox_token, { token => push_json(mut out, token) })
+    Secret.append(mut out, "\"]},\"RelyingParty\":\"")
+    Secret.append(mut out, MINECRAFT_AUDIENCE)
+    Secret.append(mut out, "\",\"TokenType\":\"JWT\"}")
+    out
+}
+
+/// The Minecraft login body.
+///
+/// `identityToken` is `XBL3.0 x=<userhash>;<xsts_token>`: the literal prefix
+/// `XBL3.0 x=`, the Xbox Live user hash, a semicolon, then the XSTS token. The
+/// prefix is part of the protocol, not a decoration — the endpoint rejects the
+/// request without it.
+pub fn minecraft_login_body(xsts_token: Secret, user_hash: str) -> Secret {
+    let out = Secret.with_room(BODY_LITERALS + JSON_GROWTH * (user_hash.len() + Secret.len(xsts_token)))
+    Secret.append(mut out, "{\"identityToken\":\"")
+    Secret.append(mut out, IDENTITY_TOKEN_PREFIX)
+    push_json(mut out, user_hash)
+    Secret.append(mut out, ";")
+    Secret.with_bytes(xsts_token, { token => push_json(mut out, token) })
+    Secret.append(mut out, "\"}")
+    out
+}
+
+/// The session-server join body: three fields.
+///
+///   accessToken      the Minecraft access token (not the digest, not the hash)
+///   selectedProfile  the profile id without dashes
+///   serverId         the digest `server_hash` produced
+///
+/// The digest is hex and the profile id is hex, but both go through the same
+/// escape as the token so a malformed value cannot restructure the body.
+pub fn join_body(access_token: Secret, profile_id: str, server_hash_text: str) -> Secret {
+    let out = Secret.with_room(
+        BODY_LITERALS + JSON_GROWTH * (Secret.len(access_token) + profile_id.len() + server_hash_text.len()),
+    )
+    Secret.append(mut out, "{\"accessToken\":\"")
+    Secret.with_bytes(access_token, { token => push_json(mut out, token) })
+    Secret.append(mut out, "\",\"selectedProfile\":\"")
+    push_json(mut out, profile_id)
+    Secret.append(mut out, "\",\"serverId\":\"")
+    push_json(mut out, server_hash_text)
+    Secret.append(mut out, "\"}")
+    out
+}
+
+// --- response parsers ----------------------------------------------------
+//
+// Each parser turns a documented shape into a typed value or a named failure.
+//
+//   A body that is not a strict JSON document is `MalformedResponse`.
+//   A document without the field is that endpoint's own error, never a silent
+//   empty string: an empty token would otherwise travel all the way to the
+//   session server.
+//
+// Each one looks up every field it requires before it builds the first `Secret`.
+// Building one cannot fail, so no parser ever has to give up while holding half a
+// credential, and none of them needs a wiper. The body itself belongs to the
+// `Reply`, whose owner clears it.
+
+fn read_document(body: [u8]) -> Result<JsonDoc, AuthError> {
+    try {
+        Result.Ok { value: json_read(body)? }
+    } catch {
+        // Which rule was broken does not change what a caller does about it.
+        _ => Result.Err { error: AuthError.MalformedResponse },
+    }
+}
+
+/// The `DisplayClaims.xui[0].uhs` node: the user hash that prefixes every
+/// XBL3.0 ticket. A response without it is not usable, whatever else it holds.
+fn user_hash_node(doc: JsonDoc, body: [u8]) -> Option<u64> {
+    let claims = JsonDoc.field(doc, body, JSON_ROOT, "DisplayClaims")?
+    let xui = JsonDoc.field(doc, body, claims, "xui")?
+    let first = JsonDoc.first(doc, xui)?
+    JsonDoc.text_field(doc, body, first, "uhs")
+}
+
+/// Parses the device-code response. `interval_s` defaults to 5 seconds, which
+/// the flow's documentation names as the floor when the field is absent; it and
+/// `expires_in_s` are advice, so an unusable value reads as an absent one.
+pub fn parse_device_code(body: [u8]) -> Result<DeviceCode, AuthError> {
+    let doc = read_document(body)?
+    let user_code = JsonDoc.text_field(doc, body, JSON_ROOT, "user_code")
+    let uri = JsonDoc.text_field(doc, body, JSON_ROOT, "verification_uri")
+    let device = JsonDoc.text_field(doc, body, JSON_ROOT, "device_code")
+    if user_code is .Some(user_code_at) && uri is .Some(uri_at) && device is .Some(device_at) {
+        let message = match JsonDoc.text_field(doc, body, JSON_ROOT, "message") {
+            Option.Some(node) => JsonDoc.public_text(doc, body, node),
+            Option.None => "",
+        }
+        return Result.Ok {
+            value: DeviceCode {
+                user_code: JsonDoc.public_text(doc, body, user_code_at),
+                verification_uri: JsonDoc.public_text(doc, body, uri_at),
+                message: message,
+                interval_s: JsonDoc.u64_field(doc, body, JSON_ROOT, "interval") ?? 5u64,
+                expires_in_s: JsonDoc.u64_field(doc, body, JSON_ROOT, "expires_in") ?? 900u64,
+                device_code: JsonDoc.secret(doc, body, device_at),
+            },
+        }
+    }
+    Result.Err { error: AuthError.MalformedResponse }
+}
+
+/// Parses a successful token response.
+pub fn parse_microsoft_token(body: [u8]) -> Result<MicrosoftToken, AuthError> {
+    let doc = read_document(body)?
+    let access = match JsonDoc.text_field(doc, body, JSON_ROOT, "access_token") {
+        Option.Some(node) => node,
+        Option.None => return Result.Err { error: AuthError.MicrosoftTokenMissing },
+    }
+    let refresh: Option<Secret> = match JsonDoc.text_field(doc, body, JSON_ROOT, "refresh_token") {
+        Option.Some(node) => Option.Some(JsonDoc.secret(doc, body, node)),
+        Option.None => Option.None,
+    }
+    Result.Ok {
+        value: MicrosoftToken {
+            access_token: JsonDoc.secret(doc, body, access),
+            refresh_token: refresh,
+            expires_in_s: JsonDoc.u64_field(doc, body, JSON_ROOT, "expires_in") ?? 0u64,
+        },
+    }
+}
+
+/// Turns the `error` field of an OAuth refusal into the flow's own refusal. A
+/// body without a code this flow knows is `MalformedResponse`.
+///
+/// The code is compared where it lies, so nothing is copied out of a body that
+/// might echo what was sent.
+pub fn classify_oauth_error(body: [u8]) -> AuthError {
+    let doc = match read_document(body) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return error,
+    }
+    let code = match JsonDoc.text_field(doc, body, JSON_ROOT, "error") {
+        Option.Some(node) => node,
+        Option.None => return AuthError.MalformedResponse,
+    }
+    if JsonDoc.text_is(doc, body, code, "authorization_pending") {
+        return AuthError.AuthorizationPending
+    }
+    if JsonDoc.text_is(doc, body, code, "slow_down") {
+        return AuthError.SlowDown
+    }
+    if JsonDoc.text_is(doc, body, code, "expired_token") {
+        return AuthError.DeviceCodeExpired
+    }
+    if JsonDoc.text_is(doc, body, code, "authorization_declined") {
+        return AuthError.AuthorizationDeclined
+    }
+    AuthError.MalformedResponse
+}
+
+/// Parses the Xbox Live user-authenticate response.
+pub fn parse_xbox_user(body: [u8]) -> Result<XboxUserToken, AuthError> {
+    let doc = read_document(body)?
+    let token = JsonDoc.text_field(doc, body, JSON_ROOT, "Token")
+    let hash = user_hash_node(doc, body)
+    if token is .Some(token_at) && hash is .Some(hash_at) {
+        return Result.Ok {
+            value: XboxUserToken {
+                token: JsonDoc.secret(doc, body, token_at),
+                user_hash: JsonDoc.public_text(doc, body, hash_at),
+            },
+        }
+    }
+    Result.Err { error: AuthError.XboxLiveRefused }
+}
+
+/// Parses a successful XSTS answer.
+pub fn parse_xsts(body: [u8]) -> Result<XstsToken, AuthError> {
+    let doc = read_document(body)?
+    let token = JsonDoc.text_field(doc, body, JSON_ROOT, "Token")
+    let hash = user_hash_node(doc, body)
+    if token is .Some(token_at) && hash is .Some(hash_at) {
+        return Result.Ok {
+            value: XstsToken {
+                token: JsonDoc.secret(doc, body, token_at),
+                user_hash: JsonDoc.public_text(doc, body, hash_at),
+            },
+        }
+    }
+    Result.Err { error: xsts_refusal(body) }
+}
+
+/// Reads why XSTS refused. It never builds a token, even from a body that has one.
+///
+/// A 401 carries `XErr`, and the meaning of each number is the identity
+/// platform's to define — several of them ("banned", "no Xbox account", "needs
+/// adult verification", "child account") are user-visible states a caller may
+/// want to report differently. So the number travels on the error verbatim
+/// instead of being translated here into a guess; 0 means the body gave none.
+/// Minecraft *ownership* is decided later, by the documented profile endpoint.
+pub fn xsts_refusal(body: [u8]) -> AuthError {
+    let doc = match read_document(body) {
+        Result.Ok { value } => value,
+        Result.Err { .. } => return AuthError.XstsRefused { xerr: 0i64 },
+    }
+    let code = JsonDoc.u64_field(doc, body, JSON_ROOT, "XErr") ?? 0u64
+    if code > 9223372036854775807u64 {
+        return AuthError.XstsRefused { xerr: 0i64 }
+    }
+    AuthError.XstsRefused { xerr: code.to_i64() }
+}
+
+/// Parses the Minecraft login response.
+pub fn parse_minecraft_token(body: [u8]) -> Result<MinecraftToken, AuthError> {
+    let doc = read_document(body)?
+    match JsonDoc.text_field(doc, body, JSON_ROOT, "access_token") {
+        Option.Some(node) => Result.Ok { value: MinecraftToken { access_token: JsonDoc.secret(doc, body, node) } },
+        Option.None => Result.Err { error: AuthError.MinecraftTokenMissing },
+    }
+}
+
+/// Parses the profile response: the profile id and the name shown in game.
+pub fn parse_profile(body: [u8]) -> Result<MinecraftProfile, AuthError> {
+    let doc = read_document(body)?
+    let id = JsonDoc.text_field(doc, body, JSON_ROOT, "id")
+    let name = JsonDoc.text_field(doc, body, JSON_ROOT, "name")
+    if id is .Some(id_at) && name is .Some(name_at) {
+        return Result.Ok {
+            value: MinecraftProfile {
+                id: JsonDoc.public_text(doc, body, id_at),
+                name: JsonDoc.public_text(doc, body, name_at),
+            },
+        }
+    }
+    Result.Err { error: AuthError.NoMinecraftOwnership }
+}

@@ -18,6 +18,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from codegen.__main__ import main
 from codegen.snapshot import (
     SNAPSHOT_FILES,
+    _parse_recipes,
     SnapshotError,
     generate_snapshot,
     load_snapshot,
@@ -26,7 +27,14 @@ from codegen.snapshot import (
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 SNAPSHOT = REPO_ROOT / "tools" / "codegen" / "spec" / "26.1"
 GENERATED = REPO_ROOT / "packages" / "mc_proto" / "src" / "generated"
-EXPECTED_FILES = {"blocks.blood", "entities.blood", "particles.blood", "protocol.blood"}
+EXPECTED_FILES = {
+    "blocks.blood",
+    "entities.blood",
+    "items.blood",
+    "particles.blood",
+    "protocol.blood",
+    "recipes.blood",
+}
 
 
 def _unescape(text: str) -> str:
@@ -162,7 +170,7 @@ class SnapshotIntegrityTests(unittest.TestCase):
 
     def test_repository_has_no_game_archives_or_mojang_assets(self) -> None:
         forbidden = {".jar", ".class", ".mca", ".mcr", ".nbt", ".mcfunction", ".mcmeta", ".ogg"}
-        skipped = {".git", ".blood", ".tmp", "build", ".project-doc", "native", "node_modules"}
+        skipped = {".git", ".blood", ".tmp", "build", "native", "node_modules"}
         offenders: list[str] = []
         for path in REPO_ROOT.rglob("*"):
             relative = path.relative_to(REPO_ROOT)
@@ -321,6 +329,59 @@ class KnownValueTests(unittest.TestCase):
             offset = int(match.group(1))
             length = int(match.group(2))
             self.assertEqual(particle_blob[offset : offset + length], name)
+
+    def test_entity_bodies_match_the_snapshot(self) -> None:
+        text = self.outputs.files["entities.blood"]
+        rows = re.findall(r"^    EntityBody \{ class: (\d+)u8, width: ([\d.]+)f64, height: ([\d.]+)f64 \},$", text, re.M)
+        self.assertEqual(len(rows), 157)
+        animal = re.search(r"ENTITY_CLASS_ANIMAL: u8 = (\d+)u8", text)
+        assert animal is not None
+        self.assertEqual(rows[100], (animal.group(1), "0.9", "0.9"))
+        animals = {item["id"] for item in self.entities if item["type"] == "animal"}
+        self.assertEqual({index for index, row in enumerate(rows) if row[0] == animal.group(1)}, animals)
+
+    def test_items_and_recipes_match_the_snapshot(self) -> None:
+        items = json.loads((SNAPSHOT / "items.json").read_text(encoding="utf-8"))
+        recipes = json.loads((SNAPSHOT / "recipes.json").read_text(encoding="utf-8"))
+        text = self.outputs.files["items.blood"]
+        names = _literal(text, "ITEM_NAMES").rstrip("\n").split("\n")
+        self.assertEqual(names, [item["name"] for item in sorted(items, key=lambda item: item["id"])])
+        sizes = [int(n) for n in re.findall(r"(\d+)u8,", text.split("ITEM_STACK_SIZES", 1)[1])]
+        self.assertEqual(sizes[names.index("wooden_pickaxe")], 1)
+        self.assertEqual(len(sizes), len(names))
+
+        table = self.outputs.files["recipes.blood"]
+        rows = [
+            tuple(int(n) for n in row)
+            for row in re.findall(
+                r"CraftingRecipe \{ result: (\d+)u16, count: (\d+)u8, width: (\d+)u8, "
+                r"height: (\d+)u8, cell_off: (\d+)u32, cell_len: (\d+)u8 \}",
+                table,
+            )
+        ]
+        cells = [int(n) for n in re.findall(r"(\d+)u16,", table.split("CRAFTING_CELLS", 1)[1])]
+        self.assertEqual(len(rows), sum(len(group) for group in recipes.values()))
+        for result, count, width, height, offset, length in rows:
+            shape = cells[offset : offset + length]
+            if width:
+                self.assertEqual(width * height, length)
+                wanted = {
+                    "inShape": [[c or None for c in shape[y * width : (y + 1) * width]] for y in range(height)],
+                    "result": {"id": result, "count": count},
+                }
+            else:
+                wanted = {"ingredients": shape, "result": {"id": result, "count": count}}
+            self.assertIn(wanted, recipes[str(result)])
+
+    def test_a_recipe_naming_an_unknown_item_is_refused(self) -> None:
+        for recipe in (
+            {"ingredients": [2], "result": {"id": 1, "count": 1}},
+            {"inShape": [[1], [1, 1]], "result": {"id": 1, "count": 1}},
+            {"ingredients": [1], "result": {"id": 1, "count": 0}},
+            {"result": {"id": 1, "count": 1}},
+        ):
+            with self.subTest(recipe=recipe), self.assertRaises(SnapshotError):
+                _parse_recipes({"1": [recipe]}, 2)
 
     def test_version_constants_match_the_snapshot(self) -> None:
         version = json.loads((SNAPSHOT / "version.json").read_text(encoding="utf-8"))

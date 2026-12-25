@@ -1,0 +1,411 @@
+namespace mc_core
+
+// Cached ambient-emitting blocks read from the session's loaded chunks. The
+// synthesizer asks for nearby interesting blocks every tick, which the tick
+// budget cannot afford to answer by walking a 33 x 33 x 33 cube. Instead the
+// cache keeps the nearest samples and rebuilds its list only when the player
+// enters a new block section, a loaded column or block state changes, the
+// radius changes, or a low-frequency backstop fires.
+//
+// The state table below is derived from the generated block tables:
+// blocks.json lists each block's properties in state-id order, first property
+// most significant, with enum values in the listed order, booleans ordered
+// true = 0 then false = 1 (1.21+ StateDefinition order), and integers counted
+// from 0. Concrete ids checked by the tests:
+//   - torch         3370        -> BLOCK_TORCH
+//   - wall_torch    3371..3374  -> BLOCK_TORCH (facing 4)
+//   - redstone_wire 4011..5306  (east 3, north 3, power 16, south 3, west 3):
+//       stride of power is 3 * 3 = 9 after it, so
+//       power = ((state - 4011) / 9) % 16; default 5171 has power 0.
+//   - campfire      20877..20908 (facing 4, lit 2, signal_fire 2, waterlogged 2):
+//       lit stride is 4, lit = ((state - 20877) / 4) % 2 == 0; default 20880 is
+//       lit, 20884 is unlit.
+//   - soul_campfire 20909..20940 (same layout); 20912 lit, 20916 unlit.
+//   - nether_portal 7017..7018.
+//   - pointed_dripstone 27735..27754 (thickness 5, vertical_direction 2,
+//       waterlogged 2): offset / 4 is thickness, (offset / 2) % 2 is
+//       vertical_direction (1 = down), offset % 2 is waterlogged (0 = true).
+//       Only the dry tip of a stalactite drips (down, thickness 1, not
+//       waterlogged). What it drips is the fluid above the block it hangs from;
+//       without one the tip emits nothing here.
+
+/// One pass over the cached list is supposed to stay this cheap, so a block
+/// state that is not in one of the ranges below maps to nothing rather than
+/// to a guess.
+pub const AMBIENT_CACHE_CAPACITY: u64 = 256u64
+/// Backstop refresh period in ticks when nothing else changed.
+pub const AMBIENT_REFRESH_PERIOD: u32 = 20u32
+/// Ticks between two rebuilds that only a world change asks for. A busy server
+/// changes some block in view every tick, and chunks arrive many ticks in a row;
+/// a rebuild for each of them would cost more than the rest of the tick.
+pub const AMBIENT_SETTLE_PERIOD: u32 = 5u32
+/// The longest column of dripstone searched for the block it hangs from.
+const DRIPSTONE_REACH: i64 = 11i64
+const AMBIENT_RANGE_COUNT: u64 = 7u64
+
+/// A resolved state range per block the synthesizer models.
+struct AmbientTable {
+    ranges: [StateRange; 7]
+    lava: StateRange
+    water: StateRange
+}
+
+fn optional_range(name: str) -> StateRange {
+    match block_states(name) {
+        Option.Some(r) => r,
+        Option.None => StateRange { min: 1u32, max: 0u32 },
+    }
+}
+
+fn ambient_table() -> AmbientTable {
+    AmbientTable {
+        ranges: [
+            optional_range("torch"),
+            optional_range("wall_torch"),
+            optional_range("redstone_wire"),
+            optional_range("campfire"),
+            optional_range("soul_campfire"),
+            optional_range("nether_portal"),
+            optional_range("pointed_dripstone"),
+        ],
+        lava: optional_range("lava"),
+        water: optional_range("water"),
+    }
+}
+
+/// Cached samples plus the world facts the cache was built for.
+pub struct AmbientCache {
+    table: AmbientTable
+    samples: [particles.BlockSample; 256]
+    dists: [f64; 256]
+    len: u64
+    built: bool
+    sx: i64
+    sy: i64
+    sz: i64
+    radius: u32
+    revision: u64
+    last_tick: u32
+    builds: u64
+    dimension: world.Dimension
+}
+
+pub fn AmbientCache.new() -> AmbientCache {
+    let empty = particles.BlockSample {
+        x: 0i32, y: 0i32, z: 0i32, block: particles.BLOCK_UNKNOWN, flags: 0u8,
+    }
+    AmbientCache {
+        table: ambient_table(),
+        samples: [empty; 256],
+        dists: [0.0f64; 256],
+        len: 0u64,
+        built: false,
+        sx: 0i64,
+        sy: 0i64,
+        sz: 0i64,
+        radius: 0u32,
+        revision: 0u64,
+        last_tick: 0u32,
+        builds: 0u64,
+        dimension: world.Dimension.Overworld,
+    }
+}
+
+/// How many samples the cache currently holds.
+pub fn AmbientCache.len(c: AmbientCache) -> u64 {
+    c.len
+}
+
+/// How many rebuilds this cache has done (diagnostics and benchmarks).
+pub fn AmbientCache.builds(c: AmbientCache) -> u64 {
+    c.builds
+}
+
+pub fn AmbientCache.sample_at(c: AmbientCache, i: u64) -> Option<particles.BlockSample> {
+    if i >= c.len || i >= AMBIENT_CACHE_CAPACITY {
+        return Option.None
+    }
+    Option.Some(c.samples[i])
+}
+
+/// Maps one vanilla block state to the synthesizer's block kind and flags.
+/// `fluid` is the state above the block a stalactite hangs from, and is read only
+/// for pointed dripstone.
+pub fn AmbientCache.classify(c: AmbientCache, state: u32, fluid: Option<u32>) -> Option<(u16, u8)> {
+    let t = c.table
+    if t.ranges[0].holds(state) || t.ranges[1].holds(state) {
+        return Option.Some((particles.BLOCK_TORCH, 0u8))
+    }
+    if t.ranges[2].holds(state) {
+        let power = ((state - t.ranges[2].min) / 9u32) % 16u32
+        let flags = if power > 0u32 { particles.BLOCK_FLAG_ACTIVE } else { 0u8 }
+        return Option.Some((particles.BLOCK_REDSTONE_WIRE, flags))
+    }
+    if t.ranges[3].holds(state) {
+        let lit = ((state - t.ranges[3].min) / 4u32) % 2u32 == 0u32
+        let flags = if lit { particles.BLOCK_FLAG_ACTIVE } else { 0u8 }
+        return Option.Some((particles.BLOCK_CAMPFIRE, flags))
+    }
+    if t.ranges[4].holds(state) {
+        let lit = ((state - t.ranges[4].min) / 4u32) % 2u32 == 0u32
+        let flags = if lit { particles.BLOCK_FLAG_ACTIVE } else { 0u8 }
+        return Option.Some((particles.BLOCK_SOUL_CAMPFIRE, flags))
+    }
+    if t.ranges[5].holds(state) {
+        return Option.Some((particles.BLOCK_NETHER_PORTAL, 0u8))
+    }
+    if t.ranges[6].holds(state) {
+        let offset = state - t.ranges[6].min
+        let thickness = offset / 4u32
+        let down = (offset / 2u32) % 2u32 == 1u32
+        let waterlogged = offset % 2u32 == 0u32
+        if !down || thickness != 1u32 || waterlogged {
+            return Option.None
+        }
+        match fluid {
+            Option.Some(a) => {
+                if t.lava.holds(a) {
+                    return Option.Some((particles.BLOCK_DRIPSTONE_LAVA, 0u8))
+                }
+                if t.water.holds(a) {
+                    return Option.Some((particles.BLOCK_DRIPSTONE_WATER, 0u8))
+                }
+                Option.None
+            }
+            Option.None => Option.None,
+        }
+    } else {
+        Option.None
+    }
+}
+
+fn add_sample(mut c: AmbientCache, sample: particles.BlockSample, d2: f64) {
+    if c.len < AMBIENT_CACHE_CAPACITY {
+        c.samples[c.len] = sample
+        c.dists[c.len] = d2
+        c.len = c.len + 1u64
+    } else {
+        let far = 0u64
+        let far_d = c.dists[0]
+        let j = 1u64
+        while j < AMBIENT_CACHE_CAPACITY {
+            if c.dists[j] > far_d {
+                far_d = c.dists[j]
+                far = j
+            }
+            j = j + 1u64
+        }
+        if d2 < far_d {
+            c.samples[far] = sample
+            c.dists[far] = d2
+        }
+    }
+}
+
+/// The state above the block a dripstone at (x, y, z) hangs from.
+fn drip_source(c: AmbientCache, w: WorldSession, x: i64, y: i64, z: i64) -> Option<u32> {
+    for up in 1i64..DRIPSTONE_REACH + 1i64 {
+        let state = WorldSession.block_at(w, x, y + up, z)?
+        if !c.table.ranges[6].holds(state) {
+            return WorldSession.block_at(w, x, y + up + 1i64, z)
+        }
+    }
+    Option.None
+}
+
+fn distance2(x: i32, y: i32, z: i32, cx: f64, cy: f64, cz: f64) -> f64 {
+    let dx = (std.i32.to_f64(x) + 0.5f64) - cx
+    let dy = (std.i32.to_f64(y) + 0.5f64) - cy
+    let dz = (std.i32.to_f64(z) + 0.5f64) - cz
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Rebuilds the sample list around (cx, cy, cz). Palette checks keep the
+/// expensive part (walking a section) to the sections that can hold a mapped
+/// state, and unloaded columns come back empty from find_states.
+fn rebuild(mut c: AmbientCache, w: WorldSession, cx: f64, cy: f64, cz: f64, radius: u32) {
+    c.len = 0u64
+    c.builds = c.builds + 1u64
+    let dim = WorldSession.dimension(w)
+    let ri = std.u32.to_i64(radius)
+    let bx = std.i32.to_i64(std.f64.floor(cx).to_i32())
+    let by = std.i32.to_i64(std.f64.floor(cy).to_i32())
+    let bz = std.i32.to_i64(std.f64.floor(cz).to_i32())
+    let min_x = bx - ri - 1i64
+    let max_x = bx + ri + 1i64
+    let min_z = bz - ri - 1i64
+    let max_z = bz + ri + 1i64
+    let lo_y = world.Dimension.min_y(dim)
+    let hi_y = world.Dimension.max_y(dim)
+    let min_y = by - ri - 1i64
+    if min_y < lo_y {
+        min_y = lo_y
+    }
+    let max_y = by + ri + 1i64
+    if max_y > hi_y {
+        max_y = hi_y
+    }
+    if min_y > max_y {
+        return
+    }
+    let r = std.u32.to_f64(radius)
+    let r2 = r * r
+    let c0x = world.chunk_of(min_x)
+    let c1x = world.chunk_of(max_x)
+    let c0z = world.chunk_of(min_z)
+    let c1z = world.chunk_of(max_z)
+    let s0 = 0u64
+    let s1 = 0u64
+    match world.Dimension.section_of(dim, min_y) {
+        Option.Some(s) => s0 = s,
+        Option.None => return,
+    }
+    match world.Dimension.section_of(dim, max_y) {
+        Option.Some(s) => s1 = s,
+        Option.None => return,
+    }
+    let ccx = c0x
+    while ccx <= c1x {
+        let ccz = c0z
+        while ccz <= c1z {
+            let sec = s0
+            while sec <= s1 {
+                let t = 0u64
+                while t < AMBIENT_RANGE_COUNT {
+                    let range = c.table.ranges[t]
+                    if range.max >= range.min {
+                        let found = WorldSession.find_states(w, ccx, ccz, sec, range.min, range.max)
+                        let k = 0u64
+                        while k < found.len() {
+                            let (fx, fy, fz) = found[k]
+                            match WorldSession.block_at(w, fx, fy, fz) {
+                                Option.Some(state) => {
+                                    let fluid: Option<u32> = if t == 6u64 {
+                                        drip_source(c, w, fx, fy, fz)
+                                    } else {
+                                        .None
+                                    }
+                                    match AmbientCache.classify(c, state, fluid) {
+                                        Option.Some(mapped) => {
+                                            let (block, flags) = mapped
+                                            let sx = fx.to_i32()
+                                            let sy = fy.to_i32()
+                                            let sz = fz.to_i32()
+                                            let d2 = distance2(sx, sy, sz, cx, cy, cz)
+                                            if d2 <= r2 {
+                                                let sample = particles.BlockSample {
+                                                    x: sx, y: sy, z: sz, block: block, flags: flags,
+                                                }
+                                                add_sample(mut c, sample, d2)
+                                            }
+                                        }
+                                        Option.None => (),
+                                    }
+                                }
+                                Option.None => (),
+                            }
+                            k = k + 1u64
+                        }
+                    }
+                    t = t + 1u64
+                }
+                sec = sec + 1u64
+            }
+            ccz = ccz + 1i64
+        }
+        ccx = ccx + 1i64
+    }
+}
+
+/// Refreshes the cache before a synthesis pass. Rebuilds only when the cache
+/// is empty, the player entered a new block section, the radius changed, the
+/// world changed (a column arrived or went away, a block changed) and the last
+/// rebuild is AMBIENT_SETTLE_PERIOD ticks old, or AMBIENT_REFRESH_PERIOD ticks
+/// passed since it.
+pub fn AmbientCache.refresh(
+    mut c: AmbientCache,
+    w: WorldSession,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    radius: u32,
+    tick: u32,
+) {
+    let dim = WorldSession.dimension(w)
+    let revision = WorldSession.revision(w)
+    let bx = std.i32.to_i64(std.f64.floor(cx).to_i32())
+    let by = std.i32.to_i64(std.f64.floor(cy).to_i32())
+    let bz = std.i32.to_i64(std.f64.floor(cz).to_i32())
+    let sx = world.chunk_of(bx)
+    let sz = world.chunk_of(bz)
+    let sy = match world.Dimension.section_of(dim, by) {
+        Option.Some(s) => s.to_i64(),
+        Option.None => -1i64,
+    }
+    let age = tick.to_u64() - c.last_tick.to_u64()
+    let due = !c.built
+        || c.sx != sx || c.sy != sy || c.sz != sz
+        || c.dimension != dim
+        || (c.revision != revision && age >= std.u32.to_u64(AMBIENT_SETTLE_PERIOD))
+        || c.radius != radius
+        || age >= std.u32.to_u64(AMBIENT_REFRESH_PERIOD)
+    if due {
+        rebuild(mut c, w, cx, cy, cz, radius)
+        c.built = true
+        c.sx = sx
+        c.sy = sy
+        c.sz = sz
+        c.dimension = dim
+        c.revision = revision
+        c.radius = radius
+        c.last_tick = tick
+    }
+}
+
+/// Copies the cached samples within radius of (cx, cy, cz) into out, keeping
+/// the nearest ones when more than out.len() qualify. Never writes past the
+/// end of out.
+pub fn AmbientCache.scan(
+    c: AmbientCache, cx: f64, cy: f64, cz: f64, radius: u32, mut out: [particles.BlockSample]
+) -> u64 {
+    let cap = out.len()
+    let r = std.u32.to_f64(radius)
+    let r2 = r * r
+    let n = 0u64
+    let i = 0u64
+    while i < c.len && i < AMBIENT_CACHE_CAPACITY {
+        let b = c.samples[i]
+        let d2 = distance2(b.x, b.y, b.z, cx, cy, cz)
+        if d2 <= r2 {
+            if n < cap {
+                out[n] = b
+                n = n + 1u64
+            } else if cap > 0u64 {
+                let far = 0u64
+                let far_d = 0.0f64
+                let j = 0u64
+                while j < cap {
+                    let e = out[j]
+                    let ed = distance2(e.x, e.y, e.z, cx, cy, cz)
+                    if j == 0u64 || ed > far_d {
+                        far_d = ed
+                        far = j
+                    }
+                    j = j + 1u64
+                }
+                if d2 < far_d {
+                    out[far] = b
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+/// Exposes an already refreshed cache as the particles module's WorldBlocks.
+pub layer AmbientWorldBlocks(cache: AmbientCache): particles.WorldBlocks {
+    fn scan(cx: f64, cy: f64, cz: f64, radius: u32, mut out: [particles.BlockSample]) -> u64 {
+        AmbientCache.scan(cache, cx, cy, cz, radius, mut out)
+    }
+}

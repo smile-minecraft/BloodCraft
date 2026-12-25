@@ -31,6 +31,11 @@ pub struct Options {
     pub allow_place: bool = true,
     /// Allow entering, swimming through and surfacing in water.
     pub allow_swim: bool = true,
+    /// How much the distance left counts next to the cost so far. 1 finds the
+    /// cheapest path. A higher value heads for the goal and expands far fewer
+    /// cells; the path costs at most that many times the cheapest one. 0 ignores
+    /// the goal and spreads evenly, see `Search.cost_to`.
+    pub greed: u32 = 1u32,
 }
 
 pub fn Options.default() -> Options {
@@ -47,6 +52,7 @@ pub fn Options.default() -> Options {
         allow_dig: true,
         allow_place: true,
         allow_swim: true,
+        greed: 1u32,
     }
 }
 

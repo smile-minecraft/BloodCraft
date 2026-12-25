@@ -1,0 +1,486 @@
+namespace mc_cli
+
+/// Flag defaults of the reference core (tests/sdk/core_peer.py) so a
+/// test that leaves one out gets the same run from bloodcraft.
+pub const SHM_CORE_DEFAULT_MODE: str = "live"
+pub const SHM_CORE_DEFAULT_TICKS: u64 = 20u64
+pub const SHM_CORE_DEFAULT_HZ: f64 = 20.0
+pub const SHM_CORE_DEFAULT_TIMEOUT_MS: u64 = 40u64
+pub const SHM_CORE_DEFAULT_OBS_SLOTS: u64 = 16u64
+pub const SHM_CORE_DEFAULT_ACT_SLOTS: u64 = 16u64
+pub const SHM_CORE_DEFAULT_SEED: u64 = 1u64
+pub const SHM_CORE_DEFAULT_START_DELAY_MS: u64 = 100u64
+pub const SHM_CORE_DEFAULT_FINAL_GRACE_MS: u64 = 10u64
+
+/// What bloodcraft shm-core runs: the peer side of the SDK end-to-end tests, a
+/// deterministic obs stream for (seed, seq) driven through mc_core's real
+/// shared-memory tick path.
+pub struct ShmCoreOptions {
+    pub token: u64
+    pub mode: str
+    pub ticks: u64
+    pub hz: f64
+    pub timeout_ms: u64
+    pub obs_slots: u64
+    pub act_slots: u64
+    pub seed: u64
+    pub start_delay_ms: u64
+    pub final_grace_ms: u64
+    pub result: str
+}
+
+struct ShmCoreParse {
+    ok: bool
+    message: str
+    options: ShmCoreOptions
+}
+
+struct ParsedU64 {
+    ok: bool
+    value: u64
+}
+
+struct ParsedF64 {
+    ok: bool
+    value: f64
+}
+
+fn shm_core_defaults() -> ShmCoreOptions {
+    ShmCoreOptions {
+        token: 0u64,
+        mode: SHM_CORE_DEFAULT_MODE,
+        ticks: SHM_CORE_DEFAULT_TICKS,
+        hz: SHM_CORE_DEFAULT_HZ,
+        timeout_ms: SHM_CORE_DEFAULT_TIMEOUT_MS,
+        obs_slots: SHM_CORE_DEFAULT_OBS_SLOTS,
+        act_slots: SHM_CORE_DEFAULT_ACT_SLOTS,
+        seed: SHM_CORE_DEFAULT_SEED,
+        start_delay_ms: SHM_CORE_DEFAULT_START_DELAY_MS,
+        final_grace_ms: SHM_CORE_DEFAULT_FINAL_GRACE_MS,
+        result: "",
+    }
+}
+
+/// int(text, 0) of the reference core, for the argument shapes it is given:
+/// decimal, or hexadecimal behind a 0x prefix.
+fn parse_u64_option(text: str) -> ParsedU64 {
+    if text.len() > 2u64 && (text[0u64..2u64] == "0x" || text[0u64..2u64] == "0X") {
+        let hex = try { std.num.parse_u64_radix(text[2u64..text.len()], 16u8)? } catch {
+            std.Malformed { .. } => return ParsedU64 { ok: false, value: 0u64 }
+            std.Overflow { .. } => return ParsedU64 { ok: false, value: 0u64 }
+        }
+        return ParsedU64 { ok: true, value: hex }
+    }
+    let decimal = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => return ParsedU64 { ok: false, value: 0u64 }
+        std.Overflow { .. } => return ParsedU64 { ok: false, value: 0u64 }
+    }
+    ParsedU64 { ok: true, value: decimal }
+}
+
+fn parse_f64_option(text: str) -> ParsedF64 {
+    let value = try { std.num.parse_f64(text)? } catch {
+        std.Malformed { .. } => return ParsedF64 { ok: false, value: 0.0 }
+    }
+    ParsedF64 { ok: true, value: value }
+}
+
+fn parse_shm_core_args(args: std.Vec<str>) -> ShmCoreParse {
+    let options = shm_core_defaults()
+    let token_seen = false
+    let i = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        if i + 1u64 >= args.len() {
+            return ShmCoreParse { ok: false, message: "option needs a value", options: options }
+        }
+        let value = args[i + 1u64]
+        i = i + 2u64
+        if flag == "--token" {
+            let parsed = parse_u64_option(value)
+            if !parsed.ok {
+                return ShmCoreParse { ok: false, message: "option --token is not an integer", options: options }
+            }
+            options.token = parsed.value
+            token_seen = true
+        } else if flag == "--mode" {
+            if value != "live" && value != "train" && value != "bench" {
+                return ShmCoreParse { ok: false, message: "option --mode must be live, train or bench", options: options }
+            }
+            options.mode = value.clone()
+        } else if flag == "--ticks" {
+            let parsed = parse_u64_option(value)
+            if !parsed.ok {
+                return ShmCoreParse { ok: false, message: "option --ticks is not an integer", options: options }
+            }
+            options.ticks = parsed.value
+        } else if flag == "--hz" {
+            let parsed = parse_f64_option(value)
+            if !parsed.ok {
+                return ShmCoreParse { ok: false, message: "option --hz is not a number", options: options }
+            }
+            options.hz = parsed.value
+        } else if flag == "--timeout-ms" {
+            let parsed = parse_u64_option(value)
+            if !parsed.ok {
+                return ShmCoreParse { ok: false, message: "option --timeout-ms is not an integer", options: options }
+            }
+            options.timeout_ms = parsed.value
+        } else if flag == "--obs-slots" {
+            let parsed = parse_u64_option(value)
+            if !parsed.ok {
+                return ShmCoreParse { ok: false, message: "option --obs-slots is not an integer", options: options }
+            }
+            options.obs_slots = parsed.value
+        } else if flag == "--act-slots" {
+            let parsed = parse_u64_option(value)
+            if !parsed.ok {
+                return ShmCoreParse { ok: false, message: "option --act-slots is not an integer", options: options }
+            }
+            options.act_slots = parsed.value
+        } else if flag == "--seed" {
+            let parsed = parse_u64_option(value)
+            if !parsed.ok {
+                return ShmCoreParse { ok: false, message: "option --seed is not an integer", options: options }
+            }
+            options.seed = parsed.value
+        } else if flag == "--start-delay-ms" {
+            let parsed = parse_u64_option(value)
+            if !parsed.ok {
+                return ShmCoreParse { ok: false, message: "option --start-delay-ms is not an integer", options: options }
+            }
+            options.start_delay_ms = parsed.value
+        } else if flag == "--final-grace-ms" {
+            let parsed = parse_u64_option(value)
+            if !parsed.ok {
+                return ShmCoreParse { ok: false, message: "option --final-grace-ms is not an integer", options: options }
+            }
+            options.final_grace_ms = parsed.value
+        } else if flag == "--result" {
+            options.result = value.clone()
+        } else if flag == "--library" {
+            // Accepted for command-line parity with the reference core; bloodcraft
+            // links libmcbot into its own image and needs no library path.
+        } else {
+            return ShmCoreParse { ok: false, message: "unknown option", options: options }
+        }
+    }
+    if !token_seen {
+        return ShmCoreParse { ok: false, message: "option --token is required", options: options }
+    }
+    ShmCoreParse { ok: true, message: "", options: options }
+}
+
+/// A SHA-256 digest as lowercase hex: a diagnostic digest over words the
+/// tests compare, never a secret.
+fn sha256_hex(data: std.bytes.Bytes) -> str {
+    let digest = std.crypto.sha256(data.view_of())
+    let bytes = Vec.new<u8>()
+    let i = 0u64
+    while i < 32u64 {
+        bytes.push(digest[i])
+        i = i + 1u64
+    }
+    std.text.to_hex(bytes)
+}
+
+struct LatencyReport {
+    count: u64
+    mean_us: f64
+    p50_us: f64
+    p95_us: f64
+    p99_us: f64
+    max_us: f64
+}
+
+/// The reference core's percentile: the order statistic at
+/// ceil(p / 100 * count) - 1 of the sorted sample, clamped to the sample.
+fn percentile_of(ordered: std.Vec<f64>, p: f64) -> f64 {
+    let count = ordered.len()
+    if count == 0u64 {
+        return 0.0
+    }
+    let scaled = p / 100.0 * std.u64.to_f64(count)
+    let ceiling = std.f64.ceil(scaled)
+    let raw = if ceiling < 1.0 { 0u64 } else { std.f64.to_u64(ceiling) - 1u64 }
+    let index = if raw > count - 1u64 { count - 1u64 } else { raw }
+    ordered[index]
+}
+
+fn latency_report(mut latencies: std.Vec<f64>) -> LatencyReport {
+    let count = latencies.len()
+    if count == 0u64 {
+        return LatencyReport {
+            count: 0u64,
+            mean_us: 0.0,
+            p50_us: 0.0,
+            p95_us: 0.0,
+            p99_us: 0.0,
+            max_us: 0.0,
+        }
+    }
+    let total: f64 = 0.0
+    let i = 0u64
+    while i < count {
+        total = total + latencies[i]
+        i = i + 1u64
+    }
+    std.slice.sort_f64(mut latencies.view_of_mut())
+    LatencyReport {
+        count: count,
+        mean_us: total / std.u64.to_f64(count),
+        p50_us: percentile_of(latencies, 50.0),
+        p95_us: percentile_of(latencies, 95.0),
+        p99_us: percentile_of(latencies, 99.0),
+        max_us: latencies[count - 1u64],
+    }
+}
+
+/// The numbers one shm-core run reports, in the shape the reference core's
+/// summary had.
+struct ShmCoreReport {
+    ok: bool
+    mode: str
+    ticks: u64
+    answered: u64
+    safe_default: u64
+    stale: u64
+    heartbeat_failed: u64
+    obs_full: u64
+    elapsed_ms: f64
+    ticks_per_s: f64
+    measured: bool
+    latency: LatencyReport
+    actions_sha256: str
+    obs_sha256: str
+    error: str
+}
+
+fn shm_core_failure(mode: str, ticks: u64, error: str) -> ShmCoreReport {
+    ShmCoreReport {
+        ok: false,
+        mode: mode.clone(),
+        ticks: ticks,
+        answered: 0u64,
+        safe_default: 0u64,
+        stale: 0u64,
+        heartbeat_failed: 0u64,
+        obs_full: 0u64,
+        elapsed_ms: 0.0,
+        ticks_per_s: 0.0,
+        measured: false,
+        latency: LatencyReport {
+            count: 0u64,
+            mean_us: 0.0,
+            p50_us: 0.0,
+            p95_us: 0.0,
+            p99_us: 0.0,
+            max_us: 0.0,
+        },
+        actions_sha256: "",
+        obs_sha256: "",
+        error: error.clone(),
+    }
+}
+
+/// Builds the one core-peer JSON line, with the reference core's rounding
+/// (three decimals for milliseconds and microseconds, two for ticks per
+/// second, ties to even).
+fn format_shm_core(report: ShmCoreReport) -> str {
+    if !report.ok {
+        if report.mode == "" {
+            return "{\"ok\":false,\"error\":\"${report.error}\"}"
+        }
+        return "{\"ok\":false,\"mode\":\"${report.mode}\",\"ticks\":${report.ticks},\"error\":\"${report.error}\"}"
+    }
+    let elapsed_text = std.text.fmt_f64_fixed_ties_even(report.elapsed_ms, 3u64)
+    let rate_text = std.text.fmt_f64_fixed_ties_even(report.ticks_per_s, 2u64)
+    let latency_text = "null"
+    if report.measured {
+        let count = report.latency.count
+        let mean_text = std.text.fmt_f64_fixed_ties_even(report.latency.mean_us, 3u64)
+        let p50_text = std.text.fmt_f64_fixed_ties_even(report.latency.p50_us, 3u64)
+        let p95_text = std.text.fmt_f64_fixed_ties_even(report.latency.p95_us, 3u64)
+        let p99_text = std.text.fmt_f64_fixed_ties_even(report.latency.p99_us, 3u64)
+        let max_text = std.text.fmt_f64_fixed_ties_even(report.latency.max_us, 3u64)
+        latency_text = "{\"count\":$count,\"mean\":$mean_text,\"p50\":$p50_text,\"p95\":$p95_text,\"p99\":$p99_text,\"max\":$max_text}"
+    }
+    "{\"ok\":true,\"mode\":\"${report.mode}\",\"ticks\":${report.ticks},\"answered\":${report.answered},\"safe_default\":${report.safe_default},\"stale\":${report.stale},\"heartbeat_failed\":${report.heartbeat_failed},\"obs_full\":${report.obs_full},\"elapsed_ms\":$elapsed_text,\"ticks_per_s\":$rate_text,\"latency_us\":$latency_text,\"actions_sha256\":\"${report.actions_sha256}\",\"obs_sha256\":\"${report.obs_sha256}\"}"
+}
+
+/// Prints the one core-peer line, writes the same JSON to --result when one
+/// was given, and answers the process exit code.
+fn emit_shm_core(report: ShmCoreReport, result_path: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs } {
+    let text = format_shm_core(report)
+    try {
+        if result_path != "" {
+            std.sys.Fs.write_atomic(result_path, std.bytes.of_str(text).view_of())?
+        }
+        std.sys.Stdio.write_out("core-peer: $text\n")?
+        if report.ok {
+            0u8
+        } else {
+            1u8
+        }
+    } catch {
+        std.sys.IoError { .. } => { 1 }
+    }
+}
+
+/// The sha256 over the reference core's obs words for seq 1..ticks: the
+/// deterministic snapshot at tick 0, truncated to OBS_WORD_RESERVED, words
+/// little-endian.
+fn observation_digest(seed: u64, ticks: u64) -> str {
+    let data = std.bytes.Bytes.new()
+    let limit = std.u32.to_u64(mc_core.OBS_WORD_RESERVED)
+    let seq = 1u64
+    while seq <= ticks {
+        let words = mc_core.observation_frame_words(
+            seq,
+            0u64,
+            mc_core.observation_snapshot(seed, seq),
+        )
+        let index = 0u64
+        while index < limit {
+            data.push_u64_le(words[index])
+            index = index + 1u64
+        }
+        seq = seq + 1u64
+    }
+    sha256_hex(data)
+}
+
+/// Runs bloodcraft shm-core: the peer side of the SDK live/train/bench tests over
+/// the real mc_core tick path.
+pub fn run_shm_core(args: std.Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, mc_core.Shm } {
+    let parsed = parse_shm_core_args(args)
+    if !parsed.ok {
+        return emit_shm_core(shm_core_failure("", 0u64, parsed.message), "")
+    }
+    let options = parsed.options
+    let channel = mc_core.Shm.create(options.token, options.obs_slots, options.act_slots)
+    if channel == 0u64 {
+        let code = mc_core.Shm.last_error()
+        return emit_shm_core(
+            shm_core_failure("", 0u64, "create failed with code $code"),
+            options.result,
+        )
+    }
+
+    if options.start_delay_ms > 0u64 {
+        std.sys.Clock.sleep(std.time.millis(std.u64.to_i64(options.start_delay_ms)))
+    }
+
+    let record_latency = options.mode == "live" || options.mode == "bench"
+    let paced = options.mode == "live" || options.mode == "bench"
+    let period_ns = if options.hz > 0.0 {
+        std.f64.to_u64(1000000000.0 / options.hz)
+    } else {
+        0u64
+    }
+
+    let answered = 0u64
+    let safe_default = 0u64
+    let stale = 0u64
+    let heartbeat_failed = 0u64
+    let obs_full = 0u64
+    let latencies: std.Vec<f64> = Vec.new<f64>()
+    let action_bytes = std.bytes.Bytes.new()
+    let failure = ""
+
+    let started = std.sys.Clock.now()
+    let seq = 1u64
+    while seq <= options.ticks && failure == "" {
+        let tick_start = std.sys.Clock.now()
+        let tick = mc_core.drive_tick(
+            channel,
+            seq,
+            options.timeout_ms,
+            mc_core.observation_snapshot(options.seed, seq),
+            record_latency,
+        )
+        stale = stale + tick.stale
+        if tick.outcome == mc_core.TICK_CONTROL_FAILED {
+            let control_code = tick.control_error
+            failure = "control block update failed with code $control_code"
+        } else if tick.outcome == mc_core.TICK_HEARTBEAT_FAILED {
+            heartbeat_failed = heartbeat_failed + 1u64
+        } else if tick.outcome == mc_core.TICK_ANSWERED {
+            answered = answered + 1u64
+            if tick.latency_valid {
+                latencies.push(std.u64.to_f64(tick.latency_ns) / 1000.0)
+            }
+            action_bytes.push_u64_le(tick.action_words[0u64])
+            let word = 2u64
+            while word <= 13u64 {
+                action_bytes.push_u64_le(tick.action_words[word])
+                word = word + 1u64
+            }
+        } else if tick.outcome == mc_core.TICK_SAFE_DEFAULT {
+            safe_default = safe_default + 1u64
+        } else {
+            // The observation never went out, so the tick still ended on the
+            // safe default - the reference core counts both.
+            safe_default = safe_default + 1u64
+            obs_full = obs_full + 1u64
+        }
+        if paced && period_ns > 0u64 {
+            let next_start = tick_start + period_ns
+            let now = std.sys.Clock.now()
+            if next_start > now {
+                std.sys.Clock.sleep(std.time.nanos(next_start - now))
+            }
+        }
+        seq = seq + 1u64
+    }
+    let elapsed_ns = std.sys.Clock.now() - started
+
+    if failure != "" {
+        mc_core.Shm.destroy(channel)
+        return emit_shm_core(shm_core_failure(options.mode, options.ticks, failure), options.result)
+    }
+
+    let final_timeout = if options.timeout_ms > 100u64 { options.timeout_ms } else { 100u64 }
+    let final_code = mc_core.publish_final_observation(channel, options.ticks + 1u64, final_timeout)
+    if final_code != mc_core.SHM_OK && final_code != mc_core.SHM_FULL {
+        mc_core.Shm.destroy(channel)
+        return emit_shm_core(
+            shm_core_failure(
+                options.mode,
+                options.ticks,
+                "final observation failed with code $final_code",
+            ),
+            options.result,
+        )
+    }
+    if options.final_grace_ms > 0u64 {
+        std.sys.Clock.sleep(std.time.millis(std.u64.to_i64(options.final_grace_ms)))
+    }
+    mc_core.Shm.destroy(channel)
+
+    let elapsed_s = if elapsed_ns > 0u64 {
+        std.u64.to_f64(elapsed_ns) / 1000000000.0
+    } else {
+        0.000000001
+    }
+    let report = ShmCoreReport {
+        ok: true,
+        mode: options.mode,
+        ticks: options.ticks,
+        answered: answered,
+        safe_default: safe_default,
+        stale: stale,
+        heartbeat_failed: heartbeat_failed,
+        obs_full: obs_full,
+        elapsed_ms: std.u64.to_f64(elapsed_ns) / 1000000.0,
+        ticks_per_s: std.u64.to_f64(options.ticks) / elapsed_s,
+        measured: record_latency,
+        latency: latency_report(mut latencies),
+        actions_sha256: sha256_hex(action_bytes),
+        obs_sha256: observation_digest(options.seed, options.ticks),
+        error: "",
+    }
+    emit_shm_core(report, options.result)
+}

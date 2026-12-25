@@ -17,7 +17,7 @@ pub fn frame_label(word: u64) -> str {
     }
 }
 
-/// One line of the phase 0 text view of a session.
+/// One line of the text view of a session.
 pub fn describe_frame(word: u64) -> str {
     let payload = mc_core.frame_payload(word)
     "${frame_label(word)} #$payload"

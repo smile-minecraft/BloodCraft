@@ -1,0 +1,385 @@
+namespace mc_proto
+
+// The packets that only change state: every body below is written out by hand
+// from the pinned 26.1 layouts, so the decoder is checked against the table and
+// not against its own encoder.
+
+/// One packet body: the id, then the given field bytes.
+fn state_body(id: u16, fields: [u8]) -> PacketView {
+    let body = Vec.new<u8>()
+    put_var_u32(mut body, std.u16.to_u32(id))
+    body.push_bytes(fields)
+    let viewed = packet_view(move body)
+    assert viewed.is_some()
+    move viewed ?? PacketView { id: 0u32, body: Vec.new<u8>(), fields_at: 0u64 }
+}
+
+fn decode_state(id: u16, fields: [u8]) -> Result<Option<PlayEvent>, SessionError> {
+    let p = state_body(id, fields)
+    try {
+        Result.Ok { value: state_event(p)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}
+
+/// The event of a body that has to decode.
+fn event_of(id: u16, fields: [u8]) -> PlayEvent {
+    if decode_state(id, fields) is .Ok { value: .Some(event) } {
+        return event
+    }
+    assert false
+    PlayEvent.WindowClosed { window_id: 999u32 }
+}
+
+test "relative moves arrive in blocks and stated positions keep their flags" {
+    // Entity 5 moves 4096, -2048 and 0 units: one block, minus a half, none.
+    let moved = event_of(PACKET_PLAY_TO_CLIENT_REL_ENTITY_MOVE_ID, [5u8, 16u8, 0u8, 248u8, 0u8, 0u8, 0u8, 1u8])
+    assert moved is .EntityMoved { entity_id: 5u32, .. }
+    if moved is .EntityMoved { dx, dy, dz, .. } {
+        assert dx == 1.0
+        assert dy == -0.5
+        assert dz == 0.0
+    }
+    // The same move with a rotation behind it.
+    let turned = event_of(PACKET_PLAY_TO_CLIENT_ENTITY_MOVE_LOOK_ID, [5u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 64u8, 0u8, 1u8])
+    assert turned is .EntityMoved { entity_id: 5u32, .. }
+    if turned is .EntityMoved { dz, .. } {
+        assert dz == 0.5
+    }
+}
+
+test "health reads as the player's own" {
+    // 20.0F, food 18, saturation 5.0F.
+    let event = event_of(PACKET_PLAY_TO_CLIENT_UPDATE_HEALTH_ID, [65u8, 160u8, 0u8, 0u8, 18u8, 64u8, 160u8, 0u8, 0u8])
+    if event is .Health { health, food } {
+        assert health == 20.0f32
+        assert food == 18u32
+    } else {
+        assert false
+    }
+}
+
+test "the window packets decode to what the server shows" {
+    // Window 3 of menu 12, titled with the NBT string "x".
+    let opened = event_of(PACKET_PLAY_TO_CLIENT_OPEN_WINDOW_ID, [3u8, 12u8, 8u8, 0u8, 1u8, 120u8])
+    assert opened is .WindowOpened { window_id: 3u32, menu: 12u32 }
+    // Window 3, state 7, two slots: four of item 42, and nothing. The cursor
+    // holds one of item 1.
+    let listed = event_of(PACKET_PLAY_TO_CLIENT_WINDOW_ITEMS_ID, [3u8, 7u8, 2u8, 4u8, 42u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8])
+    if listed is .WindowItems(items) {
+        assert items.window_id == 3u32
+        assert items.state_id == 7u32
+        assert items.items.len() == 2u64
+        assert items.items[0u64].count == 4u32
+        assert items.items[0u64].item_id == 42u32
+        assert items.items[1u64].count == 0u32
+        assert items.carried_item.item_id == 1u32
+    } else {
+        assert false
+    }
+    // Window 0, state 9, slot 36.
+    let changed = event_of(PACKET_PLAY_TO_CLIENT_SET_SLOT_ID, [0u8, 9u8, 0u8, 36u8, 2u8, 42u8, 0u8, 0u8])
+    if changed is .WindowSlot(update) {
+        assert update.slot == 36i16
+        assert update.item.count == 2u32
+    } else {
+        assert false
+    }
+    let cursor = event_of(PACKET_PLAY_TO_CLIENT_SET_CURSOR_ITEM_ID, [0u8])
+    if cursor is .CursorItem(item) {
+        assert item.count == 0u32
+    } else {
+        assert false
+    }
+    let picked = event_of(PACKET_PLAY_TO_CLIENT_SET_PLAYER_INVENTORY_ID, [8u8, 1u8, 42u8, 0u8, 0u8])
+    if picked is .PlayerItem(update) {
+        assert update.slot == 8u32
+        assert update.item.item_id == 42u32
+    } else {
+        assert false
+    }
+    assert event_of(PACKET_PLAY_TO_CLIENT_CLOSE_WINDOW_ID, [3u8]) is .WindowClosed { window_id: 3u32 }
+}
+
+test "a state packet with bytes left over, or cut short, is a protocol error" {
+    assert decode_state(PACKET_PLAY_TO_CLIENT_CLOSE_WINDOW_ID, [3u8, 0u8]) is .Err { error: SessionError.Protocol }
+    assert decode_state(PACKET_PLAY_TO_CLIENT_UPDATE_HEALTH_ID, [65u8, 160u8]) is .Err { error: SessionError.Protocol }
+    // A packet nobody asks about is not an error and not an event.
+    assert decode_state(PACKET_PLAY_TO_CLIENT_KEEP_ALIVE_ID, [0u8]) is .Ok { value: .None }
+}
+
+test "an item component without a known layout says so instead of ending the session" {
+    // One of item 42 with one added component, id 80, which has no codec here.
+    let event = event_of(PACKET_PLAY_TO_CLIENT_SET_CURSOR_ITEM_ID, [1u8, 42u8, 1u8, 0u8, 80u8, 0u8])
+    assert event is .WindowUnreadable { component: 80u32 }
+}
+
+test "the block and window requests have exact bodies" {
+    let placed: Result<Vec<u8>, PlayError> = try {
+        Result.Ok { value: encode_play_block_place(PlayServerBlockPlace {
+            hand: PlayHand.MainHand, location: PlayBlockPos { x: 1i32, y: 64i32, z: 2i32 }, direction: 1u32,
+            cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside_block: false, world_border_hit: false, sequence: 4u32,
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    assert placed is .Ok { .. }
+    if placed is .Ok { value: body } {
+        // Id 66, hand 0, position, face 1, cursor (0.5, 1, 0.5), two flags, sequence.
+        expect_bytes(body.slice(0u64, body.len()), [66u8, 0u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 32u8, 64u8, 1u8,
+            63u8, 0u8, 0u8, 0u8, 63u8, 128u8, 0u8, 0u8, 63u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8])
+    }
+    let clicked: Result<Vec<u8>, PlayError> = try {
+        Result.Ok { value: encode_play_window_click(PlayServerWindowClick {
+            window_id: 3u32, state_id: 7u32, slot: 10i16, mouse_button: 1i8, mode: 0u32,
+            changed_slots: Vec.new<PlayChangedSlot>(),
+            cursor_item: Option.Some(PlayHashedSlot {
+                item_id: 42u32, item_count: 5u32,
+                components: Vec.new<PlayHashedComponent>(), removed_components: Vec.new<u32>(),
+            }),
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    assert clicked is .Ok { .. }
+    if clicked is .Ok { value: body } {
+        // Id 18, window, state, slot as i16, button, mode, no changed slot, then
+        // the cursor: present, item 42, five of it, no component either way.
+        expect_bytes(body.slice(0u64, body.len()), [18u8, 3u8, 7u8, 0u8, 10u8, 1u8, 0u8, 0u8, 1u8, 42u8, 5u8, 0u8, 0u8])
+    }
+    let closed = encode_play_close_window(3u32)
+    expect_bytes(closed.slice(0u64, closed.len()), [19u8, 3u8])
+}
+
+test "a hook that answers with several packets sends them all, in order" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks, Wire = Wire.Memory } {
+        let (client, server, keep) = memory_pair()
+        queue_main_flow(server)
+        let before = expected_main_flow()
+        let sent = false
+        let ran: Result<SessionReport, SessionError> = try {
+            Result.Ok { value: run_session_loop(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.None, Option.Some(16u64), 0u64, { |input| match input {
+                .Event(_) => {
+                    if sent { PlayReply.Ok } else {
+                        sent = true
+                        PlayReply.SendAll([encode_play_attack(5u32), encode_play_arm_swing(PlayHand.MainHand)])
+                    }
+                },
+                .Tick => PlayReply.Ok,
+            } })? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        let got = drain_wire(server)
+        Wire.close(move client)
+        Wire.close(move server)
+        release_memory(move keep)
+        assert ran is .Ok { .. }
+        assert sent
+        // Both frames are in the stream, the attack right before the swing.
+        let wanted = [2u8, 1u8, 5u8, 2u8, 63u8, 0u8]
+        let found = false
+        for i in 0u64..got.len() - 5u64 {
+            let same = true
+            for j in 0u64..6u64 {
+                if got[i + j] != wanted[j] { same = false }
+            }
+            if same { found = true }
+        }
+        assert found
+        assert got.len() == before.len() + 6u64
+    }
+}
+
+/// A memory link on which every delivery takes as long as the receiver was
+/// going to wait, so each piece arrives just as a tick falls due.
+pub layer LateWire: Wire needs { std.sys.Clock } {
+    fn send(link: WireLink, bytes: [u8]) -> WireSend {
+        match link {
+            .Memory { tx, .. } => {
+                let item = Vec.new<u8>()
+                item.push_bytes(bytes)
+                if std.sync.Sink.send(tx, item) is .Ok(_) { WireSend.Sent } else { WireSend.Closed }
+            },
+            _ => WireSend.Failed,
+        }
+    }
+    fn recv(link: WireLink, timeout_ns: u64, mut into: Vec<u8>) -> WireRecv {
+        std.sys.Clock.sleep(std.time.nanos(timeout_ns))
+        match link {
+            .Memory { rx, .. } => match std.sync.Receiver.recv_timeout(rx, 0u64) {
+                std.Result.Ok(bytes) => {
+                    into.push_bytes(bytes.slice(0u64, bytes.len()))
+                    WireRecv.Data
+                },
+                std.Result.Err(std.sync.RecvTimeoutError.Timeout) => WireRecv.Timeout,
+                std.Result.Err(std.sync.RecvTimeoutError.Closed) => WireRecv.Closed,
+            },
+            _ => WireRecv.Failed,
+        }
+    }
+    fn close(move link: WireLink) -> () {
+        match link {
+            .Memory { tx, rx } => {
+                std.sync.Sink.close(tx)
+                std.sync.Sink.release(move tx)
+                std.sync.Receiver.release(move rx)
+            },
+            .Tcp { fd } => {
+                let raw = std.os.into_raw(move fd)
+                let _leaked = raw
+            },
+        }
+    }
+}
+
+test "a frame that arrives in two halves survives the tick between them" {
+    // A tick ends the wait for the server. The half a frame that had come by
+    // then used to be dropped, and every later byte was read at the wrong
+    // offset: a live session died of a protocol error the server never made.
+    provide { std.sys.Clock = std.sys.Clock.Live, std.tasks.Tasks.Deterministic, Wire = LateWire } {
+        let (client, server, keep) = memory_pair()
+        queue_main_flow(server)
+        for _ in 0i32..3i32 {
+            let frame = chunk_batch_finished_frame(1u32)
+            expect_sent(Wire.send(server, frame.slice(0u64, 1u64)))
+            expect_sent(Wire.send(server, frame.slice(1u64, frame.len())))
+        }
+        let ticks = 0u64
+        let deadline = Option.Some(std.sys.Clock.now() + 5_000_000_000u64)
+        let ran: Result<SessionReport, SessionError> = try {
+            Result.Ok { value: run_session_loop(client, "localhost", 25565u16, "Player", 4_000_000_000u64, deadline, Option.Some(19u64), 2_000_000u64, { |input| {
+                if input is .Tick { ticks = ticks + 1u64 }
+                PlayReply.Ok
+            } })? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        Wire.close(move client)
+        Wire.close(move server)
+        release_memory(move keep)
+        assert ran is .Ok { .. }
+        if ran is .Ok { value: report } {
+            assert report.chunk_batches_answered == 3u64
+            assert report.frames_received == 19u64
+        }
+        assert ticks > 3u64
+    }
+}
+
+test "a server that hangs up counts as closed even when a send finds out first" {
+    // A tick may write before the next look at the socket. The kernel then
+    // answers with a broken pipe or a reset, which is the same event as the end
+    // of the stream and used to be reported as a transport failure.
+    provide { std.sys.Net = std.sys.Net.Live, std.sys.Poll = std.sys.Poll.Live, std.sys.Clock = std.sys.Clock.Live, Wire = Wire.Tcp } {
+        let listening: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        assert listening is .Some(_)
+        let .Some(listener) = move listening else { return }
+        let dialled: Option<std.os.Fd> = try {
+            let port = std.sys.Net.local_port(listener)?
+            Option.Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        // Closing the listener resets the connection it never accepted.
+        std.sys.Net.close_quiet(move listener)
+        assert dialled is .Some(_)
+        let .Some(fd) = move dialled else { return }
+        let link = WireLink.Tcp { fd: fd }
+        let last = WireSend.Sent
+        for _ in 0i32..50i32 {
+            if last == WireSend.Sent {
+                last = Wire.send(link, [1u8, 2u8, 3u8])
+                std.sys.Clock.sleep(std.time.nanos(2_000_000u64))
+            }
+        }
+        assert last == WireSend.Closed
+        let into = Vec.new<u8>()
+        assert Wire.recv(link, 1_000_000u64, mut into) == WireRecv.Closed
+        Wire.close(move link)
+    }
+}
+
+test "Wire.Tcp waits for readable events, reuses its buffer, and expires under fixed clock" {
+    provide { std.sys.Net = std.sys.Net.Live, std.sys.Poll = std.sys.Poll.Live, std.sys.Clock = std.sys.Clock.Live, Wire = Wire.Tcp } {
+        let listening: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        assert listening is .Some(_)
+        let .Some(listener) = move listening else { return }
+        let client_fd_opt: Option<std.os.Fd> = try {
+            let port = std.sys.Net.local_port(listener)?
+            Option.Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        assert client_fd_opt is .Some(_)
+        let .Some(client_fd) = move client_fd_opt else {
+            std.sys.Net.close_quiet(move listener)
+            return
+        }
+        let server_fd_opt: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert server_fd_opt is .Some(_)
+        let .Some(server_fd) = move server_fd_opt else {
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let nb_ok: bool = try {
+            std.sys.Net.set_nonblocking(client_fd, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert nb_ok
+        let link = WireLink.Tcp { fd: client_fd }
+        let buf = Vec.with_capacity<u8>(TCP_READ_BYTES)
+        let cap0 = buf.cap()
+
+        // Timeout on a quiet socket honors the budget and keeps the caller's capacity.
+        let t0 = std.sys.Clock.now()
+        assert Wire.recv(link, 20_000_000u64, mut buf) == WireRecv.Timeout
+        let elapsed_timeout = std.sys.Clock.now() - t0
+        assert elapsed_timeout >= 18_000_000u64
+        assert buf.cap() == cap0
+        assert buf.len() == 0u64
+
+        // Under a fixed clock, Poll timeout still ends the wait without spinning forever.
+        provide { std.sys.Clock = std.sys.Clock.Fixed } {
+            assert Wire.recv(link, 5_000_000u64, mut buf) == WireRecv.Timeout
+            assert buf.cap() == cap0
+        }
+
+        // Data arriving from the peer wakes the readable wait immediately into the same buffer.
+        let sent_ok: bool = try {
+            std.sys.Net.send(server_fd, [10u8, 20u8, 30u8, 40u8])?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert sent_ok
+        let t1 = std.sys.Clock.now()
+        assert Wire.recv(link, 2_000_000_000u64, mut buf) == WireRecv.Data
+        let elapsed_data = std.sys.Clock.now() - t1
+        assert elapsed_data < 500_000_000u64
+        assert buf.cap() == cap0
+        assert buf.len() == 4u64
+        assert buf[0u64] == 10u8 && buf[3u64] == 40u8
+
+        // Closing the peer wakes the wait as Closed.
+        std.sys.Net.close_quiet(move server_fd)
+        assert Wire.recv(link, 1_000_000_000u64, mut buf) == WireRecv.Closed
+        Wire.close(move link)
+    }
+}

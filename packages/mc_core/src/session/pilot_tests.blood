@@ -1,0 +1,540 @@
+namespace mc_core
+
+// A piloted bot in the yard of survival_tests: the same server made of plain
+// data, asked for one thing at a time from outside.
+
+priv struct Flight {
+    p: Pilot
+    y: MemoryWorld
+    next: u64
+    /// Sends chat back the way a server does, as the given kind.
+    echo: Option<mc_proto.ChatKind>
+    /// Packet ids the bot sent, in order.
+    sent: Vec<u8>
+}
+
+const PILOT_NAME: str = "pilot_test"
+
+fn chat_said(kind: mc_proto.ChatKind, text: str, sender: Option<str>) -> mc_proto.PlayEvent {
+    mc_proto.PlayEvent.Chat(mc_proto.ChatMessage {
+        kind: kind, text: text.clone(), sender: sender.clone(), sender_id: Option.None, truncated: false,
+    })
+}
+
+fn flight_new(move y: MemoryWorld) -> Flight needs { std.sys.Clock } {
+    let f = Flight { p: Pilot.new(PILOT_NAME), y: y, next: 1u64, echo: Option.Some(mc_proto.ChatKind.Player), sent: Vec.new<u8>() }
+    MemoryWorld.join(mut f.y)
+    fly(mut f, 3u32)
+    assert Rig.ready(f.p.rig)
+    f
+}
+
+/// Lets some ticks pass on both sides.
+fn fly(mut f: Flight, ticks: u32) needs { std.sys.Clock } {
+    for _ in 0u32..ticks {
+        let heard = f.y.out.clone()
+        f.y.out.clear()
+        for event in heard {
+            assert Pilot.hear(mut f.p, event) == mc_proto.PlayApply.Ok
+        }
+        if Pilot.tick(mut f.p) is .SendAll(bodies) {
+            for body in bodies {
+                f.sent.push(body[0u64])
+                if std.u8.to_u16(body[0u64]) == mc_proto.PACKET_PLAY_TO_SERVER_CHAT_MESSAGE_ID && f.echo is .Some(kind) {
+                    let read: Result<str, mc_proto.PlayError> = try {
+                        let (message, _) = mc_proto.get_play_server_chat_message(body, 1u64)?
+                        Result.Ok { value: message.message.clone() }
+                    } catch {
+                        e => Result.Err { error: e }
+                    }
+                    let .Ok { value: text } = read else { assert false; return }
+                    f.y.out.push(chat_said(kind, text, Option.Some(PILOT_NAME.clone())))
+                }
+                MemoryWorld.read(mut f.y, body.clone())
+            }
+        }
+        MemoryWorld.pass(mut f.y)
+    }
+}
+
+/// Hands in a question without waiting for its answer.
+fn post(mut f: Flight, ask: PilotAsk) -> u64 needs { std.sys.Clock } {
+    let ticket = f.next
+    f.next = ticket + 1u64
+    Pilot.ask(mut f.p, ticket, ask)
+    ticket
+}
+
+/// The answer to a ticket as text, or an empty string while there is none. A
+/// refusal reads `!code`.
+fn answer_to(mut f: Flight, ticket: u64) -> str {
+    if f.p.answers.find_index({ |pair| pair.0 == ticket }) is .Some(i) {
+        if f.p.answers.try_remove(i) is .Some((_, answer)) {
+            return match answer {
+                .Told(value) => std.json.Value.encode(value),
+                .Seen(_) => "scene",
+                .Refused { code, message } => {
+                    assert message != ""
+                    "!$code"
+                },
+            }
+        }
+    }
+    ""
+}
+
+/// Asks and waits, a little longer than any action may take.
+fn order(mut f: Flight, ask: PilotAsk) -> str needs { std.sys.Clock } {
+    let ticket = post(mut f, ask)
+    for _ in 0u32..ACTION_TICKS + 50u32 {
+        let text = answer_to(mut f, ticket)
+        if text != "" {
+            return text
+        }
+        fly(mut f, 1u32)
+    }
+    "no answer"
+}
+
+fn cell(x: i32, y: i32, z: i32) -> interact.BlockPos {
+    interact.BlockPos.new(x, y, z)
+}
+
+fn give(mut y: MemoryWorld, slot: u64, name: str, count: u32) {
+    y.own.slots.set(slot, inventory.Item { id: known_id(name), count: count }) ?? ()
+}
+
+fn shows(answer: str, part: str) -> bool {
+    answer.contains(part)
+}
+
+test "a bot answers from one tick while it walks, and names what keeps it busy" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let f = flight_new(memory_world_new(world_faults(), [], [(12.5, 12.5)]))
+        let arrive = order(mut f, PilotAsk.Arrive)
+        assert shows(arrive, "\"dimension\":\"overworld\"") || shows(arrive, "\"dimension\":\"minecraft:overworld\"")
+        let walk = post(mut f, PilotAsk.Move(cell(2i32, 64i32, 14i32)))
+        fly(mut f, 5u32)
+        let busy = post(mut f, PilotAsk.Dig { at: cell(8i32, 63i32, 8i32), face: interact.Face.Up, item: "" })
+        assert answer_to(mut f, busy) == "!bot_busy"
+        let look = post(mut f, PilotAsk.Look(interact.Vec3.new(0.0, 64.0, 0.0)))
+        assert answer_to(mut f, look) == "!bot_busy"
+        // Questions are answered in the same tick, action or not.
+        let seen = post(mut f, PilotAsk.Observe)
+        let view = answer_to(mut f, seen)
+        assert shows(view, "\"action\":\"move_to\"")
+        assert shows(view, "\"health\":20")
+        assert shows(view, "\"type\":\"pig\"")
+        assert shows(view, "\"model_connected\":false")
+        assert answer_to(mut f, walk) == ""
+        fly(mut f, 200u32)
+        let done = answer_to(mut f, walk)
+        assert shows(done, "\"arrived\":true")
+        assert shows(done, "\"server_corrections\":0")
+        assert Rig.feet(f.p.rig).floor() == cell(2i32, 64i32, 14i32)
+        assert f.y.strays == 0u32
+    }
+}
+
+test "a walk that cannot work ends with its own reason" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let f = flight_new(memory_world_new(world_faults(), [], []))
+        assert order(mut f, PilotAsk.Move(cell(500i32, 64i32, 8i32))) == "!target_not_loaded"
+        assert order(mut f, PilotAsk.Move(cell(8i32, 60i32, 8i32))) == "!unreachable"
+        assert shows(order(mut f, PilotAsk.Await { want: Option.Some(Happening.Stuck), ticks: 0u32 }), "\"reason\":\"unreachable\"")
+        // A server that puts the bot back where it came from.
+        let walk = post(mut f, PilotAsk.Move(cell(12i32, 64i32, 8i32)))
+        let answer = ""
+        for _ in 0u32..400u32 {
+            if answer == "" {
+                // Only once it has arrived and waits for an objection.
+                if f.p.errand.waited == 2u32 {
+                    f.y.out.push(mc_proto.PlayEvent.Position(mc_proto.PlayPosition {
+                        teleport_id: 9u32, x: 8.5, y: 64.0, z: 8.5, dx: 0.0, dy: 0.0, dz: 0.0, yaw: 0.0, pitch: 0.0, flags: 0u32,
+                    }))
+                }
+                fly(mut f, 1u32)
+                answer = answer_to(mut f, walk)
+            }
+        }
+        assert answer == "!pulled_back"
+    }
+}
+
+test "a dig breaks the block the server says it broke" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let y = memory_world_new(world_faults(), [(8i32, 10i32)], [])
+        y.blocks.insert((8i32, 64i32, 6i32), y.chests.min)
+        let f = flight_new(move y)
+        let dug = order(mut f, PilotAsk.Dig { at: cell(8i32, 65i32, 10i32), face: interact.Face.Up, item: "" })
+        assert shows(dug, "\"broken\":\"oak_log\"")
+        assert MemoryWorld.state(f.y, 8i32, 65i32, 10i32) == 0u32
+        assert order(mut f, PilotAsk.Dig { at: cell(8i32, 65i32, 10i32), face: interact.Face.Up, item: "" }) == "!nothing_to_dig"
+        assert order(mut f, PilotAsk.Dig { at: cell(20i32, 63i32, 8i32), face: interact.Face.Up, item: "" }) == "!out_of_reach"
+        assert order(mut f, PilotAsk.Dig { at: cell(8i32, 62i32, 8i32), face: interact.Face.Up, item: "" }) == "!line_of_sight_blocked"
+        assert order(mut f, PilotAsk.Dig { at: cell(8i32, 64i32, 6i32), face: interact.Face.Up, item: "" }) == "!unknown_hardness"
+        assert order(mut f, PilotAsk.Dig { at: cell(400i32, 64i32, 6i32), face: interact.Face.Up, item: "" }) == "!target_not_loaded"
+        assert order(mut f, PilotAsk.Dig { at: cell(8i32, 64i32, 10i32), face: interact.Face.Up, item: "iron_axe" }) == "!missing_item"
+        assert order(mut f, PilotAsk.Dig { at: cell(8i32, 64i32, 10i32), face: interact.Face.Up, item: "no_such_thing" }) == "!unknown_item"
+    }
+}
+
+test "a tool in the pack is taken in hand before the dig and makes it faster" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let y = memory_world_new(world_faults(), [(8i32, 10i32)], [])
+        give(mut y, 20u64, "iron_axe", 1u32)
+        let f = flight_new(move y)
+        let dug = order(mut f, PilotAsk.Dig { at: cell(8i32, 65i32, 10i32), face: interact.Face.North, item: "minecraft:iron_axe" })
+        assert shows(dug, "\"held\":\"iron_axe\"")
+        assert f.y.own.slots[36u64].id == known_id("iron_axe")
+        // By hand a log takes 60 ticks.
+        assert f.y.tick < 30u32
+    }
+}
+
+test "a silent server never makes an action look done" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let bad = world_faults()
+        bad.mute = true
+        let y = memory_world_new(move bad, [(8i32, 10i32)], [(9.5, 7.5)])
+        give(mut y, 36u64, "crafting_table", 1u32)
+        give(mut y, 37u64, "oak_log", 4u32)
+        let f = flight_new(move y)
+        f.echo = Option.None
+        assert order(mut f, PilotAsk.Dig { at: cell(8i32, 65i32, 10i32), face: interact.Face.Up, item: "" }) == "!block_not_broken"
+        assert order(mut f, PilotAsk.Place { at: cell(7i32, 63i32, 6i32), face: interact.Face.Up, item: "" }) == "!placement_refused"
+        assert order(mut f, PilotAsk.Craft { item: "oak_planks", count: 4u32, table: false }) == "!click_refused"
+        assert order(mut f, PilotAsk.Hit { entity: 500u32, item: "" }) == "!no_damage"
+        assert order(mut f, PilotAsk.Use { item: "", release: false }) == "!no_answer"
+        assert order(mut f, PilotAsk.Greet { entity: 500u32, item: "" }) == "!no_visible_effect"
+        assert shows(order(mut f, PilotAsk.Say("hello")), "\"confirmed\":false")
+    }
+}
+
+test "blocks are placed, opened and crafted at" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let y = memory_world_new(world_faults(), [], [])
+        give(mut y, 9u64, "oak_log", 6u32)
+        let f = flight_new(move y)
+        assert order(mut f, PilotAsk.Craft { item: "wooden_pickaxe", count: 1u32, table: false }) == "!missing_item"
+        assert order(mut f, PilotAsk.Craft { item: "bedrock", count: 1u32, table: false }) == "!no_recipe"
+        assert order(mut f, PilotAsk.Craft { item: "nonsense", count: 1u32, table: false }) == "!unknown_item"
+        assert order(mut f, PilotAsk.Place { at: cell(7i32, 63i32, 6i32), face: interact.Face.Up, item: "" }) == "!missing_item"
+        assert shows(order(mut f, PilotAsk.Craft { item: "oak_planks", count: 20u32, table: false }), "\"crafted\":20")
+        assert shows(order(mut f, PilotAsk.Craft { item: "stick", count: 4u32, table: false }), "\"crafted\":4")
+        assert order(mut f, PilotAsk.Craft { item: "wooden_pickaxe", count: 1u32, table: false }) == "!crafting_table_needed"
+        assert shows(order(mut f, PilotAsk.Craft { item: "minecraft:crafting_table", count: 1u32, table: false }), "\"crafted\":1")
+        assert order(mut f, PilotAsk.Place { at: cell(8i32, 63i32, 8i32), face: interact.Face.Up, item: "crafting_table" }) == "!body_in_the_way"
+        assert order(mut f, PilotAsk.Place { at: cell(8i32, 64i32, 6i32), face: interact.Face.Up, item: "crafting_table" }) == "!nothing_to_place_against"
+        let placed = order(mut f, PilotAsk.Place { at: cell(7i32, 63i32, 6i32), face: interact.Face.Up, item: "crafting_table" })
+        assert shows(placed, "\"placed\":\"crafting_table\"")
+        assert f.y.table.holds(MemoryWorld.state(f.y, 7i32, 64i32, 6i32))
+        assert shows(order(mut f, PilotAsk.Craft { item: "wooden_pickaxe", count: 1u32, table: false }), "\"crafted\":1")
+        assert f.y.open is .None
+        assert shows(order(mut f, PilotAsk.Craft { item: "chest", count: 1u32, table: true }), "\"crafted\":1")
+        assert shows(order(mut f, PilotAsk.Place { at: cell(9i32, 63i32, 6i32), face: interact.Face.Up, item: "chest" }), "\"placed\":\"chest\"")
+        f.y.chest.set(4u64, inventory.Item { id: known_id("stick"), count: 7u32 }) ?? ()
+        let opened = order(mut f, PilotAsk.Touch { at: cell(9i32, 64i32, 6i32), item: "" })
+        assert shows(opened, "\"effect\":\"window_opened\"")
+        assert shows(opened, "{\"slot\":4,\"item\":\"stick\",\"count\":7}")
+        assert shows(order(mut f, PilotAsk.Inventory), "\"contents_known\":true")
+        // The next action closes the window first.
+        assert shows(order(mut f, PilotAsk.Move(cell(8i32, 64i32, 10i32))), "\"arrived\":true")
+        assert f.y.open is .None
+        assert order(mut f, PilotAsk.Touch { at: cell(20i32, 64i32, 6i32), item: "" }) == "!nothing_there"
+        assert f.y.strays == 0u32
+    }
+}
+
+test "a refused placement is a refusal, and the item is still there" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let bad = world_faults()
+        bad.places = 1u32
+        bad.opens = 0xffffu32
+        let y = memory_world_new(move bad, [], [])
+        give(mut y, 40u64, "crafting_table", 2u32)
+        let f = flight_new(move y)
+        let ask = PilotAsk.Place { at: cell(7i32, 63i32, 6i32), face: interact.Face.Up, item: "crafting_table" }
+        assert order(mut f, ask) == "!placement_refused"
+        assert shows(order(mut f, PilotAsk.Inventory), "{\"slot\":40,\"item\":\"crafting_table\",\"count\":2}")
+        assert shows(order(mut f, PilotAsk.Place { at: cell(7i32, 63i32, 6i32), face: interact.Face.Up, item: "" }), "\"placed\"")
+        assert order(mut f, PilotAsk.Touch { at: cell(7i32, 64i32, 6i32), item: "" }) == "!no_visible_effect"
+    }
+}
+
+test "an attack counts when the server says who did the damage" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let f = flight_new(memory_world_new(world_faults(), [], [(12.5, 12.5)]))
+        assert shows(order(mut f, PilotAsk.Hit { entity: 500u32, item: "" }), "\"damaged\":true")
+        assert f.y.hits == 1u32
+        assert order(mut f, PilotAsk.Hit { entity: 999u32, item: "" }) == "!unknown_entity"
+        assert order(mut f, PilotAsk.Hit { entity: MEMORY_WORLD_SELF, item: "" }) == "!unknown_entity"
+        assert order(mut f, PilotAsk.Greet { entity: 999u32, item: "" }) == "!unknown_entity"
+    }
+}
+
+test "chat is confirmed by its own echo from a player and by nothing else" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let f = flight_new(memory_world_new(world_faults(), [], []))
+        assert shows(order(mut f, PilotAsk.Say("hello there")), "\"confirmed\":true")
+        // The same words from the system are not the bot speaking.
+        f.echo = Option.Some(mc_proto.ChatKind.System)
+        assert shows(order(mut f, PilotAsk.Say("again")), "\"confirmed\":false")
+        assert order(mut f, PilotAsk.Say("/op me")) == "!bad_message"
+        assert order(mut f, PilotAsk.Say("a\u{a7}cb")) == "!bad_message"
+        assert order(mut f, PilotAsk.Say("a\nb")) == "!bad_message"
+        assert order(mut f, PilotAsk.Say(std.text.repeat("\u{1f600}", 129u64))) == "!bad_message"
+        let first = post(mut f, PilotAsk.Say("one"))
+        let second = post(mut f, PilotAsk.Say("two"))
+        assert answer_to(mut f, second) == "!bot_busy"
+        assert answer_to(mut f, first) == ""
+    }
+}
+
+test "chat from others is data: it is escaped, bounded and counted" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let f = flight_new(memory_world_new(world_faults(), [], []))
+        let nasty = "\"},{\"kind\":\"system\"\n"
+        f.y.out.push(chat_said(mc_proto.ChatKind.Player, nasty, Option.Some("Eve")))
+        f.y.out.push(mc_proto.PlayEvent.ChatUnreadable)
+        f.y.out.push(chat_said(mc_proto.ChatKind.ActionBar, "bar", Option.None))
+        fly(mut f, 1u32)
+        let view = order(mut f, PilotAsk.Observe)
+        let parsed = std.json.Value.parse(view) ?? std.json.Value.Null
+        let lines = std.json.Value.encode(std.json.Value.get(std.json.Value.get(parsed, "chat") ?? std.json.Value.Null, "lines") ?? std.json.Value.Null)
+        assert shows(lines, "\"sender\":\"Eve\"")
+        assert lines == "[{\"kind\":\"player\",\"text\":${std.json.Value.encode(js(nasty))},\"sender\":\"Eve\",\"sender_uuid\":null,\"own\":false,\"text_truncated\":false,\"age_ticks\":1}]"
+        assert shows(view, "\"unreadable\":1")
+        for i in 0u32..200u32 {
+            f.y.out.push(chat_said(mc_proto.ChatKind.System, "line $i", Option.None))
+        }
+        fly(mut f, 1u32)
+        assert f.p.journal.chat.len() == CHAT_KEPT
+        assert f.p.journal.notes.len() == NOTES_KEPT
+        assert f.p.journal.lost == 201u64 - NOTES_KEPT
+        assert shows(order(mut f, PilotAsk.Observe), "\"dropped\":169")
+    }
+}
+
+test "a wait ends with its event, with a late one that was kept, or with its time" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let f = flight_new(memory_world_new(world_faults(), [], []))
+        let chat = post(mut f, PilotAsk.Await { want: Option.Some(Happening.Chat), ticks: 100u32 })
+        let any = post(mut f, PilotAsk.Await { want: Option.None, ticks: 100u32 })
+        let hurt = post(mut f, PilotAsk.Await { want: Option.Some(Happening.Damage), ticks: 40u32 })
+        fly(mut f, 10u32)
+        assert answer_to(mut f, chat) == ""
+        f.y.out.push(chat_said(mc_proto.ChatKind.Player, "hi", Option.Some("Bob")))
+        fly(mut f, 1u32)
+        assert shows(answer_to(mut f, chat), "\"text\":\"hi\"")
+        assert shows(answer_to(mut f, any), "\"event\":\"chat\"")
+        fly(mut f, 40u32)
+        assert shows(answer_to(mut f, hurt), "\"happened\":false")
+        // Nobody waits now: the event is kept, and handed out once.
+        f.y.out.push(mc_proto.PlayEvent.Health { health: 15.5f32, food: 18u32 })
+        fly(mut f, 5u32)
+        let late = order(mut f, PilotAsk.Await { want: Option.Some(Happening.Damage), ticks: 0u32 })
+        assert shows(late, "\"health\":15.5")
+        assert shows(late, "\"health_before\":20")
+        assert shows(order(mut f, PilotAsk.Await { want: Option.Some(Happening.Damage), ticks: 0u32 }), "\"happened\":false")
+        for _ in 0u64..WAITS_OPEN {
+            let _ = post(mut f, PilotAsk.Await { want: Option.None, ticks: 100u32 })
+        }
+        assert order(mut f, PilotAsk.Await { want: Option.None, ticks: 100u32 }) == "!too_many_waits"
+    }
+}
+
+test "death ends the action, refuses the next one and asks for a new life" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let bad = world_faults()
+        bad.dies_at = 20u32
+        let f = flight_new(memory_world_new(move bad, [], []))
+        let walk = post(mut f, PilotAsk.Move(cell(1i32, 64i32, 15i32)))
+        fly(mut f, 20u32)
+        assert answer_to(mut f, walk) == "!died"
+        assert order(mut f, PilotAsk.Move(cell(9i32, 64i32, 9i32))) == "!bot_dead"
+        assert order(mut f, PilotAsk.Say("ghost")) == "!bot_dead"
+        assert shows(order(mut f, PilotAsk.Observe), "\"alive\":false")
+        assert shows(order(mut f, PilotAsk.Await { want: Option.Some(Happening.Death), ticks: 0u32 }), "\"happened\":true")
+        let command = mc_proto.PACKET_PLAY_TO_SERVER_CLIENT_COMMAND_ID.to_u8()
+        assert !f.sent.contains(command)
+        fly(mut f, RESPAWN_TICKS + 1u32)
+        assert f.sent.contains(command)
+        f.y.out.push(mc_proto.PlayEvent.Health { health: 20.0f32, food: 20u32 })
+        fly(mut f, 1u32)
+        assert shows(order(mut f, PilotAsk.Move(cell(9i32, 64i32, 9i32))), "\"arrived\":true")
+    }
+}
+
+test "the policy in control shuts the tools out until control comes back" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let f = flight_new(memory_world_new(world_faults(), [(8i32, 10i32)], []))
+        let dig = post(mut f, PilotAsk.Dig { at: cell(8i32, 65i32, 10i32), face: interact.Face.Up, item: "" })
+        fly(mut f, 10u32)
+        let taken = order(mut f, PilotAsk.Steer(PilotMode.Policy))
+        assert shows(taken, "\"mode\":\"policy\"")
+        assert shows(taken, "\"model_connected\":false")
+        assert answer_to(mut f, dig) == "!policy_in_control"
+        for ask in [PilotAsk.Move(cell(9i32, 64i32, 9i32)), PilotAsk.Look(interact.Vec3.new(0.0, 0.0, 0.0)), PilotAsk.Say("x"), PilotAsk.Raw([0u8])] {
+            assert order(mut f, ask) == "!policy_in_control"
+        }
+        // Looking around stays allowed.
+        assert shows(order(mut f, PilotAsk.Observe), "\"tool_actions_allowed\":false")
+        assert shows(order(mut f, PilotAsk.Goal { text: "find iron", priority: "high" }), "\"goal\":\"find iron\"")
+        fly(mut f, 100u32)
+        // The dig was let go of, not finished behind the caller's back.
+        assert MemoryWorld.state(f.y, 8i32, 65i32, 10i32) != 0u32
+        assert shows(order(mut f, PilotAsk.Steer(PilotMode.Assist)), "\"tool_actions_allowed\":true")
+        assert shows(order(mut f, PilotAsk.Dig { at: cell(8i32, 65i32, 10i32), face: interact.Face.Up, item: "" }), "\"broken\"")
+    }
+}
+
+test "an action past its time is called off and the body is free again" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let f = flight_new(memory_world_new(world_faults(), [(8i32, 10i32)], []))
+        let dig = post(mut f, PilotAsk.Dig { at: cell(8i32, 65i32, 10i32), face: interact.Face.Up, item: "" })
+        fly(mut f, 10u32)
+        f.p.rig.tick = f.p.rig.tick + ACTION_TICKS
+        fly(mut f, 1u32)
+        assert answer_to(mut f, dig) == "!deadline"
+        assert interact.Interactions.destroying(f.p.rig.hands) is .None
+        assert shows(order(mut f, PilotAsk.Move(cell(9i32, 64i32, 9i32))), "\"arrived\":true")
+    }
+}
+
+test "the end of a session answers everybody" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let f = flight_new(memory_world_new(world_faults(), [], []))
+        let walk = post(mut f, PilotAsk.Move(cell(1i32, 64i32, 15i32)))
+        let chat = post(mut f, PilotAsk.Await { want: Option.Some(Happening.Chat), ticks: 1000u32 })
+        let gone = post(mut f, PilotAsk.Await { want: Option.Some(Happening.Disconnect), ticks: 1000u32 })
+        f.echo = Option.None
+        let said = post(mut f, PilotAsk.Say("bye"))
+        fly(mut f, 2u32)
+        Pilot.close(mut f.p, "peer_closed")
+        assert answer_to(mut f, walk) == "!bot_ended"
+        assert answer_to(mut f, chat) == "!bot_ended"
+        assert answer_to(mut f, said) == "!bot_ended"
+        assert shows(answer_to(mut f, gone), "\"reason\":\"peer_closed\"")
+        assert f.p.answers.len() == 0u64
+    }
+}
+
+test "queries are bounded and say what they left out" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let pigs: Vec<(f64, f64)> = [(10.5, 8.5), (12.5, 8.5), (14.5, 8.5), (28.5, 8.5)]
+        let f = flight_new(memory_world_new(world_faults(), [(8i32, 10i32)], pigs))
+        let some = order(mut f, PilotAsk.Entities { radius: 10.0, limit: 2u64 })
+        assert shows(some, "{\"truncated\":true,\"entities\":[{\"entity_id\":500,\"type\":\"pig\"")
+        assert shows(some, "\"in_range\":3")
+        assert shows(order(mut f, PilotAsk.Entities { radius: 10.0, limit: 3u64 }), "\"truncated\":false")
+        let blocks = order(mut f, PilotAsk.Blocks { from: cell(8i32, 65i32, 10i32), to: cell(8i32, 63i32, 11i32) })
+        assert shows(blocks, "\"from\":{\"x\":8,\"y\":63,\"z\":10}")
+        assert shows(blocks, "[8,65,10,1]")
+        assert shows(blocks, "\"block\":\"oak_log\"")
+        assert shows(blocks, "\"not_air\":4,\"air\":2,\"unloaded\":0")
+        let far = order(mut f, PilotAsk.Blocks { from: cell(300i32, 64i32, 0i32), to: cell(301i32, 64i32, 0i32) })
+        assert shows(far, "\"unloaded\":2")
+        let much = order(mut f, PilotAsk.Blocks { from: cell(0i32, 48i32, 0i32), to: cell(15i32, 63i32, 15i32) })
+        assert shows(much, "\"truncated\":true")
+        assert shows(much, "\"not_air\":4096")
+        f.y.out.push(mc_proto.PlayEvent.SpawnEntity { entity_id: 900u32, entity_type: 1u32, x: std.f64.NAN, y: 64.0, z: 8.0 })
+        fly(mut f, 1u32)
+        assert !order(mut f, PilotAsk.Entities { radius: 128.0, limit: 100u64 }).contains("900")
+        assert order(mut f, PilotAsk.Scene) == "scene"
+        let scene = scene_of(f.p)
+        assert Scene.at(scene, 8i32, 63i32, 8i32) == 1u16
+        assert Scene.at(scene, 8i32, 66i32, 8i32) == 0u16
+        assert Scene.at(scene, 8i32, 64i32, -9i32) == SCENE_UNKNOWN
+        assert Scene.at(scene, 4000i32, 64i32, 8i32) == SCENE_UNKNOWN
+        assert scene.unloaded > 0u64
+    }
+}
+
+test "names are matched to the generated tables from both ends" {
+    let p = Pilot.new("n")
+    for range in [mc_proto.BLOCK_STATE_RANGES[0u64], mc_proto.BLOCK_STATE_RANGES[1u64], mc_proto.BLOCK_STATE_RANGES[600u64], mc_proto.BLOCK_STATE_RANGES[1167u64]] {
+        let name = p.names.blocks[std.u16.to_u64(range.block)]
+        assert Names.block_name(p.names, std.u16.to_u32(range.min_state)) == name
+        assert Names.block_name(p.names, std.u16.to_u32(range.max_state)) == name
+    }
+    assert Names.block_name(p.names, 0xffffu32) == "unknown:65535"
+    assert Names.item(p.names, "minecraft:stick") == item_id("stick")
+    assert Names.item(p.names, "") is .None || p.names.items.contains("")
+    // The id every offline-mode server derives from a name.
+    assert Pilot.new("Notch").uuid == "b50ad385829d3141a2167e7d7539ba7f"
+}
+
+// ── the mailbox ─────────────────────────────────────────────────────────────
+
+/// A question in the mailbox and the channel its answer arrives on.
+fn mail_to(box: std.sync.Channel<PilotLetter>, move ask: PilotAsk) -> std.sync.Channel<PilotAnswer> {
+    let back = std.sync.Channel.new<PilotAnswer>(1u64)
+    let letter = PilotLetter { ask: ask, reply: std.sync.Channel.sink(back) }
+    match std.sync.Channel.try_send(box, move letter) {
+        .Ok(_) => (),
+        .Err(refused) => match move refused {
+            .Full { item } => PilotLetter.drop(move item),
+            .Closed { item } => PilotLetter.drop(move item),
+        },
+    }
+    back
+}
+
+/// What came back, or `closed` when nobody will ever answer.
+fn mail_back(move back: std.sync.Channel<PilotAnswer>) -> str {
+    let text = match std.sync.Channel.try_recv(back) {
+        .Ok(answer) => match answer {
+            .Told(value) => std.json.Value.encode(value),
+            .Seen(_) => "scene",
+            .Refused { code, .. } => "!$code",
+        },
+        .Err(why) => if why == std.sync.TryRecvError.Closed { "closed" } else { "empty" },
+    }
+    std.sync.Channel.release(move back)
+    text
+}
+
+test "letters are answered by the session, and its end answers the rest" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        queue_live_login(server)
+        let box = std.sync.Channel.new<PilotLetter>(4u64)
+        let seen = mail_to(box, PilotAsk.Observe)
+        let walk = mail_to(box, PilotAsk.Move(cell(3i32, 64i32, 3i32)))
+        let chat = mail_to(box, PilotAsk.Await { want: Option.Some(Happening.Chat), ticks: 100000u32 })
+        let gone = mail_to(box, PilotAsk.Await { want: Option.Some(Happening.Disconnect), ticks: 100000u32 })
+        // The box is full: the sender knows at once.
+        assert mail_back(mail_to(box, PilotAsk.Observe)) == "closed"
+        let mail = std.sync.Channel.with_receiver(box, { |r| std.sync.Receiver.share(r) })
+        let why = run_pilot_on_link(client, "localhost", 25599u16, "mail-test", 150_000_000u64, Option.None, mail)
+        std.sync.Receiver.release(move mail)
+        assert why != "" && why != PILOT_ENDED
+        assert shows(mail_back(move seen), "\"tick\":0")
+        // The yardless server never lists an inventory, so no action starts.
+        assert mail_back(move walk) == "!not_in_play"
+        assert mail_back(move chat) == "!bot_ended"
+        assert shows(mail_back(move gone), "\"event\":\"disconnect\"")
+        std.sync.Channel.close_drain(move box, { |move letter| PilotLetter.drop(move letter) })
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+    }
+}
+
+test "a body that rests while its way is searched is not stuck, for as long as it was granted" {
+    let r = Rig.new()
+    r.walk.has_search = true
+    r.act.age = STALL_TICKS + 1u32
+    // Nothing granted: a resting body is stuck, as it always was.
+    assert stalled(mut r)
+    r.act.ponder = 2u32
+    assert !stalled(mut r)
+    assert !stalled(mut r)
+    r.act.age = r.act.age + STALL_TICKS + 1u32
+    assert stalled(mut r)
+    // Once the way is known, resting counts at once.
+    r.act.ponder = 2u32
+    r.walk.has_search = false
+    assert stalled(mut r)
+}

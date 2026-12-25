@@ -1,0 +1,273 @@
+namespace mc_core
+
+// What the server says the player carries and which container is open.
+//
+// Everything in a `Bag` came from the server. A click is predicted on a copy
+// (`Bag.predict`) and the copy is only ever compared with what comes back, so a
+// refused click can never look like a successful one.
+
+/// A single chest and the crafting table, as the number of slots their windows
+/// carry: their own plus the player's 36.
+pub const CHEST_WINDOW_SLOTS: u64 = 63u64
+pub const TABLE_WINDOW_SLOTS: u64 = 46u64
+
+/// The first of the 36 player slots in window 0, and one past the last.
+const OWN_FIRST: u64 = 9u64
+const OWN_END: u64 = 45u64
+
+pub struct Bag {
+    /// Window 0, the player's own.
+    own: inventory.Window
+    /// The container window, while `open_id` is not 0 and `ready` holds.
+    container: inventory.Window
+    open_id: u32
+    ready: bool
+    /// How many slots the last opened window declared, whether or not this
+    /// model knows a window of that size.
+    open_slots: u64
+    /// True once the server listed the player's inventory.
+    known: bool
+    /// The component that made a window update undecodable, if one did.
+    unreadable: Option<u32>
+}
+
+pub fn Bag.new() -> Bag {
+    Bag {
+        own: inventory.open(inventory.WindowKind.Inventory, inventory.PLAYER_WINDOW_ID, 0u32),
+        container: inventory.open(inventory.WindowKind.Crafting, 0u32, 0u32),
+        open_id: 0u32,
+        ready: false,
+        open_slots: 0u64,
+        known: false,
+        unreadable: Option.None,
+    }
+}
+
+fn stack_of(slot: mc_proto.Slot) -> inventory.Item {
+    if slot.count == 0u32 { inventory.empty() } else { inventory.Item { id: slot.item_id, count: slot.count } }
+}
+
+fn window_kind(slots: u64) -> Option<inventory.WindowKind> {
+    if slots == TABLE_WINDOW_SLOTS {
+        Option.Some(inventory.WindowKind.Crafting)
+    } else if slots == CHEST_WINDOW_SLOTS {
+        Option.Some(inventory.WindowKind.ChestSingle)
+    } else if slots == 90u64 {
+        Option.Some(inventory.WindowKind.ChestDouble)
+    } else {
+        Option.None
+    }
+}
+
+/// Copies the player section of the open container into window 0: the two show
+/// the same 36 slots, and the server only names them once.
+fn mirror_to_own(mut b: Bag) {
+    let base = inventory.player_base(b.container.kind)
+    for i in 0u64..inventory.PLAYER_SLOTS {
+        b.own.slots.set(OWN_FIRST + i, b.container.slots[base + i]) ?? ()
+    }
+}
+
+/// Writes one slot of the player's 36, in both windows when a container is open.
+fn set_player_slot(mut b: Bag, index: u64, item: inventory.Item) {
+    b.own.slots.set(OWN_FIRST + index, item) ?? ()
+    if b.ready {
+        let base = inventory.player_base(b.container.kind)
+        b.container.slots.set(base + index, item) ?? ()
+    }
+}
+
+fn apply_items(mut b: Bag, items: mc_proto.PlayWindowItems) {
+    let slots = [stack_of(slot) for slot in items.items]
+    let cursor = stack_of(items.carried_item)
+    if items.window_id == inventory.PLAYER_WINDOW_ID {
+        let sync = inventory.apply_snapshot(mut b.own, items.window_id, items.state_id, slots, cursor)
+        if sync.outcome != inventory.Outcome.Refused {
+            b.known = true
+        }
+        return
+    }
+    if items.window_id != b.open_id {
+        return
+    }
+    b.open_slots = slots.len()
+    if window_kind(slots.len()) is .Some(kind) {
+        if !b.ready || b.container.kind != kind {
+            b.container = inventory.open(kind, items.window_id, items.state_id)
+        }
+        let _ = inventory.apply_snapshot(mut b.container, items.window_id, items.state_id, slots, cursor)
+        b.ready = true
+        b.own.cursor = cursor
+        mirror_to_own(mut b)
+    }
+}
+
+fn apply_window_slot(mut b: Bag, update: mc_proto.PlaySetSlot) {
+    if update.slot < 0i16 {
+        return
+    }
+    let item = stack_of(update.item)
+    if inventory.window_slot(std.i16.to_u64(update.slot)) is .Some(slot) {
+        let target = inventory.SlotTarget.Slot(slot)
+        if update.window_id == inventory.PLAYER_WINDOW_ID {
+            let _ = inventory.apply_slot(mut b.own, update.window_id, update.state_id, target, item)
+        } else if b.ready && update.window_id == b.open_id {
+            let sync = inventory.apply_slot(mut b.container, update.window_id, update.state_id, target, item)
+            if sync.outcome != inventory.Outcome.Refused {
+                mirror_to_own(mut b)
+            }
+        }
+    }
+}
+
+/// Applies one event. Anything that is not about windows is left alone.
+pub fn Bag.apply(mut b: Bag, event: mc_proto.PlayEvent) {
+    match event {
+        mc_proto.PlayEvent.WindowOpened { window_id, .. } => {
+            b.open_id = window_id
+            b.ready = false
+            b.open_slots = 0u64
+        },
+        mc_proto.PlayEvent.WindowItems(items) => apply_items(mut b, items),
+        mc_proto.PlayEvent.WindowSlot(update) => apply_window_slot(mut b, update),
+        mc_proto.PlayEvent.CursorItem(slot) => {
+            let item = stack_of(slot)
+            b.own.cursor = item
+            b.container.cursor = item
+        },
+        mc_proto.PlayEvent.PlayerItem(update) => {
+            // This packet numbers the hotbar first; a window ends with it.
+            let slot = std.u32.to_u64(update.slot)
+            if slot < inventory.HOTBAR_SLOTS {
+                set_player_slot(mut b, inventory.MAIN_SLOTS + slot, stack_of(update.item))
+            } else if slot < inventory.PLAYER_SLOTS {
+                set_player_slot(mut b, slot - inventory.HOTBAR_SLOTS, stack_of(update.item))
+            }
+        },
+        mc_proto.PlayEvent.WindowClosed { .. } => Bag.closed(mut b),
+        mc_proto.PlayEvent.WindowUnreadable { component } => {
+            b.unreadable = Option.Some(component)
+        },
+        _ => (),
+    }
+}
+
+/// The container is gone, whichever side closed it.
+pub fn Bag.closed(mut b: Bag) {
+    b.open_id = 0u32
+    b.ready = false
+    b.open_slots = 0u64
+}
+
+/// The window a click addresses right now: the open container, or window 0.
+pub fn Bag.active(b: Bag) -> view inventory.Window {
+    if b.ready { b.container } else { b.own }
+}
+
+/// How much of one item the 36 player slots hold.
+pub fn Bag.count(b: Bag, id: u32) -> u32 {
+    inventory.count_item(b.own, OWN_FIRST, OWN_END, id)
+}
+
+/// Whether one more of this item fits in the 36 player slots.
+pub fn Bag.has_room(b: Bag, id: u32) -> bool {
+    let one = inventory.Item { id: id, count: 1u32 }
+    for i in OWN_FIRST..OWN_END {
+        if inventory.room(b.own.slots[i], one) > 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+/// The hotbar slot holding an item, or None.
+pub fn Bag.hotbar_of(b: Bag, id: u32) -> Option<inventory.HotbarSlot> {
+    let base = inventory.hotbar_base(inventory.WindowKind.Inventory)
+    for i in 0u64..inventory.HOTBAR_SLOTS {
+        let held = b.own.slots[base + i]
+        if !inventory.is_empty(held) && held.id == id {
+            return inventory.hotbar_slot(i)
+        }
+    }
+    Option.None
+}
+
+/// One click on the active window.
+@derive(Copy, Eq)
+pub struct SlotClick {
+    pub slot: inventory.WindowSlot
+    pub how: inventory.Click
+}
+
+/// The window as it must look once the server accepted the click, or None when
+/// the window's own rules refuse it.
+pub fn Bag.predict(b: Bag, click: SlotClick) -> Option<inventory.Window> {
+    let next: inventory.Window = Bag.active(b).to_owned()
+    let taking = inventory.grid_width(next.kind) > 0u64 && inventory.index_of(click.slot) == 0u64
+        && click.how == inventory.Click.Left
+    let moved = if taking {
+        inventory.take_result(mut next)
+    } else {
+        inventory.click(mut next, click.slot, click.how)
+    }
+    if moved { Option.Some(move next) } else { Option.None }
+}
+
+/// Whether the server's window shows what a prediction expects. The crafting
+/// result is left out: only the server works out what a grid makes next.
+pub fn Bag.shows(b: Bag, expected: inventory.Window) -> bool {
+    let actual = Bag.active(b)
+    if actual.window_id != expected.window_id || actual.slots.len() != expected.slots.len()
+        || actual.cursor != expected.cursor {
+        return false
+    }
+    let first = if inventory.grid_width(expected.kind) > 0u64 { 1u64 } else { 0u64 }
+    for i in first..expected.slots.len() {
+        if actual.slots[i] != expected.slots[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn hashed(item: inventory.Item) -> Option<mc_proto.PlayHashedSlot> {
+    if inventory.is_empty(item) {
+        return Option.None
+    }
+    Option.Some(mc_proto.PlayHashedSlot {
+        item_id: item.id,
+        item_count: item.count,
+        components: Vec.new<mc_proto.PlayHashedComponent>(),
+        removed_components: Vec.new<u32>(),
+    })
+}
+
+/// The `window_click` body for a click.
+///
+/// The packet lets a client claim what the click changed, and the server only
+/// answers where the claim is wrong. This one claims nothing: no changed slot,
+/// and the cursor as it was before. Every real change then comes back as a slot
+/// update, which is what lets a click be judged by the server's answer instead
+/// of by its silence.
+pub fn Bag.click_body(b: Bag, click: SlotClick) -> Result<Vec<u8>, mc_proto.PlayError> {
+    let window = Bag.active(b)
+    let (button, mode) = match click.how {
+        inventory.Click.Left => (0i8, 0u32),
+        inventory.Click.Right => (1i8, 0u32),
+        inventory.Click.ShiftMove => (0i8, 1u32),
+        inventory.Click.Number(key) => (inventory.index_of(inventory.WindowSlot(key)).to_i8(), 2u32),
+    }
+    try {
+        Result.Ok { value: mc_proto.encode_play_window_click(mc_proto.PlayServerWindowClick {
+            window_id: window.window_id,
+            state_id: window.state_id,
+            slot: inventory.index_of(click.slot).to_i16(),
+            mouse_button: button,
+            mode: mode,
+            changed_slots: Vec.new<mc_proto.PlayChangedSlot>(),
+            cursor_item: hashed(window.cursor),
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}

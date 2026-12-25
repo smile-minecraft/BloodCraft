@@ -1,0 +1,206 @@
+namespace mc_cli
+
+// ── bot_render_view ─────────────────────────────────────────────────────────
+// Draws the copy of the loaded world a bot handed out. ::mc_render casts the
+// rays; this file only tells it what stands where, turns the picture the way a
+// player sees it, and lists what the colours mean.
+
+/// Vertical field of view in radians: the client's default of 70 degrees.
+const VIEW_FOV_Y: f64 = 1.2217304763960306f64
+/// A full circle over 360, for angles that arrive in degrees.
+const RADIANS: f64 = 0.017453292519943295f64
+/// Blocks a legend names. The most common ones on the picture come first.
+const LEGEND_BLOCKS: u64 = 32u64
+/// Block light the preview is shaded with. A bot does not keep light levels.
+const FULL_LIGHT: u8 = 15u8
+/// The colour of a cell the server has not sent.
+const UNKNOWN_RGB: (u8, u8, u8) = (120u8, 0u8, 120u8)
+
+/// Whether a block is one of the kinds of nothing.
+fn is_air_name(name: str) -> bool {
+    name == "air" || name == "cave_air" || name == "void_air"
+}
+
+/// The states of a scene a ray passes through.
+fn clear_states(scene: mc_core.Scene) -> std.Vec<u16> {
+    [state for (state, name) in scene.names if is_air_name(name)]
+}
+
+/// The blocks of a scene. A cell the server has not sent stops a ray, so the
+/// picture shows a gap in knowledge instead of a view through it; beyond the
+/// edge of the scene a ray just ends.
+layer SceneWorld(scene: mc_core.Scene, clear: std.Vec<u16>): mc_render.World {
+    fn block(x: i32, y: i32, z: i32) -> u16 {
+        let inside = x >= scene.min.x && y >= scene.min.y && z >= scene.min.z && x < scene.min.x + scene.size_x
+            && y < scene.min.y + scene.size_y && z < scene.min.z + scene.size_z
+        if !inside {
+            return 0u16
+        }
+        let state = mc_core.Scene.at(scene, x, y, z)
+        if clear.contains(state) { 0u16 } else { state }
+    }
+    fn light(_x: i32, _y: i32, _z: i32) -> u8 {
+        FULL_LIGHT
+    }
+}
+
+/// The entities of a scene as boxes. Particles are not drawn.
+layer SceneEntities(bodies: std.Vec<mc_core.SceneBody>): mc_render.Entities {
+    fn entity_count() -> u64 {
+        bodies.len()
+    }
+    fn entity(i: u64) -> mc_render.EntityBox {
+        let b = bodies[i]
+        let half = b.width / 2.0f64
+        mc_render.EntityBox {
+            id: b.id,
+            bounds: mc_render.Aabb {
+                min_x: b.x - half, min_y: b.y, min_z: b.z - half,
+                max_x: b.x + half, max_y: b.y + b.height, max_z: b.z + half,
+            },
+        }
+    }
+    fn particle_count() -> u64 {
+        0u64
+    }
+    fn particle(_i: u64) -> mc_render.Particle {
+        mc_render.Particle { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    }
+}
+
+fn jcolour(rgb: (u8, u8, u8)) -> std.json.Value {
+    let hex = std.enc.hex_str([rgb.0, rgb.1, rgb.2])
+    std.json.Value.Str { value: "#$hex" }
+}
+
+fn jcount(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+fn jword(text: str) -> std.json.Value {
+    std.json.Value.Str { value: text.clone() }
+}
+
+/// What one colour on the picture stands for.
+struct Swatch {
+    word: u32,
+    name: str,
+    rgb: (u8, u8, u8),
+    pixels: u64,
+}
+
+/// Counts one more pixel of a thing that is listed already.
+fn tally(mut swatches: std.Vec<Swatch>, word: u32) -> bool {
+    for one in mut swatches {
+        if one.word == word {
+            one.pixels = one.pixels + 1u64
+            return true
+        }
+    }
+    false
+}
+
+fn block_word(scene: mc_core.Scene, state: u16) -> str {
+    for (known, name) in scene.names {
+        if known == state {
+            return name.clone()
+        }
+    }
+    "unknown"
+}
+
+fn body_word(scene: mc_core.Scene, id: u32) -> str {
+    for i in 0u64..scene.bodies.len() {
+        if scene.bodies[i].id == id {
+            return scene.body_types[i].clone()
+        }
+    }
+    "unknown"
+}
+
+/// Renders a scene from its eye. `yaw` and `pitch` are the game's: yaw 0 looks
+/// south and grows to the west, pitch grows downwards.
+fn scene_picture(scene: mc_core.Scene, yaw: f64, pitch: f64, width: u32, height: u32) -> std.json.Value {
+    // Straight up or down has no heading left; a tenth of a degree keeps it.
+    let tilt = if pitch > 89.9f64 { 89.9f64 } else if pitch < -89.9f64 { -89.9f64 } else { pitch }
+    let camera = mc_render.Camera.look(
+        scene.eye.x, scene.eye.y, scene.eye.z, -yaw * RADIANS, -tilt * RADIANS, VIEW_FOV_Y,
+        width.to_f64() / height.to_f64(),
+    )
+    let reach = mc_core.SCENE_RADIUS.to_f64()
+    let image = provide { SceneWorld(scene.clone(), clear_states(scene)), SceneEntities(scene.bodies.clone()) } {
+        mc_render.render_view(width, height, camera, reach)
+    }
+    let pixels: std.Vec<u8> = std.Vec.with_capacity(width.to_u64() * height.to_u64() * 3u64)
+    let blocks: std.Vec<Swatch> = []
+    let bodies: std.Vec<Swatch> = []
+    let missed = 0u64
+    let unknown = 0u64
+    for y in 0u32..height {
+        for column in 0u32..width {
+            // The renderer's axes are right-handed and the game's are not, so
+            // its picture is the mirror image of what a player sees.
+            let x = width - 1u32 - column
+            let sample = image.at(x, y)
+            let rgb = image.rgb(x, y)
+            if sample.entity != 0u32 {
+                if !tally(mut bodies, sample.entity) {
+                    bodies.push(Swatch { word: sample.entity, name: body_word(scene, sample.entity), rgb: rgb, pixels: 1u64 })
+                }
+            } else if sample.block == mc_core.SCENE_UNKNOWN {
+                rgb = UNKNOWN_RGB
+                unknown = unknown + 1u64
+            } else if sample.block == 0u16 {
+                missed = missed + 1u64
+            } else if !tally(mut blocks, sample.block.to_u32()) {
+                blocks.push(Swatch { word: sample.block.to_u32(), name: block_word(scene, sample.block), rgb: rgb, pixels: 1u64 })
+            }
+            pixels.push(rgb.0)
+            pixels.push(rgb.1)
+            pixels.push(rgb.2)
+        }
+    }
+    let png = mc_render.encode_rgb_png(width, height, pixels)
+    let o = std.json.object()
+    o.push(mc_mcp.IMAGE_MEMBER, std.json.Value.Str { value: std.enc.base64_str(png, std.enc.Base64.Standard) })
+    o.push("width", jcount(width.to_u64()))
+    o.push("height", jcount(height.to_u64()))
+    o.push("tick", jcount(scene.tick.to_u64()))
+    o.push("range_blocks", jcount(mc_core.SCENE_RADIUS.to_u64()))
+    o.push("range_blocks_vertical", jcount(mc_core.SCENE_HEIGHT.to_u64()))
+    blocks.sort_by_key { one => 0xffff_ffffu64 - one.pixels }
+    let named = std.buf.new<std.json.Value>()
+    for i in 0u64..blocks.len() {
+        if i < LEGEND_BLOCKS {
+            named.push(swatch_view(blocks[i]))
+        }
+    }
+    o.push("blocks", std.json.Value.List { items: named })
+    o.push("blocks_truncated", std.json.Value.Bool { value: blocks.len() > LEGEND_BLOCKS })
+    let met = std.buf.new<std.json.Value>()
+    for one in bodies {
+        let entry = std.json.object()
+        entry.push("entity_id", jcount(one.word.to_u64()))
+        entry.push("type", jword(one.name))
+        entry.push("colour", jcolour(one.rgb))
+        entry.push("pixels", jcount(one.pixels))
+        met.push(entry.finish())
+    }
+    o.push("entities", std.json.Value.List { items: met })
+    o.push("background_colour", jword("#0c1020"))
+    o.push("background_pixels", jcount(missed))
+    o.push("not_loaded_colour", jcolour(UNKNOWN_RGB))
+    o.push("not_loaded_pixels", jcount(unknown))
+    o.push("light", jword("unknown; every surface is drawn fully lit"))
+    o.push("shapes", jword("every block is drawn as a full cube"))
+    o.finish()
+}
+
+fn swatch_view(one: Swatch) -> std.json.Value {
+    let entry = std.json.object()
+    entry.push("block", jword(one.name))
+    entry.push("state", jcount(one.word.to_u64()))
+    entry.push("colour", jcolour(one.rgb))
+    entry.push("pixels", jcount(one.pixels))
+    entry.finish()
+}

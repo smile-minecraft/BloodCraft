@@ -1,0 +1,94 @@
+namespace mc_core
+
+// Recording a real session's wire traffic, and replaying it through the same
+// core.
+//
+// Both halves drive `run_session_loop` / `run_offline_loop` — the same loop the
+// ordinary live runs use — so nothing about framing, inflating, dispatching into
+// the plan, the physics or the particles changes between a live run and its
+// replay. What differs is where the frames come from and where the clock reads:
+//
+//   live    frames from a socket, ticks from the machine's clock
+//   replay  frames from the recording, ticks from a virtual clock
+//
+// A replay therefore proves what it should: that the same bytes, fed to the same
+// code, with the same virtual time, produce the same decisions.
+
+// ── recording ──────────────────────────────────────────────────────────────
+
+/// Folds one tick's state into the trace entry the recording stores.
+pub fn recording_tick(parts: StateParts) -> TraceTick {
+    TraceTick {
+        tick: parts.tick,
+        hash: StateParts.hash(parts),
+        position: parts.position,
+        look: parts.look,
+        vitals: parts.vitals,
+        inventory: parts.inventory,
+        window: parts.window,
+        particles: parts.particles,
+        packets: parts.packets,
+        plan: parts.plan,
+    }
+}
+
+/// The frames a recording holds, each stamped with the tick it arrived after.
+///
+/// The tap stamps a frame with the number of ticks the loop had run when the
+/// frame arrived, which is exactly the position it has to be fed back at.
+pub fn recording_frames(records: [mc_proto.TapRecord]) -> Vec<TraceFrame> {
+    let out = Vec.with_capacity<TraceFrame>(mc_proto.tap_frames(records))
+    for record in records {
+        if record.kind == mc_proto.TAP_FRAME {
+            out.push(TraceFrame { ticks_before: record.ticks_before, bytes: record.bytes.clone() })
+        }
+    }
+    out
+}
+
+// ── the shared pieces a running session records into ────────────────────────
+
+/// The tick hashes one recorded run collected.
+///
+/// A run holds this through a `Shared`, so the recording survives the session's
+/// hook and is still readable once the loop has ended.
+pub struct TickLog {
+    ticks: std.sync.Shared<std.sync.Mutex<std.Vec<TraceTick>>>,
+}
+
+/// A fresh, empty tick log.
+pub fn tick_log_new() -> TickLog {
+    TickLog { ticks: std.sync.Shared.new_mutex<std.Vec<TraceTick>>(Vec.new<TraceTick>()) }
+}
+
+/// Appends one tick's hash.
+pub fn tick_log_push(log: TickLog, tick: TraceTick) -> () {
+    std.sync.Shared.with_mutex(log.ticks, { |mut held| held.push(tick) })
+    ()
+}
+
+/// Every tick collected so far, in tick order.
+pub fn tick_log_take(log: TickLog) -> Vec<TraceTick> {
+    std.sync.Shared.with_mutex(log.ticks, { |held| held.clone() })
+}
+
+/// How many ticks the log holds.
+pub fn tick_log_len(log: TickLog) -> u64 {
+    std.sync.Shared.with_mutex(log.ticks, { |held| held.len() })
+}
+
+/// Releases a tick log. Call once the run that recorded into it ended.
+pub fn tick_log_release(move log: TickLog) -> () {
+    std.sync.Shared.release_mutex(move log.ticks)
+}
+
+/// The hash of one tick of a run, as the recording stores it.
+///
+/// The plan is read as a whole — which step it is on, where inside that step it
+/// is, and how many refusals it has lived through — so that a recording and a
+/// replay hash the same three things and neither can drift from the plan's own
+/// idea of where it is. The step is folded by its name, so this file keeps no
+/// second list of steps to fall out of step with the plan.
+pub fn hash_tick(r: Rig, plan: Plan, packets: [Vec<u8>]) -> TraceTick {
+    recording_tick(hash_rig(r, Step.label(plan.step), Plan.stage_of(plan), plan.retries, packets))
+}

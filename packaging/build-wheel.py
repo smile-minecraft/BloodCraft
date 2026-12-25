@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the `mcbot_sdk` wheel that carries the C ABI shared library.
+"""Build the `bloodcraft_sdk` wheel that carries the C ABI shared library.
 
 The wheel is `py3-none-<platform>`: one artifact per platform that every
 Python 3.11+ interpreter can install, because the SDK talks to the native
@@ -10,13 +10,13 @@ auditable set of files rather than a Python package tree.
 
 Payload (nothing else is accepted, see packaging/check-wheel.py):
 
-    mcbot_sdk/**.py                     the SDK modules
-    mcbot_sdk/lib/libmcbot.<ext>        ffi-thin's C ABI library
-    mcbot_sdk/include/mcbot.h           the two public headers the SDK mirrors
-    mcbot_sdk/include/mcbot_shm.h
-    mcbot_sdk-<version>.dist-info/      METADATA, WHEEL, RECORD
+    bloodcraft_sdk/**.py                     the SDK modules
+    bloodcraft_sdk/lib/libmcbot.<ext>        ffi-thin's C ABI library
+    bloodcraft_sdk/include/mcbot.h           the two public headers the SDK mirrors
+    bloodcraft_sdk/include/mcbot_shm.h
+    bloodcraft_sdk-<version>.dist-info/      METADATA, WHEEL, RECORD
 
-Nothing is read from `~/.blood`, `.project-doc`, the repo's C sources or any
+Nothing is read from `~/.blood`, the repo's C sources or any
 Mojang asset: the only inputs are the package directory, the shared library
 and the headers handed to this script.
 
@@ -39,7 +39,7 @@ import tomllib
 import zipfile
 
 # Names the wheel uses. They are part of the contract check-wheel.py enforces.
-DIST_NAME = "mcbot-sdk"
+DIST_NAME = "bloodcraft-sdk"
 LIBRARY_DIR = "lib"
 INCLUDE_DIR = "include"
 LIBRARY_BASENAME = "libmcbot"
@@ -64,19 +64,19 @@ def library_suffix(platform_name: str | None = None) -> str:
 def platform_tag(env: dict[str, str] | None = None) -> str:
     """The wheel platform tag for this build host.
 
-    `MCBOT_WHEEL_PLATFORM` overrides it: the release job builds inside a
+    `BLOODCRAFT_WHEEL_PLATFORM` overrides it: the release job builds inside a
     manylinux container, where `manylinux_2_28_x86_64` is true by
     construction. Everywhere else the honest tag is `linux_<arch>`, because a
     glibc floor cannot be claimed without that container.
     """
     values = env if env is not None else os.environ
-    override = values.get("MCBOT_WHEEL_PLATFORM")
+    override = values.get("BLOODCRAFT_WHEEL_PLATFORM")
     if override:
         return override
     machine = platform.machine().lower()
     arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
     if sys.platform == "darwin":
-        # mcbot is compiled with -mmacosx-version-min, so the wheel's floor is
+        # bloodcraft is compiled with -mmacosx-version-min, so the wheel's floor is
         # that same deployment target rather than the build host's version.
         target = values.get("MACOSX_DEPLOYMENT_TARGET", "15.0")
         pieces = target.split(".")
@@ -232,7 +232,7 @@ def build(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--package", required=True, type=pathlib.Path, help="the mcbot_sdk directory to ship")
+    parser.add_argument("--package", required=True, type=pathlib.Path, help="the bloodcraft_sdk directory to ship")
     parser.add_argument("--library", required=True, type=pathlib.Path, help="the libmcbot shared library")
     parser.add_argument(
         "--header",

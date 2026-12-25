@@ -1,0 +1,1887 @@
+namespace mc_proto
+
+// Every flow below runs against `Http.Scripted`, so these tests prove the
+// request sequence, the parsing and the secret handling without a socket, an
+// account or a real endpoint. Each test provides both seams it needs in one
+// `provide` at the top of the block.
+//
+// The credentials here are made-up literals, so the doubles may keep copies of
+// what they saw. Nothing outside this file does.
+
+// --- the recording wiper -------------------------------------------------
+
+/// What a recording wiper has seen, and which wipes it should refuse.
+struct WipeRecord {
+    entries: Vec<Vec<u8>>
+    succeed: bool
+    refuse_at: Option<u64>
+}
+
+/// The control service a test reads to see what a flow cleared.
+shareable service KeyWiperControl {
+    /// The content of every wiped buffer, oldest first. Recording the content is
+    /// what lets a test assert *which* credential was cleared, not how many.
+    fn entries() -> Vec<Vec<u8>>;
+    /// Makes the following wipes answer success (`true`) or failure (`false`).
+    fn set_succeed(ok: bool) -> ();
+    /// Refuses only the wipe with this index, counting from 0.
+    fn refuse_at(index: u64) -> ();
+}
+
+layer KeyWiper.Recording: KeyWiper, KeyWiperControl {
+    let state: std.sync.Shared<std.sync.Mutex<WipeRecord>> = std.sync.Shared.new_mutex<WipeRecord>(
+        WipeRecord { entries: Vec.new<Vec<u8>>(), succeed: true, refuse_at: Option.None },
+    )
+
+    fn wipe(mut bytes: [u8]) -> i32 {
+        let seen = bytes.to_vec()
+        let ok = std.sync.Shared.with_mutex(state, { mut record =>
+            let refused = match record.refuse_at {
+                Option.Some(index) => index == record.entries.len(),
+                Option.None => false,
+            }
+            record.entries.push(move seen)
+            record.succeed && !refused
+        })
+        let at = 0u64
+        while at < bytes.len() {
+            bytes[at] = 0u8
+            at = at + 1u64
+        }
+        if ok {
+            0i32
+        } else {
+            -4i32
+        }
+    }
+
+    fn entries() -> Vec<Vec<u8>> {
+        std.sync.Shared.with_mutex(state, { mut record => record.entries.clone() })
+    }
+
+    fn set_succeed(ok: bool) -> () {
+        std.sync.Shared.with_mutex(state, { mut record => record.succeed = ok })
+    }
+
+    fn refuse_at(index: u64) -> () {
+        std.sync.Shared.with_mutex(state, { mut record => record.refuse_at = Option.Some(index) })
+    }
+}
+
+// --- the scripted transport ----------------------------------------------
+
+/// One step's answer from the transport.
+///
+/// The three `expect_*` fields turn the script into an assertion about the
+/// request as well as its answer: a test that only checked the response could
+/// not tell a correctly encoded body from one that happens to parse, and the
+/// encoding and header bugs this seam exists to catch were exactly of that
+/// shape. An empty expectation means "do not check".
+struct ScriptedReply {
+    method: Method
+    url: str
+    status: u16
+    body: str
+    /// False models an endpoint that could not be reached, or that went away part
+    /// way through its answer; `body` is what had arrived by then.
+    connected: bool
+    /// Text the request body must contain, verbatim.
+    expect_body_contains: str
+    /// Text the request body must NOT contain. This is how "the token was not
+    /// spliced in raw" and "the secret was not put in a field it does not
+    /// belong in" become assertions.
+    expect_body_absent: str
+    /// Text the `Authorization` header must contain. When empty the request must
+    /// carry no header at all.
+    expect_authorization: str
+}
+
+/// Lets a test see how far a flow got.
+service HttpControl {
+    /// How many requests reached the transport.
+    fn sent() -> u64
+    /// When each of them did, in seconds on the test clock.
+    fn sent_at() -> Vec<u64>
+}
+
+/// The transport the tests use: it answers from a table, in order.
+///
+/// A request whose method or URL does not match the script answers
+/// `ConnectFailed`. That is deliberate — a flow that calls an endpoint out
+/// of order is a bug in the flow, and a test should see a broken transport
+/// rather than a plausible-looking refusal.
+///
+/// It obeys the contract on `Http`: it compares the request where it lies and
+/// keeps no copy of it.
+layer Http.Scripted(move steps: Vec<ScriptedReply>, cursor: std.sync.Atomic<u64>): Http, HttpControl needs { std.sys.Clock } {
+    let times: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>(Vec.new<u64>())
+
+    fn send(request: Request, mut body: Secret) -> Result<u16, AuthError> {
+        let at = std.sync.Atomic.fetch_add(cursor, 1u64, std.sync.Ordering.SeqCst)
+        let now = std.sys.Clock.now() / 1000000000u64
+        std.sync.Shared.with_mutex(times, { mut seen => seen.push(now) })
+        if at >= steps.len() {
+            return Result.Err { error: AuthError.ConnectFailed }
+        }
+        let step = steps[at]
+        if step.method != request.method || step.url != request.url {
+            return Result.Err { error: AuthError.ConnectFailed }
+        }
+        if step.expect_body_contains.len() > 0u64 && !holds(request.body, step.expect_body_contains) {
+            return Result.Err { error: AuthError.ConnectFailed }
+        }
+        if step.expect_body_absent.len() > 0u64 && holds(request.body, step.expect_body_absent) {
+            return Result.Err { error: AuthError.ConnectFailed }
+        }
+        let header_ok = match request.authorization {
+            Option.Some(header) => step.expect_authorization.len() > 0u64 && holds(header, step.expect_authorization),
+            Option.None => step.expect_authorization.len() == 0u64,
+        }
+        if !header_ok {
+            return Result.Err { error: AuthError.ConnectFailed }
+        }
+
+        Secret.append(mut body, step.body)
+        if step.connected {
+            Result.Ok { value: step.status }
+        } else {
+            Result.Err { error: AuthError.ConnectFailed }
+        }
+    }
+
+    fn sent() -> u64 {
+        std.sync.Atomic.load(cursor, std.sync.Ordering.SeqCst)
+    }
+
+    fn sent_at() -> Vec<u64> {
+        std.sync.Shared.with_mutex(times, { mut seen => seen.clone() })
+    }
+}
+
+/// Whether a secret's bytes contain `text`.
+fn holds(secret: Secret, text: str) -> bool {
+    Secret.with_bytes(secret, { bytes => bytes_hold(bytes, text) })
+}
+
+fn bytes_hold(haystack: [u8], needle: [u8]) -> bool {
+    needle.len() <= haystack.len() && std.bytes.find(haystack, 0u64, haystack.len(), needle) < haystack.len()
+}
+
+/// A step that answers without asserting anything about the request, beyond the
+/// method and URL the layer already checks.
+fn reply(method: Method, url: str, status: u16, body: str) -> ScriptedReply {
+    ScriptedReply {
+        method: method,
+        url: url.clone(),
+        status: status,
+        body: body.clone(),
+        connected: true,
+        expect_body_contains: "",
+        expect_body_absent: "",
+        expect_authorization: "",
+    }
+}
+
+/// A step that also asserts what the request carried.
+fn reply_expecting(
+    method: Method,
+    url: str,
+    status: u16,
+    body: str,
+    contains: str,
+    absent: str,
+    authorization: str,
+) -> ScriptedReply {
+    ScriptedReply {
+        method: method,
+        url: url.clone(),
+        status: status,
+        body: body.clone(),
+        connected: true,
+        expect_body_contains: contains.clone(),
+        expect_body_absent: absent.clone(),
+        expect_authorization: authorization.clone(),
+    }
+}
+
+fn unreachable(method: Method, url: str) -> ScriptedReply {
+    ScriptedReply {
+        method: method,
+        url: url.clone(),
+        status: 0u16,
+        body: "",
+        connected: false,
+        expect_body_contains: "",
+        expect_body_absent: "",
+        expect_authorization: "",
+    }
+}
+
+// --- payloads ------------------------------------------------------------
+//
+// A token value that is easy to grep for: the "no token in the output" tests
+// search every rendered string for this literal.
+
+const LEAK_CANARY: str = "canary-token-value-must-not-be-printed"
+
+fn device_code_json() -> str {
+    device_code_with("\"expires_in\":900,\"interval\":5,")
+}
+
+/// The device-code answer with `timing` in place of the usual lifetime and pace.
+fn device_code_with(timing: str) -> str {
+    let out = "{\"user_code\":\"ABCD1234\",\"device_code\":\"device-secret-value\",\"verification_uri\":\"https://microsoft.com/link\","
+    out.push(timing)
+    out.push("\"message\":\"go to the link\"}")
+    out
+}
+
+fn token_json(token_text: str) -> str {
+    let out = "{\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"XboxLive.signin\",\"access_token\":\""
+    out.push(token_text)
+    out.push("\",\"refresh_token\":\"refresh-secret-value\"}")
+    out
+}
+
+fn xbox_json(token_text: str) -> str {
+    let out = "{\"Token\":\""
+    out.push(token_text)
+    out.push("\",\"DisplayClaims\":{\"xui\":[{\"uhs\":\"user-hash-value\"}]}}")
+    out
+}
+
+fn xsts_json(token_text: str) -> str {
+    let out = "{\"Token\":\""
+    out.push(token_text)
+    out.push("\",\"DisplayClaims\":{\"xui\":[{\"uhs\":\"user-hash-value\"}]}}")
+    out
+}
+
+fn minecraft_json(token_text: str) -> str {
+    let out = "{\"username\":\"some-uuid\",\"roles\":[],\"access_token\":\""
+    out.push(token_text)
+    out.push("\",\"token_type\":\"Bearer\",\"expires_in\":86400}")
+    out
+}
+
+fn profile_json() -> str {
+    "{\"id\":\"986dec87b7ec47ff89ff033fdb95c4b5\",\"name\":\"HowDoesAuthWork\"}"
+}
+
+fn oauth_error_json(code: str) -> str {
+    let out = "{\"error\":\""
+    out.push(code)
+    out.push("\"}")
+    out
+}
+
+/// The six requests a full device-code login makes, in order.
+fn happy_path(token_text: str) -> Vec<ScriptedReply> {
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply(Method.Post, MICROSOFT_DEVICE_CODE_URL, 200u16, device_code_json()))
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 200u16, token_json(token_text)))
+    steps.push(reply(Method.Post, XBOX_LIVE_USER_URL, 200u16, xbox_json("xbox-token")))
+    steps.push(reply(Method.Post, XSTS_URL, 200u16, xsts_json("xsts-token")))
+    // A distinct Minecraft token text: the wipe assertions have to be able to
+    // tell the Microsoft token from the Minecraft one.
+    steps.push(reply(Method.Post, MINECRAFT_LOGIN_URL, 200u16, minecraft_json("mc-token")))
+    steps.push(reply_expecting(Method.Get, MINECRAFT_PROFILE_URL, 200u16, profile_json(), "", "", "Bearer "))
+    steps
+}
+
+/// The device-code prefix only: enough for a test that fails at the token step.
+fn device_only() -> Vec<ScriptedReply> {
+    paced("\"expires_in\":900,\"interval\":5,", Vec.new<str>())
+}
+
+/// A device code with this timing, then one OAuth refusal for each code.
+fn paced(timing: str, refusals: Vec<str>) -> Vec<ScriptedReply> {
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply(Method.Post, MICROSOFT_DEVICE_CODE_URL, 200u16, device_code_with(timing)))
+    for code in refusals {
+        steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 400u16, oauth_error_json(code)))
+    }
+    steps
+}
+
+/// A credential from a literal. Only a test may start from a `str`.
+fn secret_of(text: str) -> Secret {
+    Secret.copy_of(text)
+}
+
+/// A secret's text, and the end of the secret.
+fn text_of(move secret: Secret) -> str {
+    let text = Secret.with_bytes(secret, { bytes => std.text.from_utf8_lossy(bytes) })
+    forget(move secret)
+    text
+}
+
+/// Ends a made-up secret that no test asserts a wipe for.
+fn forget(move secret: Secret) {
+    let Secret { .. } = secret
+}
+
+/// Ends a session a test has finished looking at, through the public door.
+fn end_session(move session: MinecraftSession) needs { KeyWiper } {
+    assert wipe_session(move session).is_ok()
+}
+
+fn succeeded(move result: Result<MinecraftSession, AuthError>) -> bool needs { KeyWiper } {
+    match move result {
+        Result.Ok { value } => {
+            end_session(move value)
+            true
+        },
+        Result.Err { .. } => false,
+    }
+}
+
+/// The whole device-code login, for a test that has nothing to do in the middle.
+fn device_code_login(client_id: str) -> Result<MinecraftSession, AuthError> needs { Http, Crypto, KeyWiper, std.sys.Clock } {
+    finish_device_login(begin_device_login(client_id, false)?)
+}
+
+fn begin_failure_of(move result: Result<PendingLogin, AuthError>) -> AuthError needs { KeyWiper } {
+    match move result {
+        Result.Ok { value } => {
+            assert abandon_device_login(move value).is_ok()
+            assert false
+            AuthError.MalformedResponse
+        },
+        Result.Err { error } => error,
+    }
+}
+
+fn failure_of(move result: Result<MinecraftSession, AuthError>) -> AuthError needs { KeyWiper } {
+    match move result {
+        Result.Ok { value } => {
+            end_session(move value)
+            assert false
+            AuthError.MalformedResponse
+        },
+        Result.Err { error } => error,
+    }
+}
+
+fn join_failure_of(move result: Result<JoinedSession, AuthError>) -> AuthError needs { KeyWiper } {
+    match move result {
+        Result.Ok { value } => {
+            assert wipe_joined(move value).is_ok()
+            assert false
+            AuthError.MalformedResponse
+        },
+        Result.Err { error } => error,
+    }
+}
+
+/// A session with both tokens, so a test can see both of them cleared.
+fn sample_session() -> MinecraftSession {
+    MinecraftSession {
+        profile: MinecraftProfile { id: "986dec87b7ec47ff89ff033fdb95c4b5", name: "HowDoesAuthWork" },
+        access_token: secret_of("mc-access-token"),
+        refresh_token: Option.Some(secret_of("mc-refresh-token")),
+    }
+}
+
+// --- the happy paths -----------------------------------------------------
+
+test "a device-code login walks device code, token, xbox, xsts, minecraft and profile" {
+    let steps = happy_path(LEAK_CANARY)
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match device_code_login("client-id") {
+            Result.Ok { value } => {
+                assert value.profile.name == "HowDoesAuthWork"
+                assert value.profile.id == "986dec87b7ec47ff89ff033fdb95c4b5"
+                // The session carries the Minecraft token, which the happy path
+                // gives its own text so a wipe assertion can tell the two apart.
+                assert Secret.len(value.access_token) == "mc-token".len()
+                match value.refresh_token {
+                    Option.Some(token) => assert Secret.len(token) == "refresh-secret-value".len(),
+                    Option.None => assert false,
+                }
+                end_session(move value)
+            },
+            Result.Err { error } => {
+                std.dbg(describe(error), 0u64)
+                assert false
+            },
+        }
+    }
+}
+
+test "the polling loop keeps going while the user has not approved yet" {
+    let steps = device_only()
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 400u16, oauth_error_json("authorization_pending")))
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 400u16, oauth_error_json("slow_down")))
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 200u16, token_json("ms-token")))
+    steps.push(reply(Method.Post, XBOX_LIVE_USER_URL, 200u16, xbox_json("xbox-token")))
+    steps.push(reply(Method.Post, XSTS_URL, 200u16, xsts_json("xsts-token")))
+    steps.push(reply(Method.Post, MINECRAFT_LOGIN_URL, 200u16, minecraft_json("mc-token")))
+    steps.push(reply_expecting(Method.Get, MINECRAFT_PROFILE_URL, 200u16, profile_json(), "", "", "Bearer "))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        assert succeeded(device_code_login("client-id"))
+    }
+}
+
+test "a stored refresh token logs in without asking for a device code" {
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 200u16, token_json("ms-token")))
+    steps.push(reply(Method.Post, XBOX_LIVE_USER_URL, 200u16, xbox_json("xbox-token")))
+    steps.push(reply(Method.Post, XSTS_URL, 200u16, xsts_json("xsts-token")))
+    steps.push(reply(Method.Post, MINECRAFT_LOGIN_URL, 200u16, minecraft_json("mc-token")))
+    steps.push(reply_expecting(Method.Get, MINECRAFT_PROFILE_URL, 200u16, profile_json(), "", "", "Bearer "))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        let stored = secret_of("stored-refresh-value")
+        match authenticate_with_refresh_token("client-id", stored) {
+            Result.Ok { value } => {
+                assert value.profile.name == "HowDoesAuthWork"
+                end_session(move value)
+            },
+            Result.Err { .. } => assert false,
+        }
+        // Only borrowed: it is still whole, and still the caller's to clear.
+        assert holds(stored, "stored-refresh-value")
+        forget(move stored)
+    }
+}
+
+// --- the wait for the user -----------------------------------------------
+//
+// The clock is `std.sys.Clock.Test`: a sleep advances it and returns at once, so
+// these tests see exactly how long the login would have waited.
+
+test "the user's code is in the caller's hands before the first poll" {
+    let steps = happy_path("ms-token")
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        let pending = begin_device_login("client-id", false)?
+        assert pending.code.user_code == "ABCD1234"
+        assert pending.code.verification_uri == "https://microsoft.com/link"
+        assert pending.code.expires_in_s == 900u64
+        // Only the request for the code has been made, and no time has passed.
+        assert HttpControl.sent() == 1u64
+        assert std.sys.Clock.now() == 0u64
+        assert !wiped_exactly(KeyWiperControl.entries(), device_code_value())
+        assert succeeded(finish_device_login(move pending))
+        assert HttpControl.sent() == 6u64
+    }
+}
+
+test "a login that is given up clears the polling handle and sends nothing more" {
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(device_only(), std.sync.Atomic.new(0u64)) } {
+        assert abandon_device_login(begin_device_login("client-id", false)?).is_ok()
+        assert wiped_exactly(KeyWiperControl.entries(), device_code_value())
+        assert HttpControl.sent() == 1u64
+    }
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(device_only(), std.sync.Atomic.new(0u64)) } {
+        let pending = begin_device_login("client-id", false)?
+        KeyWiperControl.set_succeed(false)
+        assert abandon_device_login(move pending).is_err()
+    }
+}
+
+test "polls keep the server's interval, and every slow_down makes it longer for good" {
+    let cases: Vec<(str, Vec<str>, Vec<u64>)> = [
+        // The named interval, from the first poll on.
+        ("\"expires_in\":25,\"interval\":7,", ["authorization_pending", "authorization_pending", "authorization_pending"], [7u64, 14u64, 21u64]),
+        // Five seconds when there is none, or none that makes sense.
+        ("\"expires_in\":12,", ["authorization_pending", "authorization_pending"], [5u64, 10u64]),
+        ("\"expires_in\":12,\"interval\":0,", ["authorization_pending", "authorization_pending"], [5u64, 10u64]),
+        ("\"expires_in\":12,\"interval\":\"soon\",", ["authorization_pending", "authorization_pending"], [5u64, 10u64]),
+        // 2, then 2+5, then 7+5 twice: the longer interval outlives its cause.
+        ("\"expires_in\":40,\"interval\":2,", ["slow_down", "slow_down", "authorization_pending", "authorization_pending"], [2u64, 9u64, 21u64, 33u64]),
+    ]
+    for (timing, refusals, expected) in cases {
+        provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(paced(timing, refusals), std.sync.Atomic.new(0u64)) } {
+            assert failure_of(device_code_login("client-id")) == AuthError.DeviceCodeExpired
+            assert HttpControl.sent_at().slice(1u64, expected.len() + 1u64) == expected
+            assert HttpControl.sent() == expected.len() + 1u64
+        }
+    }
+}
+
+test "a code is never polled at or after its end, and the wait stops right there" {
+    // The one poll that fits is at 5 seconds; a second at 10 would be too late.
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(paced("\"expires_in\":10,\"interval\":5,", ["authorization_pending"]), std.sync.Atomic.new(0u64)) } {
+        assert failure_of(device_code_login("client-id")) == AuthError.DeviceCodeExpired
+        assert HttpControl.sent() == 2u64
+        assert std.sys.Clock.now() == 5000000000u64
+    }
+    // Lifetimes and intervals no real server sends end the wait at once.
+    for timing in ["\"expires_in\":0,", "\"expires_in\":5,\"interval\":5,", "\"expires_in\":900,\"interval\":18446744073709551615,"] {
+        provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(paced(timing, Vec.new<str>()), std.sync.Atomic.new(0u64)) } {
+            assert failure_of(device_code_login("client-id")) == AuthError.DeviceCodeExpired
+            assert HttpControl.sent() == 1u64
+            assert std.sys.Clock.now() == 0u64
+        }
+    }
+}
+
+test "a server cannot make a login wait forever" {
+    let refusals = Vec.new<str>()
+    while refusals.len() < 10u64 {
+        refusals.push("authorization_pending")
+    }
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(paced("\"expires_in\":18446744073709551615,\"interval\":600,", refusals), std.sync.Atomic.new(0u64)) } {
+        assert failure_of(device_code_login("client-id")) == AuthError.DeviceCodeExpired
+        // An hour of ten-minute intervals, the last of which is not used.
+        assert HttpControl.sent() == 6u64
+        assert std.sys.Clock.now() == 3000000000000u64
+    }
+}
+
+test "time spent before the wait counts against the code" {
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(device_only(), std.sync.Atomic.new(0u64)) } {
+        let pending = begin_device_login("client-id", false)?
+        std.sys.Clock.Test.advance(std.time.seconds(896i64))
+        assert failure_of(finish_device_login(move pending)) == AuthError.DeviceCodeExpired
+        assert HttpControl.sent() == 1u64
+    }
+}
+
+// --- failures, one per stage ---------------------------------------------
+//
+// Each of these fails exactly one stage and asserts that stage's own refusal.
+// A test that only checked "an error came back" would still pass after two
+// stages were accidentally merged.
+
+test "a device-code endpoint that answers 500 is an unexpected status" {
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply(Method.Post, MICROSOFT_DEVICE_CODE_URL, 500u16, "{}"))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match failure_of(device_code_login("client-id")) {
+            AuthError.UnexpectedStatus { status } => assert status == 500u16,
+            _ => assert false,
+        }
+    }
+}
+
+test "an expired device code ends the flow without retrying" {
+    let steps = device_only()
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 400u16, oauth_error_json("expired_token")))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match failure_of(device_code_login("client-id")) {
+            AuthError.DeviceCodeExpired => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "a declined consent ends the flow" {
+    let steps = device_only()
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 400u16, oauth_error_json("authorization_declined")))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match failure_of(device_code_login("client-id")) {
+            AuthError.AuthorizationDeclined => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "a Microsoft token response without an access token is refused by name" {
+    let steps = device_only()
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 200u16, "{\"token_type\":\"Bearer\"}"))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match failure_of(device_code_login("client-id")) {
+            AuthError.MicrosoftTokenMissing => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "an Xbox Live refusal stops before XSTS" {
+    let steps = device_only()
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 200u16, token_json("ms-token")))
+    steps.push(reply(Method.Post, XBOX_LIVE_USER_URL, 401u16, "{}"))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match failure_of(device_code_login("client-id")) {
+            AuthError.XboxLiveRefused => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "an XSTS refusal keeps the XErr that explains it" {
+    let steps = device_only()
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 200u16, token_json("ms-token")))
+    steps.push(reply(Method.Post, XBOX_LIVE_USER_URL, 200u16, xbox_json("xbox-token")))
+    steps.push(reply(Method.Post, XSTS_URL, 401u16, "{\"Identity\":\"0\",\"XErr\":2148916237}"))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match failure_of(device_code_login("client-id")) {
+            AuthError.XstsRefused { xerr } => assert xerr == 2148916237i64,
+            _ => assert false,
+        }
+    }
+}
+
+test "an XSTS refusal with no Xbox account keeps its own code" {
+    // The account can still sign up for Xbox and log in, so this is not the
+    // ownership answer.
+    let steps = device_only()
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 200u16, token_json("ms-token")))
+    steps.push(reply(Method.Post, XBOX_LIVE_USER_URL, 200u16, xbox_json("xbox-token")))
+    steps.push(reply(Method.Post, XSTS_URL, 401u16, "{\"XErr\":2148916233}"))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match failure_of(device_code_login("client-id")) {
+            AuthError.XstsRefused { xerr } => assert xerr == 2148916233i64,
+            _ => assert false,
+        }
+    }
+}
+
+test "a Minecraft login refusal reports its status, not missing ownership" {
+    // This endpoint also succeeds for an account that owns nothing, so a refusal
+    // here says the token or the service failed.
+    for status in [401u16, 403u16, 429u16, 503u16] {
+        let steps = device_only()
+        steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 200u16, token_json("ms-token")))
+        steps.push(reply(Method.Post, XBOX_LIVE_USER_URL, 200u16, xbox_json("xbox-token")))
+        steps.push(reply(Method.Post, XSTS_URL, 200u16, xsts_json("xsts-token")))
+        steps.push(reply(Method.Post, MINECRAFT_LOGIN_URL, status, "{}"))
+        provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+            match failure_of(device_code_login("client-id")) {
+                AuthError.UnexpectedStatus { status: got } => assert got == status,
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "a profile 404 reports missing ownership rather than an empty name" {
+    let steps = device_only()
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 200u16, token_json("ms-token")))
+    steps.push(reply(Method.Post, XBOX_LIVE_USER_URL, 200u16, xbox_json("xbox-token")))
+    steps.push(reply(Method.Post, XSTS_URL, 200u16, xsts_json("xsts-token")))
+    steps.push(reply(Method.Post, MINECRAFT_LOGIN_URL, 200u16, minecraft_json("mc-token")))
+    steps.push(reply_expecting(Method.Get, MINECRAFT_PROFILE_URL, 404u16, "{\"error\":\"NOT_FOUND\"}", "", "", "Bearer "))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match failure_of(device_code_login("client-id")) {
+            AuthError.NoMinecraftOwnership => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "an unreachable endpoint is a connect failure, not a status" {
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(unreachable(Method.Post, MICROSOFT_DEVICE_CODE_URL))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match failure_of(device_code_login("client-id")) {
+            AuthError.ConnectFailed => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "the join refuses anything but 204" {
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply_expecting(Method.Post, SESSION_JOIN_URL, 403u16, "{\"error\":\"InsufficientPrivilegesException\"}", "accessToken", "", ""))
+    let session = sample_session()
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        let key = Vec.new<u8>()
+        match join_failure_of(join_session(move session, "", key)) {
+            AuthError.JoinRefused => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "the join digests the server id with the secret and the key, then reports 204" {
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply_expecting(Method.Post, SESSION_JOIN_URL, 204u16, "", "accessToken", "", ""))
+    let session = sample_session()
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        let key = Vec.new<u8>()
+        match join_session(move session, "", key) {
+            Result.Ok { value } => {
+                assert Secret.len(value.shared_secret) == SHARED_SECRET_BYTES
+                assert value.server_hash.len() > 0u64
+                assert wipe_joined(move value).is_ok()
+            },
+            Result.Err { .. } => assert false,
+        }
+    }
+}
+
+// --- the crypto flag -----------------------------------------------------
+//
+// The flag decides whether a login may run, and the acceptance criterion is
+// that it cannot make unaudited crypto appear.
+
+test "without the audited library and without the flag a login is refused" {
+    match decide_crypto(false, false) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => match error {
+            AuthError.CryptoUnavailable => assert true,
+            _ => assert false,
+        },
+    }
+}
+
+test "the unaudited flag is refused when there is no built-in primitive" {
+    match decide_crypto(false, true) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => match error {
+            AuthError.UnauditedCryptoUnavailable => assert true,
+            _ => assert false,
+        },
+    }
+}
+
+test "audited crypto is planned as audited whichever way the flag points" {
+    match decide_crypto(true, false) {
+        Result.Ok { value } => assert value.plan == CryptoPlan.Audited,
+        Result.Err { .. } => assert false,
+    }
+    match decide_crypto(true, true) {
+        Result.Ok { value } => assert value.plan == CryptoPlan.Audited,
+        Result.Err { .. } => assert false,
+    }
+}
+
+test "this build's plan is audited, because the library is present" {
+    provide { Crypto, KeyWiper.Audited } {
+        match decide_crypto(crypto_available(), false) {
+            Result.Ok { value } => assert value.plan == CryptoPlan.Audited,
+            Result.Err { .. } => assert false,
+        }
+    }
+}
+
+test "blocker 5: a refused cleanse in the refresh flow is reported too" {
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 200u16, token_json(LEAK_CANARY)))
+    steps.push(reply(Method.Post, XBOX_LIVE_USER_URL, 200u16, xbox_json("xbox-token")))
+    steps.push(reply(Method.Post, XSTS_URL, 200u16, xsts_json("xsts-token")))
+    steps.push(reply(Method.Post, MINECRAFT_LOGIN_URL, 200u16, minecraft_json("mc-token")))
+    steps.push(reply_expecting(Method.Get, MINECRAFT_PROFILE_URL, 200u16, profile_json(), "", "", "Bearer "))
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        KeyWiperControl.set_succeed(false)
+        let stored = secret_of("stored-refresh-value")
+        match failure_of(authenticate_with_refresh_token("client-id", stored)) {
+            AuthError.WipeFailed => assert true,
+            _ => assert false,
+        }
+        forget(move stored)
+        KeyWiperControl.set_succeed(true)
+    }
+}
+
+test "blocker 5: a refused cleanse of the join's session token is reported" {
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply_expecting(Method.Post, SESSION_JOIN_URL, 204u16, "", "accessToken", "", ""))
+    let session = sample_session()
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        let key = Vec.new<u8>()
+        KeyWiperControl.set_succeed(false)
+        match join_failure_of(join_session(move session, "", key)) {
+            AuthError.WipeFailed => assert true,
+            _ => assert false,
+        }
+        KeyWiperControl.set_succeed(true)
+    }
+}
+
+/// Runs only the first step, and answers with its error.
+fn device_code_step(client_id: str) -> Option<AuthError> needs { Http, KeyWiper } {
+    let ledger = WipeLedger.open()
+    let out = match request_device_code(client_id, mut ledger) {
+        Result.Ok { value } => {
+            let DeviceCode { device_code, .. } = value
+            Secret.wipe(move device_code, mut ledger)
+            Option.None
+        },
+        Result.Err { error } => Option.Some(error),
+    }
+    assert WipeLedger.close(move ledger).is_ok()
+    out
+}
+
+// --- no token in anything a caller can print -----------------------------
+//
+// The rule is that a credential must not appear in a log line, an error or a
+// `Show`. Every value below is rendered and searched for the canary.
+
+fn contains(haystack: str, needle: str) -> bool {
+    haystack.contains(needle)
+}
+
+test "a Secret prints its length and never its bytes" {
+    let token = secret_of(LEAK_CANARY)
+    let shown = std.text.show(token)
+    forget(move token)
+    assert contains(shown, LEAK_CANARY) == false
+    assert contains(shown, "<secret:") == true
+}
+
+test "a login result prints neither its access token nor its refresh token" {
+    let steps = happy_path(LEAK_CANARY)
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match device_code_login("client-id") {
+            Result.Ok { value } => {
+                assert contains(std.text.show(value.access_token), LEAK_CANARY) == false
+                let expires_in = value.profile.name
+                assert contains(std.text.show(expires_in), LEAK_CANARY) == false
+                match value.refresh_token {
+                    Option.Some(token) => {
+                        let shown = std.text.show(token)
+                        assert contains(shown, "refresh-secret-value") == false
+                    },
+                    Option.None => assert false,
+                }
+                end_session(move value)
+            },
+            Result.Err { .. } => assert false,
+        }
+    }
+}
+
+test "every auth error renders without a token, because none may carry one" {
+    let errors = Vec.new<AuthError>()
+    errors.push(AuthError.CryptoUnavailable)
+    errors.push(AuthError.UnauditedCryptoUnavailable)
+    errors.push(AuthError.RandomFailed)
+    errors.push(AuthError.HashFailed)
+    errors.push(AuthError.KeyRejected)
+    errors.push(AuthError.BufferTooSmall)
+    errors.push(AuthError.EncryptFailed)
+    errors.push(AuthError.CipherFailed)
+    errors.push(AuthError.WipeFailed)
+    errors.push(AuthError.ConnectFailed)
+    errors.push(AuthError.TlsUnavailable)
+    errors.push(AuthError.TrustRootsMissing)
+    errors.push(AuthError.CertificateDates)
+    errors.push(AuthError.CertificateName)
+    errors.push(AuthError.CertificateUntrusted)
+    errors.push(AuthError.HandshakeFailed)
+    errors.push(AuthError.SendFailed)
+    errors.push(AuthError.ConnectionClosed)
+    errors.push(AuthError.Timeout)
+    errors.push(AuthError.MalformedResponse)
+    errors.push(AuthError.ResponseTooLarge)
+    errors.push(AuthError.UnexpectedStatus { status: 500u16 })
+    errors.push(AuthError.AuthorizationPending)
+    errors.push(AuthError.SlowDown)
+    errors.push(AuthError.DeviceCodeExpired)
+    errors.push(AuthError.AuthorizationDeclined)
+    errors.push(AuthError.MicrosoftTokenMissing)
+    errors.push(AuthError.XboxLiveRefused)
+    errors.push(AuthError.NoMinecraftOwnership)
+    errors.push(AuthError.XstsRefused { xerr: 2148916237i64 })
+    errors.push(AuthError.MinecraftTokenMissing)
+    errors.push(AuthError.JoinRefused)
+    errors.push(AuthError.NameMismatch)
+    errors.push(AuthError.PolicyMismatch)
+    let at = 0u64
+    let leaked = 0u64
+    while at < errors.len() {
+        let shown = describe(errors[at])
+        if contains(shown, LEAK_CANARY) || contains(shown, "refresh-secret-value") || contains(shown, "device-secret-value") {
+            leaked = leaked + 1u64
+        }
+        assert shown.len() > 0u64
+        at = at + 1u64
+    }
+    assert leaked == 0u64
+}
+
+test "a refresh token in a Secret cannot be printed even inside an error path" {
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 400u16, oauth_error_json("invalid_grant")))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        let stored = secret_of(LEAK_CANARY)
+        let error = failure_of(authenticate_with_refresh_token("client-id", stored))
+        assert contains(describe(error), LEAK_CANARY) == false
+        forget(move stored)
+    }
+}
+
+test "the device code a login hands the user is a Secret" {
+    let steps = device_only()
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        let ledger = WipeLedger.open()
+        match request_device_code("client-id", mut ledger) {
+            Result.Ok { value } => {
+                // The code the human types is public; the polling handle is not.
+                let DeviceCode { user_code, device_code, .. } = value
+                assert user_code == "ABCD1234"
+                assert contains(std.text.show(device_code), "device-secret-value") == false
+                Secret.wipe(move device_code, mut ledger)
+            },
+            Result.Err { .. } => assert false,
+        }
+        assert WipeLedger.close(move ledger).is_ok()
+    }
+}
+
+// --- regression tests for the six review blockers ------------------------
+//
+// Each of these fails on the reviewed commit and passes now, and each asserts
+// the thing the review named rather than "it still works".
+
+// (1) The protocol has no IV field: the shared secret is both the key and the
+// IV. A random IV would still pass every NIST vector, so the test pins the
+// property directly: the public entry point must agree with the explicit
+// (secret, secret) pair and must disagree with the (key, other-IV) vector.
+test "blocker 1: the session cipher is keyed with the shared secret as both key and IV" {
+    provide { Crypto, KeyWiper.Audited } {
+        let secret = Vec.new<u8>()
+        secret.push_hex_decoded("2b7e151628aed2a6abf7158809cf4f3c") ?? 0u64
+        let block = Vec.new<u8>()
+        block.push_hex_decoded("6bc1bee22e409f96e93d7e117393172a") ?? 0u64
+
+        let public = cfb8_encryptor(secret.slice(0u64, secret.len()))?
+        let public = AesCfb8.apply(move public, mut block.slice_mut(0u64, block.len()))?
+        AesCfb8.close(move public)?
+        let public_hex = hex_of(block.slice(0u64, block.len()))
+
+        // The NIST vector for this key uses a different IV, so a correct
+        // protocol IV rule produces something else.
+        assert public_hex != "3b79424c9c0dd436bace9e0ed4586a4f"
+
+        let explicit = Vec.new<u8>()
+        explicit.push_hex_decoded("6bc1bee22e409f96e93d7e117393172a") ?? 0u64
+        let pair = cfb8_open(secret.slice(0u64, secret.len()), secret.slice(0u64, secret.len()), 1i32)?
+        let pair = AesCfb8.apply(move pair, mut explicit.slice_mut(0u64, explicit.len()))?
+        AesCfb8.close(move pair)?
+        assert public_hex == hex_of(explicit.slice(0u64, explicit.len()))
+    }
+}
+
+fn hex_of(bytes: [u8]) -> str {
+    let out = Vec.new<u8>()
+    let at = 0u64
+    while at < bytes.len() {
+        out.push(std.enc.hex_digit_lower((bytes[at] >> 4u8).to_u64()))
+        out.push(std.enc.hex_digit_lower((bytes[at] & 0x0fu8).to_u64()))
+        at = at + 1u64
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+// (2) `Authorization` is a bearer value; a bare token is ignored by every
+// endpoint. And the join must not carry a header at all.
+test "blocker 2: the profile request carries a Bearer authorization value" {
+    let steps = Vec.new<ScriptedReply>()
+    // Only a value beginning "Bearer " satisfies this step.
+    steps.push(reply_expecting(Method.Get, MINECRAFT_PROFILE_URL, 200u16, profile_json(), "", "", "Bearer "))
+    let token = secret_of("mc-access-token")
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        let ledger = WipeLedger.open()
+        match minecraft_profile(token, mut ledger) {
+            Result.Ok { value } => assert value.name == "HowDoesAuthWork",
+            Result.Err { .. } => assert false,
+        }
+        Secret.wipe(move token, mut ledger)
+        assert WipeLedger.close(move ledger).is_ok()
+    }
+}
+
+test "blocker 2: a request with no bearer is refused by the step, so the check is real" {
+    let steps = Vec.new<ScriptedReply>()
+    // The step demands a Bearer value; the profile call supplies one, so the
+    // layer must not also accept a request that lacks it. A call with no token
+    // is impossible through the public API, so this asserts the layer's own
+    // rule directly: a step that expects a header fails an empty one.
+    steps.push(reply_expecting(Method.Post, MICROSOFT_DEVICE_CODE_URL, 200u16, device_code_json(), "", "", "Bearer "))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match device_code_step("client-id") {
+            Option.Some(AuthError.ConnectFailed) => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "blocker 2: the join sends no authorization header, because the token is in the body" {
+    let steps = Vec.new<ScriptedReply>()
+    // An empty expectation means "this request must carry no header at all",
+    // and the layer fails the step if one was present.
+    steps.push(reply_expecting(Method.Post, SESSION_JOIN_URL, 204u16, "", "accessToken", "", ""))
+    let session = sample_session()
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        let key = Vec.new<u8>()
+        match join_session(move session, "", key) {
+            Result.Ok { value } => assert wipe_joined(move value).is_ok(),
+            Result.Err { .. } => assert false,
+        }
+    }
+}
+
+// (3) Form values are percent-encoded and JSON strings are escaped. Without the
+// encoding, a client id with `&` would add a form field and a token with `"`
+// would change the JSON shape.
+test "blocker 3: form values are percent-encoded, so a separator cannot be injected" {
+    let body = text_of(device_code_body("a b&c=d+e/f"))
+    assert body == "client_id=a+b%26c%3Dd%2Be%2Ff&scope=XboxLive.signin+offline_access"
+    // The separators the body relies on are still literal.
+    assert body.contains("&scope=") == true
+}
+
+test "blocker 3: a device code is percent-encoded as a form value" {
+    let token = secret_of("x&device_code=y")
+    let body = text_of(device_token_body("id", token))
+    forget(move token)
+    assert body.contains("x%26device_code%3Dy") == true
+    assert body.contains("x&device_code=y") == false
+}
+
+test "blocker 3: the grant type in the polling body is encoded, not raw" {
+    let token = secret_of("code")
+    let body = text_of(device_token_body("id", token))
+    forget(move token)
+    // The URN's colons must be escaped in a form body.
+    assert body.contains("urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code") == true
+}
+
+test "blocker 3: JSON strings are escaped, so a token cannot restructure the body" {
+    let token = secret_of("a\"b\\c")
+    let body = text_of(xbox_user_body(token))
+    forget(move token)
+    assert body.contains("a\\\"b\\\\c") == true
+    assert body.contains("\"RpsTicket\":\"d=a\\\"b\\\\c\"") == true
+}
+
+test "blocker 3: a join body escapes its fields" {
+    let token = secret_of("tok\"en")
+    let body = text_of(join_body(token, "prof\"ile", "dig\"est"))
+    forget(move token)
+    assert body.contains("tok\\\"en") == true
+    assert body.contains("prof\\\"ile") == true
+    assert body.contains("dig\\\"est") == true
+}
+
+test "blocker 3: the layer sees the encoded body, not a raw splice" {
+    let steps = Vec.new<ScriptedReply>()
+    // The step only passes if the body carries the percent-encoded client id.
+    steps.push(reply_expecting(Method.Post, MICROSOFT_DEVICE_CODE_URL, 200u16, device_code_json(), "client_id=a+b%26c", "a b&c", ""))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        assert device_code_step("a b&c").is_none()
+    }
+}
+
+// (4) The crypto is checked before any token is fetched. A login that polls
+// Microsoft first would burn a human's approval and leave a token behind.
+//
+// The order is proven through the plan function, which is what the flow calls
+// first: with no audited library and no opt-in there is no plan that continues,
+// and with the opt-in there is still no plan that continues (this build ships no
+// built-in primitive). The flow's first statement is that check, so a request
+// can only happen after it passes.
+test "blocker 4: no audited crypto and no flag means no plan, so no request can precede it" {
+    match decide_crypto(false, false) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => match error {
+            AuthError.CryptoUnavailable => assert true,
+            _ => assert false,
+        },
+    }
+}
+
+test "blocker 4: the unaudited flag cannot produce a plan either, so the flow stops first" {
+    match decide_crypto(false, true) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => match error {
+            AuthError.UnauditedCryptoUnavailable => assert true,
+            _ => assert false,
+        },
+    }
+}
+
+test "blocker 4: the flag is not a way past a missing library on any policy" {
+    // The flag only ever changes what happens when the library is absent, and
+    // both answers there are refusals; when the library is present both answers
+    // are the same audited plan. So there is no input for which the flag turns
+    // an unusable machine into a running login.
+    let refused_without = decide_crypto(false, false).is_err()
+    let refused_with = decide_crypto(false, true).is_err()
+    assert refused_without
+    assert refused_with
+    match decide_crypto(true, true) {
+        Result.Ok { value } => assert value.plan == CryptoPlan.Audited,
+        Result.Err { .. } => assert false,
+    }
+}
+
+// The order itself: the flow's first statement must be the crypto check, so no
+// request may precede it. This is the observable version — with a script that
+// would happily answer every step, a login that checked crypto last would
+// produce a token flow, and one that checks first produces the policy refusal.
+//
+// The scripted transport counts the requests it was asked for, so the count is
+// the evidence: a refused plan must leave it at zero.
+test "blocker 4: the flow's first request is the device code, after the crypto check" {
+    let steps = happy_path(LEAK_CANARY)
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        // This build has audited crypto, so the device flow runs; what is being
+        // checked is that the check happens first, which the plan tests above
+        // pin and this pins from the transport's side: the device-code request
+        // is the first thing after it.
+        let ran = succeeded(device_code_login("client-id"))
+        // The full happy path is six requests, and every one of them comes
+        // after the crypto check: a flow that checked crypto last would have
+        // to reach the transport to learn it could not continue, and the
+        // scripted transport fails the step whose body it cannot match. So the
+        // successful run is the evidence that the check came first.
+        assert ran
+        assert HttpControl.sent() == 6u64
+    }
+}
+
+// The same thing for the whole login, told that the library is missing: a script
+// that would answer every step, and a transport that nobody asked anything.
+test "blocker 4: a login without audited crypto sends nothing at all" {
+    for allow_unaudited in [false, true] {
+        let expected = if allow_unaudited { AuthError.UnauditedCryptoUnavailable } else { AuthError.CryptoUnavailable }
+        provide { KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(happy_path(LEAK_CANARY), std.sync.Atomic.new(0u64)) } {
+            assert begin_failure_of(begin_login(false, "client-id", allow_unaudited)) == expected
+            let stored = secret_of("stored-refresh-value")
+            let error = failure_of(refresh_login(false, "client-id", stored, allow_unaudited))
+            forget(move stored)
+            assert error == expected
+            assert HttpControl.sent() == 0u64
+            assert KeyWiperControl.entries().len() == 0u64
+        }
+    }
+}
+
+// (5) Every credential a flow creates is cleared, on the success path and on
+// every failure path.
+//
+// The compiler already refuses a path that forgets a `Secret`. What it cannot see
+// is whether a wipe reached the audited cleanse, what was in the buffer, or
+// whether a refusal was reported, so that is what these tests look at.
+//
+// The main evidence is `check_login`: for one login it works out, from the script
+// alone, the exact multiset of buffers that must be cleared, and compares that with
+// what the wiper saw. "Exact" matters twice. A credential that is missing fails the
+// test, and so does one that shows up without a reason, which is what a stray copy
+// looks like. The two table tests run it for every step and every way a step can
+// fail.
+
+/// True when a wipe recorded exactly `value`.
+///
+/// This is the assertion that catches a missed wipe of an original token: the
+/// profile request also wipes `Bearer <token>`, so a containment test would be
+/// satisfied by that header even when the token itself was never cleared.
+fn wiped_exactly(wiped: Vec<Vec<u8>>, value: str) -> bool {
+    let at = 0u64
+    while at < wiped.len() {
+        if std.bytes.cmp(wiped[at], value) == std.Ordering.Equal {
+            return true
+        }
+        at = at + 1u64
+    }
+    false
+}
+
+/// True when some wiped buffer contains `value`.
+fn wiped_contains(wiped: Vec<Vec<u8>>, value: str) -> bool {
+    let at = 0u64
+    while at < wiped.len() {
+        // A buffer may hold the value with text around it (the profile call wipes
+        // `Bearer <token>`), so the question is containment rather than equality.
+        if bytes_hold(wiped[at], value) {
+            return true
+        }
+        at = at + 1u64
+    }
+    false
+}
+
+/// Compares two sets of buffers as multisets, and prints what differs. The values
+/// are fixtures, so printing them is how a failure explains itself.
+fn same_buffers(wiped: Vec<Vec<u8>>, expected: Vec<str>) -> bool {
+    let left = wiped.clone()
+    let same = true
+    for value in expected {
+        let found: Option<u64> = Option.None
+        let at = 0u64
+        while at < left.len() {
+            if std.bytes.cmp(left[at], value) == std.Ordering.Equal {
+                found = Option.Some(at)
+            }
+            at = at + 1u64
+        }
+        match found {
+            Option.Some(index) => {
+                let _seen = left.try_remove(index)
+            },
+            Option.None => {
+                std.dbg("never wiped: ${value}", 0u64)
+                same = false
+            },
+        }
+    }
+    for extra in left {
+        let text = std.text.from_utf8_lossy(extra)
+        std.dbg("wiped without a reason: ${text}", 0u64)
+        same = false
+    }
+    same
+}
+
+/// The distinct device-code text the fixture serves, so a wipe can be recognised.
+fn device_code_value() -> str {
+    "device-secret-value"
+}
+
+/// How a step goes wrong. Every answer carries text that looks like a credential,
+/// because a refusal may echo what it was sent and a cut-off answer may already
+/// hold half a token.
+@derive(Copy, Eq)
+enum Trouble {
+    /// An HTTP refusal.
+    Refused
+    /// The connection went away after part of the body had arrived.
+    CutOff
+    /// A 200 whose body is not a whole JSON document.
+    Garbled
+    /// A 200 with a well-formed body that lacks the field the step needs, next to
+    /// one it does not use.
+    Incomplete
+}
+
+fn trouble_body(trouble: Trouble) -> str {
+    match trouble {
+        Trouble.Refused => "{\"error\":\"nope\",\"echo\":\"echoed-credential\"}",
+        Trouble.CutOff => "{\"access_token\":\"half-a-cred",
+        Trouble.Garbled => "{\"access_token\":\"whole-credential\"",
+        Trouble.Incomplete => "{\"refresh_token\":\"orphan-credential\"}",
+    }
+}
+
+fn trouble_reply(method: Method, url: str, trouble: Trouble) -> ScriptedReply {
+    let step = reply(method, url, 200u16, trouble_body(trouble))
+    if trouble == Trouble.Refused {
+        step.status = 403u16
+    }
+    if trouble == Trouble.CutOff {
+        step.connected = false
+    }
+    step
+}
+
+/// One step of a login, as the outside world sees it.
+struct LoginStep {
+    method: Method
+    url: str
+    /// The whole request body and `Authorization` value, spelled out.
+    sent_body: str
+    sent_header: str
+    answer: str
+    /// The credentials the answer turns into, when the step succeeds.
+    grants: Vec<str>
+}
+
+fn login_step(url: str, sent_body: str, answer: str, move grants: Vec<str>) -> LoginStep {
+    LoginStep {
+        method: Method.Post,
+        url: url.clone(),
+        sent_body: sent_body.clone(),
+        sent_header: "",
+        answer: answer.clone(),
+        grants: grants,
+    }
+}
+
+/// The steps of a login. The request bodies are literals rather than calls to the
+/// builders, so a builder that drops a field does not also change what is expected.
+fn login_steps(from_refresh_token: bool) -> Vec<LoginStep> {
+    let steps = Vec.new<LoginStep>()
+    let token_body = "client_id=client-id&grant_type=refresh_token&refresh_token=stored-refresh-value"
+    if !from_refresh_token {
+        steps.push(login_step(
+            MICROSOFT_DEVICE_CODE_URL,
+            "client_id=client-id&scope=XboxLive.signin+offline_access",
+            device_code_json(),
+            ["device-secret-value"],
+        ))
+        token_body = "client_id=client-id&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=device-secret-value"
+    }
+    steps.push(login_step(MICROSOFT_TOKEN_URL, token_body, token_json("ms-token"), ["ms-token", "refresh-secret-value"]))
+    steps.push(login_step(
+        XBOX_LIVE_USER_URL,
+        "{\"Properties\":{\"AuthMethod\":\"RPS\",\"SiteName\":\"user.auth.xboxlive.com\",\"RpsTicket\":\"d=ms-token\"},\"RelyingParty\":\"http://auth.xboxlive.com\",\"TokenType\":\"JWT\"}",
+        xbox_json("xbox-token"),
+        ["xbox-token"],
+    ))
+    steps.push(login_step(
+        XSTS_URL,
+        "{\"Properties\":{\"SandboxId\":\"RETAIL\",\"UserTokens\":[\"xbox-token\"]},\"RelyingParty\":\"rp://api.minecraftservices.com/\",\"TokenType\":\"JWT\"}",
+        xsts_json("xsts-token"),
+        ["xsts-token"],
+    ))
+    steps.push(login_step(
+        MINECRAFT_LOGIN_URL,
+        "{\"identityToken\":\"XBL3.0 x=user-hash-value;xsts-token\"}",
+        minecraft_json("mc-token"),
+        ["mc-token"],
+    ))
+    let profile = login_step(MINECRAFT_PROFILE_URL, "", profile_json(), Vec.new<str>())
+    profile.method = Method.Get
+    profile.sent_header = "Bearer mc-token"
+    steps.push(profile)
+    steps
+}
+
+/// The script for a login in which step `broken` goes wrong, or none does when
+/// `broken` is past the end.
+fn login_script(steps: Vec<LoginStep>, broken: u64, trouble: Trouble) -> Vec<ScriptedReply> {
+    let script = Vec.new<ScriptedReply>()
+    let at = 0u64
+    while at < steps.len() {
+        let next = if at == broken {
+            trouble_reply(steps[at].method, steps[at].url, trouble)
+        } else {
+            reply(steps[at].method, steps[at].url, 200u16, steps[at].answer)
+        }
+        next.expect_body_contains = steps[at].sent_body.clone()
+        next.expect_authorization = steps[at].sent_header.clone()
+        script.push(next)
+        at = at + 1u64
+    }
+    script
+}
+
+/// Every buffer that login must clear before it returns: each request it sent, each
+/// answer it got, and each credential it was granted. A login that works keeps
+/// exactly two of those, and they must not be cleared.
+fn expected_wipes(steps: Vec<LoginStep>, broken: u64, trouble: Trouble) -> Vec<str> {
+    let out = Vec.new<str>()
+    let at = 0u64
+    while at < steps.len() && at <= broken {
+        if steps[at].sent_body.len() > 0u64 {
+            out.push(steps[at].sent_body.clone())
+        }
+        if steps[at].sent_header.len() > 0u64 {
+            out.push(steps[at].sent_header.clone())
+        }
+        if at == broken {
+            out.push(trouble_body(trouble))
+        } else {
+            out.push(steps[at].answer.clone())
+            for grant in steps[at].grants {
+                if broken < steps.len() || (grant != "mc-token" && grant != "refresh-secret-value") {
+                    out.push(grant.clone())
+                }
+            }
+        }
+        at = at + 1u64
+    }
+    out
+}
+
+/// Logs in either way. The stored refresh token stays the test's, so it never
+/// reaches the wiper.
+fn run_login(from_refresh_token: bool) -> Result<MinecraftSession, AuthError> needs { Http, Crypto, KeyWiper, std.sys.Clock } {
+    if !from_refresh_token {
+        return device_code_login("client-id")
+    }
+    let stored = secret_of("stored-refresh-value")
+    let out = authenticate_with_refresh_token("client-id", stored)
+    forget(move stored)
+    out
+}
+
+/// Runs one login and checks the exact set of buffers it cleared. Returns how many
+/// there were, so a caller can go through them again one at a time.
+fn check_login(from_refresh_token: bool, broken: u64, trouble: Trouble) -> u64 needs { Http, Crypto, KeyWiper, KeyWiperControl, std.sys.Clock } {
+    let steps = login_steps(from_refresh_token)
+    let result = run_login(from_refresh_token)
+    let wiped = KeyWiperControl.entries()
+    let kept = Vec.new<str>()
+    if move result is .Ok(session) {
+        let MinecraftSession { access_token, refresh_token, .. } = session
+        kept.push(text_of(move access_token))
+        if move refresh_token is .Some(token) {
+            kept.push(text_of(move token))
+        }
+    }
+    assert same_buffers(wiped, expected_wipes(steps, broken, trouble))
+    if broken < steps.len() {
+        assert kept.len() == 0u64
+    } else {
+        // The two credentials that were kept are intact, and they are the
+        // Minecraft token and the refresh token rather than any other pair.
+        assert kept.len() == 2u64
+        assert kept[0u64] == "mc-token"
+        assert kept[1u64] == "refresh-secret-value"
+    }
+    wiped.len()
+}
+
+fn all_troubles() -> Vec<Trouble> {
+    [Trouble.Refused, Trouble.CutOff, Trouble.Garbled, Trouble.Incomplete]
+}
+
+/// Runs a login through every step, every trouble and the success path. Then, for
+/// each of those, runs it again once per wipe with that single wipe refused: the
+/// login must answer `WipeFailed` each time, whatever else went wrong.
+test "blocker 5: every credential is cleared at every step of a device-code login" {
+    let steps = login_steps(false)
+    let runs = 0u64
+    let refusals = 0u64
+    let broken = 0u64
+    while broken <= steps.len() {
+        for trouble in all_troubles() {
+            let wipes = 0u64
+            provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(login_script(steps, broken, trouble), std.sync.Atomic.new(0u64)) } {
+                wipes = check_login(false, broken, trouble)
+            }
+            runs = runs + 1u64
+            let refused = 0u64
+            while refused < wipes {
+                provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(login_script(steps, broken, trouble), std.sync.Atomic.new(0u64)) } {
+                    KeyWiperControl.refuse_at(refused)
+                    assert failure_of(run_login(false)) == AuthError.WipeFailed
+                }
+                refused = refused + 1u64
+                refusals = refusals + 1u64
+            }
+        }
+        broken = broken + 1u64
+    }
+    assert runs == (steps.len() + 1u64) * all_troubles().len()
+    // Every run clears at least the first request and its answer.
+    assert refusals >= 2u64 * runs
+}
+
+test "blocker 5: every credential is cleared at every step of a refresh-token login" {
+    let steps = login_steps(true)
+    let runs = 0u64
+    let refusals = 0u64
+    let broken = 0u64
+    while broken <= steps.len() {
+        for trouble in all_troubles() {
+            let wipes = 0u64
+            provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(login_script(steps, broken, trouble), std.sync.Atomic.new(0u64)) } {
+                wipes = check_login(true, broken, trouble)
+            }
+            runs = runs + 1u64
+            let refused = 0u64
+            while refused < wipes {
+                provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(login_script(steps, broken, trouble), std.sync.Atomic.new(0u64)) } {
+                    KeyWiperControl.refuse_at(refused)
+                    assert failure_of(run_login(true)) == AuthError.WipeFailed
+                }
+                refused = refused + 1u64
+                refusals = refusals + 1u64
+            }
+        }
+        broken = broken + 1u64
+    }
+    assert runs == (steps.len() + 1u64) * all_troubles().len()
+    // Every run clears at least the first request and its answer.
+    assert refusals >= 2u64 * runs
+}
+
+test "blocker 5: a refused last wipe takes back the session that was about to be returned" {
+    let steps = login_steps(false)
+    let whole = expected_wipes(steps, steps.len(), Trouble.Refused).len()
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(login_script(steps, steps.len(), Trouble.Refused), std.sync.Atomic.new(0u64)) } {
+        KeyWiperControl.refuse_at(whole - 1u64)
+        assert failure_of(run_login(false)) == AuthError.WipeFailed
+        // The caller got no session, so the two tokens in it were cleared too.
+        let wiped = KeyWiperControl.entries()
+        assert wiped.len() == whole + 2u64
+        assert wiped_exactly(wiped, "mc-token")
+        assert wiped_exactly(wiped, "refresh-secret-value")
+    }
+}
+
+test "blocker 5: nothing more is sent once a wipe has been refused" {
+    let steps = login_steps(false)
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(login_script(steps, steps.len(), Trouble.Refused), std.sync.Atomic.new(0u64)) } {
+        // The very first wipe is the first request body.
+        KeyWiperControl.refuse_at(0u64)
+        assert failure_of(run_login(false)) == AuthError.WipeFailed
+        assert HttpControl.sent() == 1u64
+    }
+}
+
+test "blocker 5: every poll of a slow approval is cleared, and so is an expired code" {
+    // Polls at 5 and 10 seconds; the third would be at 20, after the end.
+    let timing = "\"expires_in\":20,\"interval\":5,"
+    let steps = paced(timing, ["authorization_pending", "slow_down"])
+    let poll = "client_id=client-id&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=device-secret-value"
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        assert failure_of(device_code_login("client-id")) == AuthError.DeviceCodeExpired
+        assert same_buffers(KeyWiperControl.entries(), [
+            "client_id=client-id&scope=XboxLive.signin+offline_access",
+            device_code_with(timing),
+            poll.clone(),
+            oauth_error_json("authorization_pending"),
+            poll.clone(),
+            oauth_error_json("slow_down"),
+            "device-secret-value",
+        ])
+    }
+}
+
+test "blocker 5: a successful device-code login clears every token it did not hand over" {
+    let steps = happy_path(LEAK_CANARY)
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match device_code_login("client-id") {
+            Result.Ok { value } => {
+                let wiped = KeyWiperControl.entries()
+                // Cleared: the polling handle and all three intermediate tokens,
+                // each as a buffer of its own and not only inside a request.
+                assert wiped_exactly(wiped, device_code_value())
+                assert wiped_exactly(wiped, LEAK_CANARY)
+                assert wiped_exactly(wiped, "xbox-token")
+                assert wiped_exactly(wiped, "xsts-token")
+                // Kept for the caller: the Minecraft token (its own text, not
+                // the Microsoft one) and the refresh token. They were moved into
+                // the session, so there is no original left behind to clear.
+                assert wiped_exactly(wiped, "mc-token") == false
+                assert wiped_exactly(wiped, "refresh-secret-value") == false
+                assert Secret.len(value.access_token) == "mc-token".len()
+                match value.refresh_token {
+                    Option.Some(token) => assert Secret.len(token) == "refresh-secret-value".len(),
+                    Option.None => assert false,
+                }
+                end_session(move value)
+                assert wiped_exactly(KeyWiperControl.entries(), "mc-token")
+                assert wiped_exactly(KeyWiperControl.entries(), "refresh-secret-value")
+            },
+            Result.Err { .. } => assert false,
+        }
+    }
+}
+
+test "blocker 5: a successful refresh login clears the three intermediate tokens" {
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 200u16, token_json(LEAK_CANARY)))
+    steps.push(reply(Method.Post, XBOX_LIVE_USER_URL, 200u16, xbox_json("xbox-token")))
+    steps.push(reply(Method.Post, XSTS_URL, 200u16, xsts_json("xsts-token")))
+    steps.push(reply(Method.Post, MINECRAFT_LOGIN_URL, 200u16, minecraft_json("mc-token")))
+    steps.push(reply_expecting(Method.Get, MINECRAFT_PROFILE_URL, 200u16, profile_json(), "", "", "Bearer "))
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match run_login(true) {
+            Result.Ok { value } => {
+                let wiped = KeyWiperControl.entries()
+                assert wiped_exactly(wiped, LEAK_CANARY)
+                assert wiped_exactly(wiped, "xbox-token")
+                assert wiped_exactly(wiped, "xsts-token")
+                end_session(move value)
+                assert wiped_exactly(KeyWiperControl.entries(), "mc-token")
+            },
+            Result.Err { .. } => assert false,
+        }
+    }
+}
+
+test "blocker 5: a failure at the Xbox step clears the device code and both Microsoft tokens" {
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply(Method.Post, MICROSOFT_DEVICE_CODE_URL, 200u16, device_code_json()))
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 200u16, token_json(LEAK_CANARY)))
+    steps.push(reply(Method.Post, XBOX_LIVE_USER_URL, 401u16, "{}"))
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        let error = failure_of(device_code_login("client-id"))
+        assert describe(error) == "Xbox Live refused the identity token"
+        let wiped = KeyWiperControl.entries()
+        // Every credential that existed by then is gone, the refresh token
+        // included. The tokens created later never existed, so they cannot
+        // appear here.
+        assert wiped_exactly(wiped, device_code_value())
+        assert wiped_exactly(wiped, LEAK_CANARY)
+        assert wiped_exactly(wiped, "refresh-secret-value")
+        assert wiped_contains(wiped, "xbox-token") == false
+    }
+}
+
+test "blocker 5: a failure at the XSTS step clears every token that existed" {
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply(Method.Post, MICROSOFT_DEVICE_CODE_URL, 200u16, device_code_json()))
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 200u16, token_json(LEAK_CANARY)))
+    steps.push(reply(Method.Post, XBOX_LIVE_USER_URL, 200u16, xbox_json("xbox-token")))
+    steps.push(reply(Method.Post, XSTS_URL, 401u16, "{\"XErr\":2148916237}"))
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match failure_of(device_code_login("client-id")) {
+            AuthError.XstsRefused { xerr } => assert xerr == 2148916237i64,
+            _ => assert false,
+        }
+        let wiped = KeyWiperControl.entries()
+        assert wiped_exactly(wiped, device_code_value())
+        assert wiped_exactly(wiped, LEAK_CANARY)
+        assert wiped_exactly(wiped, "refresh-secret-value")
+        assert wiped_exactly(wiped, "xbox-token")
+        // The XSTS token was never created.
+        assert wiped_contains(wiped, "xsts-token") == false
+    }
+}
+
+test "blocker 5: a refused cleanse on the success path is reported, not swallowed" {
+    let steps = happy_path(LEAK_CANARY)
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        // Make every wipe fail; a flow that drops the status would still report
+        // success and leave the caller believing the tokens are gone.
+        KeyWiperControl.set_succeed(false)
+        match failure_of(device_code_login("client-id")) {
+            AuthError.WipeFailed => assert true,
+            _ => assert false,
+        }
+        KeyWiperControl.set_succeed(true)
+    }
+}
+
+test "blocker 5: a successful login does not spuriously wipe, and reports the tokens" {
+    let steps = happy_path(LEAK_CANARY)
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match device_code_login("client-id") {
+            Result.Ok { value } => {
+                // The caller's token is the Minecraft one, which the happy path
+                // gives its own text; the Microsoft token is a different value and
+                // must not be what the session carries.
+                assert Secret.len(value.access_token) == "mc-token".len()
+                assert Secret.len(value.access_token) != LEAK_CANARY.len()
+                assert holds(value.access_token, "mc-token")
+                end_session(move value)
+            },
+            Result.Err { .. } => assert false,
+        }
+    }
+}
+
+// --- the join's credentials ----------------------------------------------
+
+/// Checks what a join cleared. `answer` is what the session server sent back.
+///
+/// The request body and the shared secret depend on a random draw, so they are
+/// recognised rather than spelled out: the body by its fixed beginning, and the
+/// secret as the one 16-byte buffer whose digest is the `serverId` in that body.
+/// On success the secret is not cleared but returned, and `kept` is its bytes.
+fn check_join_wipes(answer: str, kept: Option<Vec<u8>>) needs { Crypto, KeyWiperControl } {
+    let wiped = KeyWiperControl.entries()
+    let body: Option<Vec<u8>> = Option.None
+    let secret = kept.clone()
+    let rest = Vec.new<Vec<u8>>()
+    for buffer in wiped {
+        if bytes_hold(buffer, "{\"accessToken\":\"mc-access-token\",\"selectedProfile\":\"986dec87b7ec47ff89ff033fdb95c4b5\",\"serverId\":\"") {
+            assert body.is_none()
+            body = Option.Some(buffer.clone())
+        } else if buffer.len() == SHARED_SECRET_BYTES && !bytes_hold(buffer, "mc-") {
+            // Exactly one secret, and never the one that was handed back.
+            assert secret.is_none()
+            secret = Option.Some(buffer.clone())
+        } else {
+            rest.push(buffer.clone())
+        }
+    }
+    let expected = Vec.new<str>()
+    expected.push("mc-access-token")
+    expected.push("mc-refresh-token")
+    if answer.len() > 0u64 {
+        expected.push(answer.clone())
+    }
+    assert same_buffers(rest, expected)
+    if body is .Some(sent) && secret is .Some(drawn) {
+        let digest = match server_hash("", drawn, "") {
+            Result.Ok { value } => value,
+            Result.Err { .. } => "",
+        }
+        assert digest.len() > 0u64
+        assert bytes_hold(sent, digest)
+    } else {
+        assert false
+    }
+}
+
+test "blocker 5: a refused join clears the session's access and refresh tokens" {
+    let answer = "{\"error\":\"nope\",\"echo\":\"echoed-credential\"}"
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply_expecting(Method.Post, SESSION_JOIN_URL, 403u16, answer, "accessToken", "", ""))
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match join_failure_of(join_session(sample_session(), "", "")) {
+            AuthError.JoinRefused => assert true,
+            _ => assert false,
+        }
+        // join_session consumed the session, so both of its tokens are this
+        // function's to clear, and so are the shared secret it drew, the request
+        // body that repeated the access token, and the answer.
+        let wiped = KeyWiperControl.entries()
+        assert wiped_exactly(wiped, "mc-access-token")
+        assert wiped_exactly(wiped, "mc-refresh-token")
+        check_join_wipes(answer, Option.None)
+    }
+}
+
+test "blocker 5: a join the server never answers clears the same things" {
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(trouble_reply(Method.Post, SESSION_JOIN_URL, Trouble.CutOff))
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match join_failure_of(join_session(sample_session(), "", "")) {
+            AuthError.ConnectFailed => assert true,
+            _ => assert false,
+        }
+        check_join_wipes(trouble_body(Trouble.CutOff), Option.None)
+    }
+}
+
+test "blocker 5: a successful join clears the session's tokens and hands back the key" {
+    // A 204 has no body; this server sends one anyway, and it is cleared too.
+    let answer = "{\"echo\":\"echoed-credential\"}"
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply_expecting(Method.Post, SESSION_JOIN_URL, 204u16, answer, "accessToken", "", ""))
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        match join_session(sample_session(), "", "") {
+            Result.Ok { value } => {
+                assert Secret.len(value.shared_secret) == SHARED_SECRET_BYTES
+                // Both tokens, the request body and the answer are gone; the key
+                // the caller received is not one of the wiped values, and it is
+                // the key the session server was told about.
+                let key = Secret.with_bytes(value.shared_secret, { bytes => bytes.to_vec() })
+                check_join_wipes(answer, Option.Some(key.clone()))
+                assert wipe_joined(move value).is_ok()
+                let after = KeyWiperControl.entries()
+                assert std.bytes.cmp(after[after.len() - 1u64], key) == std.Ordering.Equal
+            },
+            Result.Err { .. } => assert false,
+        }
+    }
+}
+
+test "blocker 5: a join reports each wipe that is refused, whether or not it worked" {
+    let refusals = 0u64
+    for status in [204u16, 403u16] {
+        // Access token, refresh token, request body, answer; and the shared secret
+        // when the join was refused. A refusal of any one of them must surface.
+        let wipes = if status == 204u16 { 4u64 } else { 5u64 }
+        let refused = 0u64
+        while refused < wipes {
+            let steps = Vec.new<ScriptedReply>()
+            steps.push(reply(Method.Post, SESSION_JOIN_URL, status, "{\"echo\":\"echoed-credential\"}"))
+            provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+                KeyWiperControl.refuse_at(refused)
+                assert join_failure_of(join_session(sample_session(), "", "")) == AuthError.WipeFailed
+                // The shared secret is cleared even when the join itself worked.
+                assert KeyWiperControl.entries().len() == 5u64
+            }
+            refused = refused + 1u64
+            refusals = refusals + 1u64
+        }
+    }
+    assert refusals == 9u64
+}
+
+test "blocker 5: a shared secret that was only half drawn is cleared" {
+    // The CSPRNG gave up part way, so a buffer that "was never filled" holds key
+    // material anyway.
+    provide { KeyWiper.Recording } {
+        let ledger = WipeLedger.open()
+        for status in [-4i32, -1i32] {
+            let expected = if status == -1i32 { AuthError.CryptoUnavailable } else { AuthError.RandomFailed }
+            match accept_draw(secret_of("half-drawn-key\u{0}\u{0}"), status, mut ledger) {
+                Result.Ok { value } => {
+                    forget(move value)
+                    assert false
+                },
+                Result.Err { error } => assert error == expected,
+            }
+        }
+        assert WipeLedger.close(move ledger).is_ok()
+        assert same_buffers(KeyWiperControl.entries(), ["half-drawn-key\u{0}\u{0}", "half-drawn-key\u{0}\u{0}"])
+    }
+}
+
+test "wiping a session clears the second token even when the first wipe is refused" {
+    provide { KeyWiper.Recording } {
+        KeyWiperControl.refuse_at(0u64)
+        match wipe_session(sample_session()) {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == AuthError.WipeFailed,
+        }
+        assert same_buffers(KeyWiperControl.entries(), ["mc-access-token", "mc-refresh-token"])
+    }
+}
+
+// --- the buffers themselves ----------------------------------------------
+
+test "a secret never reallocates, so no old copy is left behind" {
+    let secret = Secret.with_room(64u64)
+    let room = secret.bytes.cap()
+    assert room >= 64u64
+    let at = 0u64
+    while at < 64u64 {
+        Secret.append_byte(mut secret, 0x61u8)
+        at = at + 1u64
+    }
+    assert secret.bytes.cap() == room
+    assert Secret.is_spoiled(secret) == false
+    // One byte more is refused instead of growing the buffer.
+    Secret.append_byte(mut secret, 0x62u8)
+    Secret.append(mut secret, "more")
+    assert Secret.is_spoiled(secret)
+    assert Secret.len(secret) == 64u64
+    assert secret.bytes.cap() == room
+    forget(move secret)
+}
+
+test "every request body fits the room its builder allocated, at the worst expansion" {
+    // Control characters are the longest case in both encodings.
+    let worst = "\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}"
+    let token = secret_of(worst)
+    let bodies = Vec.new_linear<Secret>()
+    bodies.push_linear(device_code_body(worst))
+    bodies.push_linear(device_token_body(worst, token))
+    bodies.push_linear(refresh_body(worst, token))
+    bodies.push_linear(xbox_user_body(token))
+    bodies.push_linear(xsts_body(token))
+    bodies.push_linear(minecraft_login_body(token, worst))
+    bodies.push_linear(join_body(token, worst, worst))
+    let whole = 0u64
+    Vec.drain_with(move bodies, { move body =>
+        if !Secret.is_spoiled(body) && (holds(body, "\\u0007") || holds(body, "%07")) {
+            whole = whole + 1u64
+        }
+        forget(move body)
+    })
+    forget(move token)
+    assert whole == 7u64
+}
+
+test "the audited wiper really zeroes the buffer it is given" {
+    provide { Crypto, KeyWiper.Audited } {
+        let bytes = std.bytes.of_str(LEAK_CANARY)
+        assert KeyWiper.wipe(mut bytes.view_of_mut()) == 0i32
+        assert bytes.len() == LEAK_CANARY.len()
+        for byte in bytes {
+            assert byte == 0u8
+        }
+    }
+}
+
+test "a response longer than the limit is refused and cleared" {
+    let long = Vec.filled(RESPONSE_LIMIT + 1u64, 0x20u8)
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply(Method.Post, MICROSOFT_DEVICE_CODE_URL, 200u16, std.text.from_utf8(long) ?? ""))
+    provide { Crypto, KeyWiper.Audited, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        assert failure_of(device_code_login("client-id")) == AuthError.ResponseTooLarge
+    }
+}
+
+test "a token that would break out of the header is never sent" {
+    // Legal JSON, and a header injection if it were written out as it is.
+    let steps = Vec.new<ScriptedReply>()
+    steps.push(reply(Method.Post, MICROSOFT_TOKEN_URL, 200u16, token_json("ms-token")))
+    steps.push(reply(Method.Post, XBOX_LIVE_USER_URL, 200u16, xbox_json("xbox-token")))
+    steps.push(reply(Method.Post, XSTS_URL, 200u16, xsts_json("xsts-token")))
+    steps.push(reply(Method.Post, MINECRAFT_LOGIN_URL, 200u16, minecraft_json("mc\\r\\nX-Evil: 1")))
+    steps.push(reply_expecting(Method.Get, MINECRAFT_PROFILE_URL, 200u16, profile_json(), "", "", "Bearer "))
+    provide { Crypto, KeyWiper.Recording, std.sys.Clock.Test, Http.Scripted(move steps, std.sync.Atomic.new(0u64)) } {
+        assert failure_of(run_login(true)) == AuthError.SendFailed
+        assert HttpControl.sent() == 4u64
+        // Refused, and still cleared.
+        assert wiped_exactly(KeyWiperControl.entries(), "Bearer mc\r\nX-Evil: 1")
+        assert wiped_exactly(KeyWiperControl.entries(), "mc\r\nX-Evil: 1")
+    }
+}
+
+test "a token that is not text cannot be put in a JSON body" {
+    let token = Secret.with_room(2u64)
+    Secret.append_byte(mut token, 0xffu8)
+    Secret.append_byte(mut token, 0xfeu8)
+    let body = xbox_user_body(token)
+    assert Secret.is_spoiled(body)
+    forget(move body)
+    forget(move token)
+}

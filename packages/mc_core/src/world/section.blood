@@ -26,18 +26,16 @@ fn zero_words(count: u64) -> Vec<u64> {
 /// One packed value: word index, shift and mask, no allocation.
 @inline
 fn packed_get(words: [u64], bits: u64, idx: u64) -> u64 {
-    let per_word = 64u64 / bits
-    let word = idx / per_word
-    let shift = (idx % per_word) * bits
-    (words[word] >> shift) & ((1u64 << bits) - 1u64)
+    let at = idx * bits
+    (words[at >> 6u64] >> (at & 63u64)) & ((1u64 << bits) - 1u64)
 }
 
 /// Writes one packed value in place, leaving its neighbours untouched.
 @inline
 fn packed_set(mut words: [u64], bits: u64, idx: u64, value: u64) {
-    let per_word = 64u64 / bits
-    let word = idx / per_word
-    let shift = (idx % per_word) * bits
+    let at = idx * bits
+    let word = at >> 6u64
+    let shift = at & 63u64
     let mask = (1u64 << bits) - 1u64
     words[word] = (words[word] & ~(mask << shift)) | ((value & mask) << shift)
 }
@@ -203,4 +201,10 @@ pub fn Section.palette_len(s: Section) -> u64 {
 /// How many u64 words the block storage holds.
 pub fn Section.word_count(s: Section) -> u64 {
     s.words.len()
+}
+
+/// False when the palette rules out every state in `lo..=hi`. A palette can
+/// name a state no block uses any more, so true only means "look".
+pub fn Section.may_hold(s: Section, lo: u32, hi: u32) -> bool {
+    Palette.names_any(s.palette, lo, hi)
 }

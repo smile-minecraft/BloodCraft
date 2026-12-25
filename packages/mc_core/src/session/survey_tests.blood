@@ -1,0 +1,193 @@
+namespace mc_core
+
+// The questions the survival chain asks about its surroundings and its bag.
+
+/// A yard's world as the session sees it, without anything running.
+fn yard_rig(mut y: MemoryWorld) -> Rig {
+    let r = Rig.new()
+    MemoryWorld.join(mut y)
+    for event in y.out {
+        assert Rig.hear(mut r, event) == mc_proto.PlayApply.Ok
+    }
+    y.out.clear()
+    r
+}
+
+fn search_from(r: Rig, x: i32, z: i32, skip: Vec<interact.BlockPos>) -> Option<Stand> {
+    let search = TreeSearch.new(woods(), interact.BlockPos.new(x, 64i32, z))
+    for _ in 0u32..400u32 {
+        match TreeSearch.step(mut search, r.world, r.cls, skip) {
+            SearchStep.Working => (),
+            SearchStep.Found(stand) => return Option.Some(stand),
+            SearchStep.Nothing => return Option.None,
+        }
+    }
+    assert false
+    Option.None
+}
+
+test "every wood knows its log, its planks and its block states" {
+    let all = woods()
+    assert all.len() >= 9u64
+    for wood in all {
+        let log = item_name(wood.log)
+        assert log.ends_with("_log")
+        assert item_name(wood.planks) == log.replace("_log", "_planks")
+        assert block_states(log) == Option.Some(wood.states)
+    }
+    assert item_id("no_such_item") is .None
+    assert block_states("no_such_block") is .None
+}
+
+test "the tree with the shortest way to it wins, not the one that is closest" {
+    // From x = 14 the tree at 17 is three blocks away, and in the other chunk.
+    let y = memory_world_new(world_faults(), [(4i32, 8i32), (17i32, 8i32)], [])
+    let r = yard_rig(mut y)
+    let near = search_from(r, 14i32, 8i32, [])
+    assert near is .Some(_)
+    if near is .Some(stand) {
+        assert stand.tree.base == interact.BlockPos.new(17i32, 64i32, 8i32)
+        assert stand.tree.height == TRUNK_REACH
+        assert stand.cell == interact.BlockPos.new(16i32, 64i32, 8i32)
+    }
+    let far = interact.BlockPos.new(4i32, 64i32, 8i32)
+    // A tree that was tried already is passed over.
+    let next = search_from(r, 14i32, 8i32, [interact.BlockPos.new(17i32, 64i32, 8i32)])
+    assert next is .Some(_)
+    if next is .Some(stand) { assert stand.tree.base == far }
+    // Behind a wall as wide as the world the near tree is out of reach.
+    for z in 0i32..16i32 {
+        for up in 0i32..2i32 { let _ = Rig.hear(mut r, cell_change(15i32, 64i32 + up, z, 1u32)) }
+    }
+    let round = search_from(r, 14i32, 8i32, [])
+    assert round is .Some(_)
+    if round is .Some(stand) { assert stand.tree.base == far }
+    assert search_from(r, 14i32, 8i32, [far]) is .None
+}
+
+test "a log in the air and a stump are not trees" {
+    let y = memory_world_new(world_faults(), [], [])
+    let log = y.wood.states.min
+    for up in 0i32..6i32 {
+        y.blocks.insert((4i32, 66i32 + up, 4i32), log)
+    }
+    y.blocks.insert((10i32, 64i32, 10i32), log)
+    y.blocks.insert((10i32, 65i32, 10i32), log)
+    let r = yard_rig(mut y)
+    assert search_from(r, 8i32, 8i32, []) is .None
+}
+
+test "a block goes on free ground that is clear of the player and of the last chest" {
+    let y = memory_world_new(world_faults(), [], [])
+    y.blocks.insert((10i32, 64i32, 8i32), y.chests.min)
+    // A click on top of a table opens the table.
+    y.blocks.insert((8i32, 63i32, 7i32), y.table.min)
+    let r = yard_rig(mut y)
+    let cells = place_cells(r.world, r.cls, Rig.feet(r), y.chests, [y.table, y.chests])
+    assert cells.len() > 0u64
+    for cell in cells {
+        assert cell != interact.BlockPos.new(8i32, 64i32, 8i32)
+        assert !beside(r.world, cell, y.chests)
+        assert state_at(r.world, cell) == Option.Some(0u32)
+        assert state_at(r.world, cell.offset(interact.Face.Down)) == Option.Some(1u32)
+    }
+    // Nearest first, so the common case never reaches across the yard.
+    assert cell_distance(cells[0u64], Rig.feet(r)) <= cell_distance(cells[cells.len() - 1u64], Rig.feet(r))
+}
+
+test "only animals the server lets a player hit are hunted" {
+    let hunted = 0u32
+    for kind in 0u32..mc_proto.ENTITY_TYPE_COUNT {
+        if is_animal(kind) {
+            hunted = hunted + 1u32
+            assert attackable(kind)
+        }
+    }
+    assert hunted > 10u32
+    for name in ["pig", "cow", "sheep", "chicken"] {
+        assert is_animal((line_index(mc_proto.ENTITY_NAMES, name) ?? 0u64).to_u32())
+    }
+    for name in ["item", "player", "arrow", "experience_orb", "zombie"] {
+        assert !is_animal((line_index(mc_proto.ENTITY_NAMES, name) ?? 0u64).to_u32())
+    }
+    assert !is_animal(mc_proto.ENTITY_TYPE_COUNT)
+}
+
+test "mobs follow moves, stated positions and removals" {
+    let mobs = Mobs.new()
+    Mobs.apply(mut mobs, mc_proto.PlayEvent.SpawnEntity { entity_id: 5u32, entity_type: 1u32, x: 1.0, y: 64.0, z: 1.0 })
+    Mobs.apply(mut mobs, mc_proto.PlayEvent.EntityMoved { entity_id: 5u32, dx: 0.5, dy: 1.0, dz: -0.5 })
+    // x is an offset here, y and z are not.
+    Mobs.apply(mut mobs, mc_proto.PlayEvent.EntityPlaced { entity_id: 5u32, x: 2.0, y: 70.0, z: 3.0, relative: 1u32 })
+    let seen = Mobs.get(mobs, 5u32)
+    assert seen is .Some(_)
+    if seen is .Some(mob) {
+        assert mob.x == 3.5
+        assert mob.y == 70.0
+        assert mob.z == 3.0
+    }
+    // A move of something never announced is nobody's.
+    Mobs.apply(mut mobs, mc_proto.PlayEvent.EntityMoved { entity_id: 6u32, dx: 1.0, dy: 0.0, dz: 0.0 })
+    assert Mobs.count(mobs) == 1u64
+    Mobs.apply(mut mobs, mc_proto.PlayEvent.EntityDestroy { entity_ids: [5u32, 6u32] })
+    assert Mobs.count(mobs) == 0u64
+}
+
+test "a recipe is laid out around what is already in the grid" {
+    let planks = memory_world_wood().planks
+    let dirt = known_id("dirt")
+    let found = recipe_for(known_id("crafting_table"), [planks])
+    let .Some(recipe) = found else { assert false; return }
+    let w = inventory.open(inventory.WindowKind.Inventory, 0u32, 0u32)
+    assert craft_move(w, recipe, 1u32) == CraftMove.Missing(planks)
+    w.slots.set(36u64, inventory.Item { id: planks, count: 4u32 }) ?? ()
+    // The planks come up first, then one goes down in each cell.
+    assert craft_move(w, recipe, 1u32) == left(inventory.WindowSlot(36u64))
+    assert inventory.click(mut w, inventory.WindowSlot(36u64), inventory.Click.Left)
+    for cell in 1u64..5u64 {
+        let put = SlotClick { slot: inventory.WindowSlot(cell), how: inventory.Click.Right }
+        assert craft_move(w, recipe, 1u32) == CraftMove.Click(put)
+        assert inventory.click(mut w, put.slot, put.how)
+    }
+    // Only the server says what a grid makes.
+    assert craft_move(w, recipe, 1u32) == CraftMove.AwaitResult
+    w.slots.set(0u64, recipe.product) ?? ()
+    assert craft_move(w, recipe, 1u32) == left(inventory.WindowSlot(0u64))
+    // Something foreign in a cell is taken out before anything else.
+    w.slots.set(2u64, inventory.Item { id: dirt, count: 1u32 }) ?? ()
+    assert craft_move(w, recipe, 1u32) == left(inventory.WindowSlot(2u64))
+    // Nothing on the cursor may be left over when the bag is full.
+    for i in 9u64..45u64 {
+        w.slots.set(i, inventory.Item { id: dirt, count: 64u32 }) ?? ()
+    }
+    w.cursor = inventory.Item { id: planks, count: 1u32 }
+    assert craft_move(w, recipe, 1u32) == CraftMove.NoRoom
+}
+
+test "a click claims nothing and is judged by the slots the server sends back" {
+    let bag = Bag.new()
+    let planks = memory_world_wood().planks
+    let w = inventory.open(inventory.WindowKind.Inventory, 0u32, 5u32)
+    w.slots.set(36u64, inventory.Item { id: planks, count: 4u32 }) ?? ()
+    Bag.apply(mut bag, listing(w))
+    assert bag.known
+    let click = SlotClick { slot: inventory.WindowSlot(36u64), how: inventory.Click.Left }
+    let predicted = Bag.predict(bag, click)
+    let .Some(expected) = move predicted else { assert false; return }
+    // Predicting moved nothing.
+    assert Bag.count(bag, planks) == 4u32
+    assert !Bag.shows(bag, expected)
+    let body = Bag.click_body(bag, click)
+    assert body is .Ok { .. }
+    if body is .Ok { value: bytes } {
+        // Window 0, state 5, slot 36, left, no changed slot, an empty cursor.
+        assert bytes == [18u8, 0u8, 5u8, 0u8, 36u8, 0u8, 0u8, 0u8, 0u8]
+    }
+    Bag.apply(mut bag, mc_proto.PlayEvent.WindowSlot(mc_proto.PlaySetSlot {
+        window_id: 0u32, state_id: 6u32, slot: 36i16, item: mc_proto.Slot.empty(),
+    }))
+    // Half an answer is not an answer: the cursor is still empty.
+    assert !Bag.shows(bag, expected)
+    Bag.apply(mut bag, mc_proto.PlayEvent.CursorItem(wire_slot(inventory.Item { id: planks, count: 4u32 })))
+    assert Bag.shows(bag, expected)
+}

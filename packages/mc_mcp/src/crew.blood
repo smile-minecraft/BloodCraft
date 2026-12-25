@@ -1,0 +1,172 @@
+namespace mc_mcp
+
+// Tool calls run beside the transport, not inside it.
+//
+// A call can last as long as a bot takes to walk somewhere, and the transport
+// must go on reading meanwhile: another bot's call, a query about the same bot,
+// the end of the input. So the loop that reads answers everything cheap itself
+// and hands every payload with a tool call to a worker thread. Responses then
+// leave in the order the calls finish, which JSON-RPC allows: the id says which
+// request a response belongs to.
+
+/// Payloads with tool calls that may be under way at once. One more is refused
+/// with server_busy right away instead of waiting in a queue nobody can see.
+pub const TOOL_WORKERS: u64 = 32u64
+
+/// How long the reading loops wait before they look at signals and at their
+/// output again.
+const LOOP_WAIT_MS: u64 = 100u64
+
+/// One payload for a worker, and the stream its answer belongs to (empty on
+/// stdio, which has only one).
+struct Job {
+    incoming: jsonrpc.Incoming
+    session: str
+}
+
+/// What the loop and its workers share.
+struct Crew {
+    jobs: std.sync.Channel<Job>
+    /// Payloads handed out and not answered yet.
+    open: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+fn Crew.new() -> Crew {
+    Crew { jobs: std.sync.Channel.new(0u64), open: std.sync.Shared.new(std.sync.Atomic.new(0u64)) }
+}
+
+fn Crew.count(crew: Crew) -> u64 {
+    std.sync.Shared.with(crew.open) { n => n.load(std.sync.Ordering.Acquire) }
+}
+
+/// Hands a payload to the workers, or answers the refusal when all are taken.
+/// Only the reading loop calls this, so the count cannot pass the limit.
+fn Crew.take(crew: Crew, move incoming: jsonrpc.Incoming, session: str) -> Option<std.bytes.Bytes> {
+    if crew.count() >= TOOL_WORKERS {
+        return busy_response(incoming)
+    }
+    let _ = std.sync.Shared.with(crew.open) { n => n.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    // Unbounded, and open for as long as the loop runs: never refused.
+    let _ = crew.jobs.try_send(Job { incoming: move incoming, session: session.clone() })
+    .None
+}
+
+/// One answer has left, or was thrown away.
+fn job_done(open: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = std.sync.Shared.with(open) { n => n.fetch_sub(1u64, std.sync.Ordering.AcqRel) }
+}
+
+/// The next payload to work on, or nothing once the loop is over.
+fn await_job(jobs: std.sync.Channel<Job>) -> Option<Job> {
+    try {
+        .Some(std.sync.Channel.recv(jobs)?)
+    } catch {
+        std.sync.ChannelClosed { .. } => .None
+    }
+}
+
+/// Ends every bot and waits for the calls still under way. A call about a bot
+/// that is gone returns at once, so this ends as soon as the bots have let go of
+/// their connections. It asks again each round, because a spawn that was under
+/// way the first time may have brought a new bot since.
+fn Crew.settle(crew: Crew) needs { BotBackend, std.sys.Clock } {
+    BotBackend.release_all()
+    while crew.count() > 0u64 {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        BotBackend.release_all()
+    }
+}
+
+fn Crew.release(move crew: Crew) {
+    let Crew { jobs, open } = crew
+    std.sync.Channel.release(move jobs)
+    std.sync.Shared.release(move open)
+}
+
+/// Whether a payload holds a tool call, which may take long.
+priv fn holds_tool_call(incoming: jsonrpc.Incoming) -> bool {
+    match incoming {
+        jsonrpc.Incoming.Single { item } => is_tool_call(item),
+        jsonrpc.Incoming.Batch { items } => {
+            for item in items {
+                if is_tool_call(item) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn is_tool_call(item: jsonrpc.IncomingItem) -> bool {
+    match item {
+        jsonrpc.IncomingItem.Request { request } => request.method == "tools/call",
+        _ => false,
+    }
+}
+
+/// The refusal of a payload no worker is free for. A tool call gets it as a
+/// tool result, like every other failure to carry one out.
+priv fn busy_response(incoming: jsonrpc.Incoming) -> Option<std.bytes.Bytes> {
+    let message = "${TOOL_WORKERS} tool calls are under way already; wait for one to finish"
+    answer_items(incoming, { |item| match item {
+        jsonrpc.IncomingItem.Request { request } => {
+            let tool = member_text(std.json.Value.parse(request.params ?? "") ?? std.json.Value.Null, "name")
+            .Some(Reply.Result { id: request.id.clone(), value: tool_failure(tool, FAIL_SERVER_BUSY, message) })
+        }
+        jsonrpc.IncomingItem.Notification { .. } => .None,
+        jsonrpc.IncomingItem.Invalid { id, error } => .Some(Reply.Failure { id: id.clone(), error: error.clone() }),
+    } })
+}
+
+/// Waits at most `timeout_ms` for a standard stream to be readable or writable.
+/// A stream the readiness queue refuses, such as a file on Linux, never blocks
+/// and so is always ready.
+priv fn stream_ready(fd: i32, writable: bool, timeout_ms: u64) -> bool needs { std.sys.Poll } {
+    let interest = std.sys.Interest.of(if writable { .Writable } else { .Readable })
+    let opened: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(queue) = opened else { return true }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1u64)
+    let ready: bool = try {
+        std.sys.Poll.register(mut queue, fd, std.sys.Token { raw: 0u64 }, interest)?
+        try {
+            std.sys.Poll.wait(mut queue, mut events, .Some(timeout_ms * 1_000_000u64))? > 0u64
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+    std.sys.Poll.close(mut queue) ?? ()
+    ready
+}
+
+/// Whether standard input is a plain file. The end of one never shows up as
+/// readiness on macOS, so it has to be read without asking.
+priv fn input_is_file() -> bool needs { std.sys.Fs } {
+    let fd = std.os.from_raw(0i32)
+    let file: bool = try {
+        std.sys.Fs.stat_fd(fd)?.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = std.os.into_raw(move fd)
+    file
+}
+
+/// Whether a signal has asked the server to end.
+priv fn told_to_end(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    try {
+        std.sys.Signals.try_recv(watcher)?.is_some()
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn close_watcher(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    std.sys.Signals.close(move watcher) ?? ()
+}

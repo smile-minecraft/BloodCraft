@@ -1,0 +1,271 @@
+namespace mc_render
+
+// ── the Tier 2 plugin, loaded when the operator asks for it ──────────────────
+//
+// The plugin half lives in plugins/render/ (libmcbot_render); the loader half
+// in ffi-thin/src/mcbot_render_loader.c, compiled into libmcbot. This file is
+// the Blood surface of both: it binds the loader's extern service, mirrors
+// the result codes, describes a scene through the scene ABI, and renders.
+// When the plugin is missing, wrong-ABI, or the host has no Vulkan device,
+// every call here answers a plain refusal code so the caller can fall back
+// to the Tier 1 CPU renderer without guessing what happened.
+
+/// The plugin ABI version of ffi-thin/include/mcbot_render_plugin.h, which
+/// both halves of the boundary include.
+pub const RENDER_PLUGIN_ABI_VERSION: i32 = 1
+
+/// MCBOT_RENDER_OK: the call went through the plugin and succeeded.
+pub const RENDER_OK: i32 = 0
+/// MCBOT_RENDER_NOT_LOADED: no plugin is loaded in this process.
+pub const RENDER_NOT_LOADED: i32 = -1
+/// MCBOT_RENDER_NO_PLUGIN: the file is missing or is not a plugin.
+pub const RENDER_NO_PLUGIN: i32 = -4
+/// MCBOT_RENDER_ABI_MISMATCH: the plugin speaks another ABI version.
+pub const RENDER_ABI_MISMATCH: i32 = -5
+/// MCBOT_RENDER_NO_VULKAN_DEVICE: no Vulkan loader or physical device.
+pub const RENDER_NO_VULKAN_DEVICE: i32 = -6
+
+/// The loader of ffi-thin/src/mcbot_render_loader.c. Every method is a plain
+/// forward; the codes above are what the answers mean.
+extern service RenderPlugin {
+    fn status() -> i32 = "mcbot_render_plugin_status";
+    fn load(path: [u8]) -> i32 = "mcbot_render_plugin_load";
+    fn loaded() -> i32 = "mcbot_render_plugin_loaded";
+    fn abi() -> i32 = "mcbot_render_plugin_abi";
+    fn caps() -> i32 = "mcbot_render_plugin_caps_loaded";
+    fn device(mut name: [u8]) -> i32 = "mcbot_render_plugin_device";
+    fn close() -> i32 = "mcbot_render_plugin_close";
+    fn scene_reset() -> i32 = "mcbot_render_scene_reset";
+    fn scene_camera(ox: f64, oy: f64, oz: f64, fx: f64, fy: f64, fz: f64, rx: f64, ry: f64, rz: f64, ux: f64, uy: f64, uz: f64, tan_x: f64, tan_y: f64) -> i32 = "mcbot_render_scene_camera";
+    fn scene_world(min_x: i32, min_y: i32, min_z: i32, nx: u32, ny: u32, nz: u32) -> i32 = "mcbot_render_scene_world";
+    fn scene_block(index: u64, block: u16, light: u8, flags: u8) -> i32 = "mcbot_render_scene_block";
+    fn scene_entity(id: u32, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> i32 = "mcbot_render_scene_entity";
+    fn scene_particle(x: f64, y: f64, z: f64) -> i32 = "mcbot_render_scene_particle";
+    fn scene_sign(x: f64, y: f64, z: f64, text: [u8]) -> i32 = "mcbot_render_scene_sign";
+    fn assets_dir(dir: [u8]) -> i32 = "mcbot_render_assets_dir";
+    fn render(mut rgba: [u8], width: u32, height: u32) -> i32 = "mcbot_render_render";
+}
+
+/// MCBOT_RENDER_BLOCK_WATER, the one block flag the scene ABI defines.
+pub const RENDER_BLOCK_WATER: u8 = 1u8
+
+/// Vertical field of view of the self-test camera in radians (60 degrees),
+/// the same value mc_cli composes its CPU frame with.
+priv const SELFTEST_FOV_Y: f64 = 1.0471975511965976f64
+
+/// The block id the built-in plugin scene paints its water pool with. What
+/// makes it water is the [[RENDER_BLOCK_WATER]] flag next to it, not the id:
+/// a real world provider paints any id it wants and sets the flag on water.
+pub const RENDER_WATER_BLOCK: u16 = 35u16
+
+/// What a plugin render produced: the PNG stream and what actually rendered
+/// it, because the caller reports both and must not guess.
+pub struct PluginFrame {
+    /// The PNG bytes of the RGBA frame, as [[encode_rgb_png]] wrote them.
+    pub png: Vec<u8>
+    /// The device the plugin rendered through ("llvmpipe (Lavapipe)" and
+    /// friends), or "" when the render did not happen.
+    pub device: str
+    pub width: u32
+    pub height: u32
+}
+
+/// `len` zero bytes, so a caller can hand a fixed-size buffer to the plugin
+/// without a loop at every call site (same shape as mc_proto's `zeros`).
+fn blank_bytes(len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    let at = 0u64
+    while at < len {
+        out.push(0u8)
+        at = at + 1u64
+    }
+    out
+}
+
+/// Asks the loaded plugin for its device name. Answers (status, name): the
+/// status is the plugin's answer (negative on refusal), and `name` is the
+/// NUL-free UTF-8 the plugin wrote, or "" when there is none.
+fn plugin_device_name() -> (i32, str) needs { RenderPlugin } {
+    let name = blank_bytes(96u64)
+    let rc = RenderPlugin.device(mut name.view_of_mut())
+    if rc < 0 {
+        return (rc, "")
+    }
+    let used = rc.to_u64()
+    if used > name.len() {
+        return (RENDER_OK, "")
+    }
+    let bytes = name.view_of()
+    let text = std.bytes.to_str(bytes[0u64..used]) ?? ""
+    (RENDER_OK, text)
+}
+
+/// Loads the plugin at `path` and answers its device name. The plugin stays
+/// loaded: a plugin whose host has no Vulkan device still loads (its caps say
+/// what it could do), and [[render_selftest]] is the one that refuses when the
+/// device is actually needed. Answers (status, device).
+pub fn probe_render_plugin(path: str) -> (i32, str) needs { RenderPlugin } {
+    if path == "" {
+        return (RENDER_NOT_LOADED, "")
+    }
+    let rc = RenderPlugin.load(path)
+    if rc != RENDER_OK {
+        return (rc, "")
+    }
+    let (device_rc, device) = plugin_device_name()
+    if device_rc < 0 {
+        return (device_rc, "")
+    }
+    (rc, device)
+}
+
+/// Describes the same built-in scene the CPU self-test renders (wall, floor,
+/// pillar, one entity, two particles), plus a small water pool and one sign:
+/// the two things only the plugin can draw. The grid spans the whole scene,
+/// so every block index the loop writes is inside it.
+pub fn describe_selftest_scene(width: u32, height: u32, assets_dir: str) -> i32
+    needs { RenderPlugin, World, Entities } {
+    let rc = RenderPlugin.scene_reset()
+    if rc != RENDER_OK {
+        return rc
+    }
+    if assets_dir != "" {
+        // How many PNG overrides were accepted; 0 keeps the procedural look.
+        let _ = RenderPlugin.assets_dir(assets_dir)
+    }
+    // The camera of the CPU self-test, split into the thirteen numbers the
+    // scene ABI takes.
+    let aspect = width.to_f64() / height.to_f64()
+    let camera = Camera.look(0.5f64, 0.5f64, 0.5f64, 0.0f64, 0.0f64, SELFTEST_FOV_Y, aspect)
+    let rc = RenderPlugin.scene_camera(
+        camera.ox, camera.oy, camera.oz,
+        camera.fx, camera.fy, camera.fz,
+        camera.rx, camera.ry, camera.rz,
+        camera.ux, camera.uy, camera.uz,
+        camera.tan_x, camera.tan_y,
+    )
+    if rc != RENDER_OK {
+        return rc
+    }
+    // The world grid: x = -5..4, y = -3..2, z = -3..5 covers wall, floor,
+    // pillar and the water pool with a border of air on every side.
+    let min_x = -5i32
+    let min_y = -3i32
+    let min_z = -3i32
+    let nx = 10u32
+    let ny = 6u32
+    let nz = 9u32
+    let rc = RenderPlugin.scene_world(min_x, min_y, min_z, nx, ny, nz)
+    if rc != RENDER_OK {
+        return rc
+    }
+    // Index order is x-major, then y, then z - the order the header spells.
+    let x = 0u32
+    while x < nx {
+        let y = 0u32
+        while y < ny {
+            let z = 0u32
+            while z < nz {
+                let wx = min_x + x.to_i32()
+                let wy = min_y + y.to_i32()
+                let wz = min_z + z.to_i32()
+                let block = World.block(wx, wy, wz)
+                if block != 0u16 {
+                    let light = World.light(wx, wy, wz)
+                    let flags = if block == RENDER_WATER_BLOCK { RENDER_BLOCK_WATER } else { 0u8 }
+                    let index = (x.to_u64() * ny.to_u64() + y.to_u64()) * nz.to_u64() + z.to_u64()
+                    let rc = RenderPlugin.scene_block(index, block, light, flags)
+                    if rc != RENDER_OK {
+                        return rc
+                    }
+                }
+                z = z + 1u32
+            }
+            y = y + 1u32
+        }
+        x = x + 1u32
+    }
+    // The water pool: two blocks of water resting on the floor in front of
+    // the wall, on top of what the World service painted, so both backends
+    // describe one scene and the plugin's water path runs every time.
+    let pool_y = (0i32 - min_y).to_u64()
+    let pool_z = (3i32 - min_z).to_u64()
+    let rc = RenderPlugin.scene_block(
+        (7u64 * ny.to_u64() + pool_y) * nz.to_u64() + pool_z,
+        RENDER_WATER_BLOCK, 12u8, RENDER_BLOCK_WATER,
+    )
+    if rc != RENDER_OK {
+        return rc
+    }
+    let rc = RenderPlugin.scene_block(
+        (8u64 * ny.to_u64() + pool_y) * nz.to_u64() + pool_z,
+        RENDER_WATER_BLOCK, 12u8, RENDER_BLOCK_WATER,
+    )
+    if rc != RENDER_OK {
+        return rc
+    }
+    // Entities and particles through the read-only service.
+    let i = 0u64
+    while i < Entities.entity_count() {
+        let entity = Entities.entity(i)
+        if entity.id != 0u32 {
+            let rc = RenderPlugin.scene_entity(
+                entity.id,
+                entity.bounds.min_x, entity.bounds.min_y, entity.bounds.min_z,
+                entity.bounds.max_x, entity.bounds.max_y, entity.bounds.max_z,
+            )
+            if rc != RENDER_OK {
+                return rc
+            }
+        }
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < Entities.particle_count() {
+        let particle = Entities.particle(i)
+        let rc = RenderPlugin.scene_particle(particle.x, particle.y, particle.z)
+        if rc != RENDER_OK {
+            return rc
+        }
+        i = i + 1u64
+    }
+    // One sign above the entity, so the dot-matrix path runs too.
+    RenderPlugin.scene_sign(0.5f64, 1.5f64, 2.0f64, b"MCBOT")
+}
+
+/// Renders the built-in scene through the plugin loaded at `path` into a
+/// `width` x `height` PNG. The plugin is loaded for this render and left
+/// loaded: a daemon that probes first then renders reuses it.
+pub fn render_selftest(path: str, assets_dir: str, width: u32, height: u32) -> Result<PluginFrame, i32>
+    needs { RenderPlugin, World, Entities } {
+    let rc = RenderPlugin.load(path)
+    if rc != RENDER_OK {
+        return Result.Err { error: rc }
+    }
+    let rc = describe_selftest_scene(width, height, assets_dir)
+    if rc != RENDER_OK {
+        return Result.Err { error: rc }
+    }
+    let (device_rc, device) = plugin_device_name()
+    if device_rc < 0 {
+        return Result.Err { error: device_rc }
+    }
+    let pixels = blank_bytes(width.to_u64() * height.to_u64() * 4u64)
+    let rc = RenderPlugin.render(mut pixels.view_of_mut(), width, height)
+    if rc != RENDER_OK {
+        return Result.Err { error: rc }
+    }
+    // RGBA from the plugin becomes the RGB stream [[encode_rgb_png]] takes.
+    let rgba = pixels.view_of()
+    let rgb = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 3u64)
+    let i = 0u64
+    while i < width.to_u64() * height.to_u64() {
+        let at = i * 4u64
+        rgb.push(rgba[at])
+        rgb.push(rgba[at + 1u64])
+        rgb.push(rgba[at + 2u64])
+        i = i + 1u64
+    }
+    let png = encode_rgb_png(width, height, rgb.view_of())
+    Result.Ok { value: PluginFrame { png: png, device: device, width: width, height: height } }
+}

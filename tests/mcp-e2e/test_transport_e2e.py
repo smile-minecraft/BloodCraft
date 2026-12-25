@@ -9,10 +9,14 @@ protocol error responses, policy refusal, payload limits and clean shutdown.
 from __future__ import annotations
 
 import json
+import os
 import select
 import shutil
+import signal
 import socket
 import subprocess
+import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -45,6 +49,8 @@ class StdioClient:
             encoding="utf-8",
             bufsize=1,
         )
+        # Read past the text layer: select() cannot see lines it has buffered.
+        self.received = b""
 
     def send(self, message) -> None:
         self.send_raw(json.dumps(message, separators=(",", ":")))
@@ -56,16 +62,22 @@ class StdioClient:
 
     def read_json(self, timeout: float = 5.0):
         assert self.proc.stdout is not None
-        ready, _, _ = select.select([self.proc.stdout], [], [], timeout)
-        if not ready:
-            self.fail_with_stderr("timed out waiting for a response line")
-        line = self.proc.stdout.readline()
-        if line == "":
-            self.fail_with_stderr("server closed stdout before answering")
+        deadline = time.monotonic() + timeout
+        while b"\n" not in self.received:
+            ready, _, _ = select.select([self.proc.stdout], [], [], max(0.0, deadline - time.monotonic()))
+            if not ready:
+                self.fail_with_stderr("timed out waiting for a response line")
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if not chunk:
+                self.fail_with_stderr("server closed stdout before answering")
+            self.received += chunk
+        line, _, self.received = self.received.partition(b"\n")
         return json.loads(line)
 
     def expect_silence(self, timeout: float = 0.2) -> None:
         assert self.proc.stdout is not None
+        if self.received:
+            raise AssertionError(f"expected no response, got: {self.received!r}")
         ready, _, _ = select.select([self.proc.stdout], [], [], timeout)
         if ready:
             line = self.proc.stdout.readline()
@@ -92,6 +104,11 @@ class StdioClient:
         self._close_pipes()
 
     def _close_pipes(self) -> None:
+        if self.proc.stdin is not None:
+            try:
+                self.proc.stdin.close()
+            except BrokenPipeError:
+                pass
         if self.proc.stdout is not None:
             self.proc.stdout.close()
         if self.proc.stderr is not None:
@@ -121,9 +138,15 @@ def _read_until(sock: socket.socket, buf: bytearray, marker: bytes, timeout: flo
 class SseClient:
     """MCP SSE client: one persistent GET stream plus per-message POSTs."""
 
-    def __init__(self, port: int):
+    def __init__(self, port: int, recv_buffer: int | None = None, timeout: float = 5.0):
         self.server_port = port
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        if recv_buffer is None:
+            self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        else:
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, recv_buffer)
+            self.sock.settimeout(timeout)
+            self.sock.connect(("127.0.0.1", port))
         self.buf = bytearray()
         self.sock.sendall(
             _http_request(
@@ -133,9 +156,9 @@ class SseClient:
                 headers={"Accept": "text/event-stream"},
             )
         )
-        head = _read_until(self.sock, self.buf, b"\r\n\r\n")
+        head = _read_until(self.sock, self.buf, b"\r\n\r\n", timeout=timeout)
         assert b"200 OK" in head, head
-        endpoint_event = _read_until(self.sock, self.buf, b"\n\n")
+        endpoint_event = _read_until(self.sock, self.buf, b"\n\n", timeout=timeout)
         text = endpoint_event.decode("utf-8")
         lines = text.split("\n")
         assert lines[0] == "event: endpoint", text
@@ -343,7 +366,7 @@ class StdioTransportTests(unittest.TestCase):
         init = client.read_json()
         self.assertEqual(init["id"], 1)
         self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(init["result"]["serverInfo"]["name"], "mcbot")
+        self.assertEqual(init["result"]["serverInfo"]["name"], "bloodcraft")
         self.assertIn("tools", init["result"]["capabilities"])
 
         client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -516,8 +539,93 @@ class StdioTransportTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(stderr, "")
 
+    def test_long_calls_do_not_hold_others_and_are_capped(self):
+        client = self.client()
+        wait = {"bot_id": 1, "event": "chat", "timeout_ms": 1500}
+        for message_id in range(1, 33):
+            client.send(_tool_call(message_id, "bot_wait_event", wait))
+        started = time.monotonic()
+        client.send(_tool_call(33, "bot_wait_event", wait))
+        client.send(_rpc(34, "ping", {}))
+        refused, ping = client.read_json(), client.read_json()
+        self.assertEqual(refused["id"], 33)
+        self.assertTrue(refused["result"]["isError"])
+        self.assertEqual(refused["result"]["structuredContent"]["tool"], "bot_wait_event")
+        self.assertEqual(refused["result"]["structuredContent"]["error"]["code"], "server_busy")
+        self.assertEqual(ping["id"], 34)
+        self.assertLess(time.monotonic() - started, 1.0)
+        answered = {client.read_json()["id"] for _ in range(32)}
+        self.assertEqual(answered, set(range(1, 33)))
+        self.assertLess(time.monotonic() - started, 4.0)
+        client.send(_tool_call(35, "bot_observe", {"bot_id": 1}))
+        self.assertFalse(client.read_json()["result"]["isError"])
+        self.assertEqual(client.close(), (0, ""))
+
+    def test_input_end_answers_calls_under_way(self):
+        client = self.client()
+        client.send(_tool_call(1, "bot_wait_event", {"bot_id": 1, "event": "any", "timeout_ms": 700}))
+        time.sleep(0.2)
+        client.proc.stdin.close()
+        self.assertEqual(client.read_json()["id"], 1)
+        self.assertEqual(client.proc.wait(timeout=5), 0)
+
+    def test_signals_end_the_server_cleanly(self):
+        for number in (signal.SIGINT, signal.SIGTERM):
+            client = self.client()
+            client.send(_rpc(1, "ping", {}))
+            client.read_json()
+            client.proc.send_signal(number)
+            self.assertEqual(client.proc.wait(timeout=5), 0)
+
+    def test_more_requests_than_the_backlog_are_all_answered(self):
+        client = self.client()
+        feeder = threading.Thread(target=lambda: [client.send(_rpc(i, "ping", {})) for i in range(3000)])
+        feeder.start()
+        time.sleep(0.3)
+        self.assertEqual([client.read_json()["id"] for _ in range(3000)], list(range(3000)))
+        feeder.join()
+        self.assertEqual(client.close(), (0, ""))
+
+    def test_client_that_stops_reading_cannot_hold_the_server(self):
+        client = self.client("--raw-packet", "--max-payload", "4194304")
+        blob = {"blob": "x" * (1024 * 1024)}
+        client.send(_tool_call(1, "bot_raw_packet", {"bot_id": 1, "packet": "teleport_confirm", "payload": blob}))
+        time.sleep(0.3)
+        started = time.monotonic()
+        client.proc.stdin.close()
+        # Half a line is out, so the output is broken and the exit code says so.
+        self.assertEqual(client.proc.wait(timeout=5), 2)
+        self.assertLess(time.monotonic() - started, 4.0)
+
+    def test_input_from_a_file_ends(self):
+        requests = "".join(json.dumps(_rpc(i, "ping", {})) + "\n" for i in range(1, 4))
+        with tempfile.TemporaryFile("w+") as source:
+            source.write(requests)
+            source.seek(0)
+            done = subprocess.run([str(SERVER), "stdio"], stdin=source, capture_output=True, text=True, timeout=5)
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual([json.loads(line)["id"] for line in done.stdout.splitlines()], [1, 2, 3])
+        empty = subprocess.run([str(SERVER), "stdio"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        self.assertEqual((empty.returncode, empty.stdout, empty.stderr), (0, b"", b""))
+
 
 class SseTransportTests(unittest.TestCase):
+    def test_sse_long_call_does_not_hold_the_stream_and_signal_ends_cleanly(self):
+        server = SseServerProcess()
+        self.addCleanup(server.stop)
+        client = SseClient(server.port)
+        self.addCleanup(client.close)
+        started = time.monotonic()
+        status, _ = client.post(_tool_call(1, "bot_wait_event", {"bot_id": 1, "event": "chat", "timeout_ms": 1000}))
+        self.assertEqual(status, 202)
+        status, _ = client.post(_tool_call(2, "bot_observe", {"bot_id": 1}))
+        self.assertEqual(status, 202)
+        self.assertEqual(client.next_event()["id"], 2)
+        self.assertLess(time.monotonic() - started, 0.9)
+        self.assertEqual(client.next_event()["id"], 1)
+        server.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(server.proc.wait(timeout=5), 0)
+
     def test_sse_initialize_tools_calls_errors_and_stream_replacement(self):
         server = SseServerProcess()
         self.addCleanup(server.stop)
@@ -743,6 +851,110 @@ class SseTransportTests(unittest.TestCase):
             self.assertEqual(client.next_event()["id"], 2)
         finally:
             client.close()
+
+    def test_sse_second_stream_conflict_keeps_original(self):
+        server = SseServerProcess()
+        self.addCleanup(server.stop)
+        client = SseClient(server.port)
+        try:
+            second_get = _http_request(
+                "GET",
+                "/sse",
+                host=f"127.0.0.1:{server.port}",
+                headers={"Accept": "text/event-stream"},
+            )
+            status, _ = _raw_exchange(server.port, second_get, timeout=2.0)
+            self.assertEqual(status, 409)
+
+            status, _ = client.post(_rpc(1, "ping", {}))
+            self.assertEqual(status, 202)
+            self.assertEqual(client.next_event()["id"], 1)
+            self.assertEqual(server.stderr_text(), "")
+        finally:
+            client.close()
+
+        reconnected = SseClient(server.port)
+        try:
+            status, _ = reconnected.post(_rpc(2, "ping", {}))
+            self.assertEqual(status, 202)
+            self.assertEqual(reconnected.next_event()["id"], 2)
+        finally:
+            reconnected.close()
+
+    def test_sse_stream_that_sent_extra_bytes_can_reconnect(self):
+        server = SseServerProcess()
+        self.addCleanup(server.stop)
+        gone = SseClient(server.port)
+        gone.sock.sendall(b"\r\n" * 8)
+        gone.close()
+        client = SseClient(server.port)
+        try:
+            status, _ = client.post(_rpc(1, "ping", {}))
+            self.assertEqual(status, 202)
+            self.assertEqual(client.next_event()["id"], 1)
+        finally:
+            client.close()
+
+    def test_sse_rejects_conflicting_content_length(self):
+        server = SseServerProcess()
+        self.addCleanup(server.stop)
+        host = f"127.0.0.1:{server.port}"
+
+        conflicting = (
+            f"GET /missing HTTP/1.1\r\nHost: {host}\r\n"
+            "Content-Length: 5\r\n"
+            "Content-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        status, _ = _raw_exchange(server.port, conflicting)
+        self.assertEqual(status, 400)
+
+        reversed_conflict = (
+            f"GET /missing HTTP/1.1\r\nHost: {host}\r\n"
+            "Content-Length: 0\r\n"
+            "Content-Length: 5\r\n\r\n"
+        ).encode("ascii")
+        status, _ = _raw_exchange(server.port, reversed_conflict)
+        self.assertEqual(status, 400)
+
+        identical = (
+            f"GET /missing HTTP/1.1\r\nHost: {host}\r\n"
+            "Content-Length: 0\r\n"
+            "Content-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        status, _ = _raw_exchange(server.port, identical)
+        self.assertEqual(status, 404)
+
+    def test_sse_slow_stream_reader_is_closed_and_server_recovers(self):
+        server = SseServerProcess("--raw-packet", "--max-payload", "4194304")
+        self.addCleanup(server.stop)
+        slow = SseClient(server.port, recv_buffer=4096, timeout=4.0)
+        try:
+            huge = "x" * (2 * 1024 * 1024)
+            payload = _tool_call(
+                1,
+                "bot_raw_packet",
+                {"bot_id": 1, "packet": "teleport_confirm", "payload": {"blob": huge}},
+            )
+            status = None
+            try:
+                status, _ = slow.post(payload, timeout=4.0)
+            except (AssertionError, IndexError, OSError, socket.timeout):
+                status = None
+            # The request is accepted before the tool runs; what fails is the
+            # answer, which this client never reads.
+            self.assertEqual(status, 202)
+        finally:
+            slow.close()
+
+        started = time.monotonic()
+        fresh = SseClient(server.port, timeout=3.0)
+        try:
+            status, _ = fresh.post(_rpc(2, "ping", {}), timeout=3.0)
+            self.assertEqual(status, 202)
+            self.assertEqual(fresh.next_event(timeout=3.0)["id"], 2)
+        finally:
+            fresh.close()
+        self.assertLess(time.monotonic() - started, 4.0)
 
     def test_sse_half_open_requests_time_out_and_keep_server_responsive(self):
         server = SseServerProcess()

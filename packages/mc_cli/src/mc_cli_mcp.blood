@@ -1,0 +1,606 @@
+namespace mc_cli
+
+// ── bots behind the MCP server ──────────────────────────────────────────────
+// `bloodcraft mcp` runs its bots itself. Each one is a session on a thread of its
+// own, on the same seat, network and roster the daemon uses, flown by a
+// ::mc_core.Pilot. A tool call runs on another thread and reaches the bot only
+// through its mailbox: it posts a letter and waits for the answer. The lock
+// below guards the list of bots and nothing else, and nobody waits while
+// holding it, so a bot that is busy or stuck keeps no other call waiting.
+
+/// The most bots --max-bots may ask an MCP server for. Fewer than the daemon's,
+/// because the calls of this server hold threads too.
+pub const MAX_MCP_BOTS: u64 = 16u64
+
+/// How long a question that only looks may take. A bot answers within a tick
+/// of 50 ms, so a bot that needs longer has stopped ticking.
+const LOOK_WAIT_NS: u64 = 5_000_000_000u64
+/// How long an action may take. The bot itself calls one off after
+/// ::mc_core.ACTION_TICKS, fifty seconds, and says why; this only catches a
+/// bot that no longer ticks.
+const ACT_WAIT_NS: u64 = 60_000_000_000u64
+/// How long joining a server may take, the connect included.
+const JOIN_WAIT_NS: u64 = 30_000_000_000u64
+/// How long a stopping bot may take to be gone.
+const GONE_WAIT_NS: u64 = 5_000_000_000u64
+const GONE_POLL_MS: i64 = 5i64
+const TICK_MS: u64 = 50u64
+
+/// A running bot, as a tool call finds it.
+linear struct Berth {
+    id: u64,
+    seat: std.sync.Shared<Seat>,
+    mail: std.sync.Sink<mc_core.PilotLetter>,
+}
+
+fn Berth.release(move berth: Berth) {
+    let Berth { id: _, seat, mail } = berth
+    Seat.release(move seat)
+    std.sync.Sink.release(move mail)
+}
+
+/// Every bot of one MCP server.
+linear struct Fleet {
+    roster: Roster,
+    berths: std.Vec<Berth>,
+}
+
+fn Fleet.release(move fleet: Fleet) {
+    let Fleet { roster: _, berths } = fleet
+    std.Vec.drain_with(move berths) { move berth => Berth.release(move berth) }
+}
+
+/// One session for a worker thread to run.
+linear struct Flight {
+    seat: std.sync.Shared<Seat>,
+    mail: std.sync.Channel<mc_core.PilotLetter>,
+}
+
+fn Flight.release(move flight: Flight) {
+    let Flight { seat, mail } = flight
+    Seat.release(move seat)
+    std.sync.Channel.close_drain(move mail) { move letter => mc_core.PilotLetter.drop(move letter) }
+}
+
+fn refusal(code: str, message: str) -> mc_mcp.BackendFailure {
+    mc_mcp.BackendFailure { code: code.clone(), message: message.clone() }
+}
+
+fn unsupported(message: str) -> mc_mcp.BackendFailure {
+    refusal(mc_mcp.FAIL_UNSUPPORTED, message)
+}
+
+/// Runs flights until the channel closes, one session at a time.
+fn flight_worker(flights: std.sync.Channel<Flight>, fleet: std.sync.Shared<std.sync.Mutex<Fleet>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, mc_core.Shm } {
+    loop {
+        let flight: Flight = try {
+            std.sync.Channel.recv(flights)?
+        } catch {
+            std.sync.ChannelClosed { .. } => return
+        }
+        let report = fly(flight)
+        let id = report.id
+        // The bot leaves the list before its mailbox closes, so a call that
+        // finds the mailbox closed also finds out why.
+        let berth: std.Option<Berth> = std.sync.Shared.with_mutex(fleet) { mut f => {
+            Roster.finish(mut f.roster, report)
+            let at = f.berths.find_index { berth => berth.id == id }
+            if at is .Some(i) { f.berths.try_remove(i) } else { .None }
+        } }
+        match move berth {
+            .Some(gone) => Berth.release(move gone),
+            .None => (),
+        }
+        Flight.release(move flight)
+    }
+}
+
+/// Runs one session to its end.
+fn fly(flight: Flight) -> SessionReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, mc_core.Shm } {
+    let (id, host, port, user, shm) = std.sync.Shared.with(flight.seat) { s => (s.id, s.host.clone(), s.port, s.user.clone(), s.shm.clone()) }
+    let mail = std.sync.Channel.with_receiver(flight.mail) { r => std.sync.Receiver.share(r) }
+    defer std.sync.Receiver.release(move mail)
+    let reason = provide { BotNet(flight.seat.share()) } {
+        mc_core.connect_pilot_offline(host, port, user, mail, shm)
+    }
+    if Seat.stopping(flight.seat) {
+        return SessionReport { id: id, status: BOT_STOPPED.clone(), reason: REASON_STOP.clone() }
+    }
+    SessionReport { id: id, status: BOT_ENDED.clone(), reason: reason }
+}
+
+/// Whether a server would take this user name: the letters, digits and
+/// underscores an account name is made of.
+fn valid_mcp_user(user: str) -> bool {
+    if user.len == 0u64 || user.len > 16u64 {
+        return false
+    }
+    for i in 0u64..user.len {
+        let b = user.byte(i)
+        let letter = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !letter && !(b >= 48u8 && b <= 57u8) && b != 95u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// What the fleet knows about a bot that cannot be asked: the reason it is
+/// over, or that there never was one.
+fn missing(fleet: Fleet, id: u64) -> mc_mcp.BackendFailure {
+    for bot in Roster.views(fleet.roster) {
+        if bot.id == id && !bot.active {
+            return refusal("bot_ended", "bot $id is gone: ${bot.reason}")
+        }
+    }
+    refusal(mc_mcp.FAIL_UNKNOWN_BOT, "there is no bot $id")
+}
+
+/// The reason a finished bot is over, or None while it runs or when nobody
+/// remembers it.
+fn end_reason(fleet: std.sync.Shared<std.sync.Mutex<Fleet>>, id: u64) -> std.Option<str> {
+    std.sync.Shared.with_mutex(fleet) { mut f => {
+        let reason: std.Option<str> = .None
+        for bot in Roster.views(f.roster) {
+            if bot.id == id && !bot.active {
+                reason = .Some(bot.reason.clone())
+            }
+        }
+        reason
+    } }
+}
+
+fn is_live(fleet: std.sync.Shared<std.sync.Mutex<Fleet>>, id: u64) -> bool {
+    std.sync.Shared.with_mutex(fleet) { mut f => f.berths.find_index({ berth => berth.id == id }).is_some() }
+}
+
+/// Posts one question to a bot and waits for its answer.
+fn consult(fleet: std.sync.Shared<std.sync.Mutex<Fleet>>, id: u64, move ask: mc_core.PilotAsk, wait_ns: u64) -> mc_core.PilotAnswer
+    fails { mc_mcp.BackendFailure } {
+    let found: std.Result<std.sync.Sink<mc_core.PilotLetter>, mc_mcp.BackendFailure> = std.sync.Shared.with_mutex(fleet) { mut f => {
+        if f.berths.find_index({ berth => berth.id == id }) is .Some(i) {
+            .Ok(std.sync.Sink.share(f.berths[i].mail))
+        } else {
+            .Err(missing(f, id))
+        }
+    } }
+    let mail = match move found {
+        .Ok(sink) => sink,
+        .Err(failure) => fail failure,
+    }
+    let line = std.sync.Channel.new<mc_core.PilotAnswer>(1u64)
+    defer std.sync.Channel.release(move line)
+    // The letter holds the only sink, so a letter that is thrown away closes
+    // the line and ends the wait below.
+    let letter = mc_core.PilotLetter.new(move ask, std.sync.Channel.sink(line))
+    let posted = std.sync.Sink.try_send(mail, move letter)
+    std.sync.Sink.release(move mail)
+    if move posted is .Err(refused) {
+        match move refused {
+            .Full { item } => {
+                mc_core.PilotLetter.drop(move item)
+                fail refusal("bot_unresponsive", "bot $id has ${mc_core.MAILBOX_LETTERS} unread requests: its connection is not keeping up")
+            },
+            .Closed { item } => {
+                mc_core.PilotLetter.drop(move item)
+                fail std.sync.Shared.with_mutex(fleet) { mut f => missing(f, id) }
+            },
+        }
+    }
+    match std.sync.Channel.recv_timeout(line, wait_ns) {
+        .Ok(answer) => move answer,
+        .Err(why) => {
+            if why == std.sync.RecvTimeoutError.Timeout {
+                fail refusal("bot_unresponsive", "bot $id did not answer within ${wait_ns / 1_000_000_000u64} seconds")
+            }
+            fail std.sync.Shared.with_mutex(fleet) { mut f => missing(f, id) }
+        },
+    }
+}
+
+/// Asks a bot something whose answer is a JSON value.
+fn told(fleet: std.sync.Shared<std.sync.Mutex<Fleet>>, id: u64, move ask: mc_core.PilotAsk, wait_ns: u64) -> std.json.Value
+    fails { mc_mcp.BackendFailure } {
+    match consult(fleet, id, move ask, wait_ns)? {
+        .Told(value) => value,
+        .Refused { code, message } => fail refusal(code, message),
+        .Seen(_) => fail refusal("internal", "the bot answered with a scene"),
+    }
+}
+
+/// Waits for a session that is over already to leave the fleet. Answers whether
+/// it did within `wait_ns`.
+fn departed(fleet: std.sync.Shared<std.sync.Mutex<Fleet>>, id: u64, wait_ns: u64) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + wait_ns
+    while is_live(fleet, id) {
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(GONE_POLL_MS))
+    }
+    true
+}
+
+/// Tells bots to stop and waits until they are gone. Answers whether they are.
+fn dismiss(fleet: std.sync.Shared<std.sync.Mutex<Fleet>>, only: std.Option<u64>) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + GONE_WAIT_NS
+    loop {
+        let left = std.sync.Shared.with_mutex(fleet) { mut f => {
+            let n = 0u64
+            for i in 0u64..f.berths.len_linear() {
+                let id = f.berths[i].id
+                if only.is_none() || only == .Some(id) {
+                    Seat.request_stop(f.berths[i].seat)
+                    Roster.stopping(mut f.roster, id)
+                    n = n + 1u64
+                }
+            }
+            n
+        } }
+        if left == 0u64 {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(GONE_POLL_MS))
+    }
+}
+
+/// Takes a place in the fleet and hands the session to a worker.
+fn launch(fleet: std.sync.Shared<std.sync.Mutex<Fleet>>, flights: std.sync.Sink<Flight>, spec: mc_mcp.SpawnSpec) -> u64
+    fails { mc_mcp.BackendFailure } {
+    if spec.shm is .Some(asked) {
+        if !mc_core.shm_name_valid(asked) {
+            fail refusal("invalid_shm_name", "a shm channel name must be non-empty, at most 128 bytes, with no spaces or control characters")
+        }
+    }
+    let taken: std.Result<(u64, Flight), mc_mcp.BackendFailure> = std.sync.Shared.with_mutex(fleet) { mut f => {
+        let name = std.text.ascii_lower_str(spec.username)
+        for bot in Roster.views(f.roster) {
+            if bot.active && bot.host == spec.host && bot.port == spec.port && std.text.ascii_lower_str(bot.user) == name {
+                return .Err(refusal("username_in_use", "bot ${bot.id} is on that server as ${bot.user} already"))
+            }
+        }
+        if Roster.admit(mut f.roster, spec.host, spec.port, spec.username) is .Some(id) {
+            let seat = std.sync.Shared.new(Seat {
+                id: id, host: spec.host.clone(), port: spec.port, user: spec.username.clone(),
+                shm: spec.shm.clone(),
+                stop: std.sync.Atomic.new(false),
+            })
+            let mail = std.sync.Channel.new<mc_core.PilotLetter>(mc_core.MAILBOX_LETTERS)
+            f.berths.push_linear(Berth { id: id, seat: seat.share(), mail: std.sync.Channel.sink(mail) })
+            .Ok((id, Flight { seat: seat, mail: mail }))
+        } else {
+            .Err(refusal(mc_mcp.FAIL_BOT_LIMIT, "bot instance limit reached (${f.roster.capacity}); disconnect a bot before spawning another"))
+        }
+    } }
+    match move taken {
+        .Ok((id, flight)) => {
+            // The channel is unbounded and closes only after the last call.
+            if std.sync.Sink.try_send(flights, move flight) is .Err(refused) {
+                match move refused {
+                    .Full { item } => Flight.release(move item),
+                    .Closed { item } => Flight.release(move item),
+                }
+            }
+            id
+        },
+        .Err(failure) => fail failure,
+    }
+}
+
+fn cell_of(at: mc_mcp.BlockPos) -> interact.BlockPos {
+    interact.BlockPos.new(at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+}
+
+fn side_of(face: mc_mcp.Face) -> interact.Face {
+    match face {
+        .Up => interact.Face.Up,
+        .Down => interact.Face.Down,
+        .North => interact.Face.North,
+        .South => interact.Face.South,
+        .East => interact.Face.East,
+        .West => interact.Face.West,
+    }
+}
+
+fn entity_of(id: u64) -> u32 fails { mc_mcp.BackendFailure } {
+    if id > 0x7fff_ffffu64 {
+        fail refusal("unknown_entity", "no entity has the id $id")
+    }
+    id.to_u32()
+}
+
+fn main_hand_only(hand: mc_mcp.Hand) fails { mc_mcp.BackendFailure } {
+    if hand == mc_mcp.Hand.Off {
+        fail unsupported("the off hand is not supported; use the main hand")
+    }
+}
+
+/// The `body_hex` member of a raw packet's payload; no payload is an empty body.
+fn raw_body(payload: std.json.Value) -> str fails { mc_mcp.BackendFailure } {
+    match payload {
+        .Null => "",
+        .Object { .. } => match std.json.Value.get_view(payload, "body_hex") {
+            .Some(.Str { value }) => value.clone(),
+            _ => fail refusal("bad_packet", "payload must be {\"body_hex\": \"...\"}"),
+        },
+        _ => fail refusal("bad_packet", "payload must be {\"body_hex\": \"...\"}"),
+    }
+}
+
+/// Gives one hold on the fleet back. Named, because a layer can only defer a
+/// call to a named function.
+fn release_fleet(move fleet: std.sync.Shared<std.sync.Mutex<Fleet>>) {
+    std.sync.Shared.release_mutex_with(move fleet) { move left => Fleet.release(move left) }
+}
+
+fn release_flights(move flights: std.sync.Channel<Flight>) {
+    std.sync.Channel.close_drain(move flights) { move left => Flight.release(move left) }
+}
+
+fn release_way(move flights: std.sync.Sink<Flight>) {
+    std.sync.Sink.release(move flights)
+}
+
+/// The bots of this process behind the MCP tools.
+layer FleetBackend(
+    move fleet: std.sync.Shared<std.sync.Mutex<Fleet>>, move flights: std.sync.Sink<Flight>
+): mc_mcp.BotBackend needs { std.sys.Clock } {
+    defer release_fleet(move fleet)
+    defer release_way(move flights)
+
+    fn bot_count() -> u64 fails { mc_mcp.BackendFailure } {
+        std.sync.Shared.with_mutex(fleet) { mut f => Roster.count(f.roster) }
+    }
+    fn spawn(spec: mc_mcp.SpawnSpec) -> u64 fails { mc_mcp.BackendFailure } {
+        if spec.auth == mc_mcp.AuthMode.Microsoft {
+            fail refusal("auth_unsupported", "this server only joins in offline mode; microsoft accounts are not supported")
+        }
+        if !valid_mcp_user(spec.username) {
+            fail refusal("invalid_username", "a user name is 1 to 16 letters, digits and underscores")
+        }
+        let problem = spawn_problem(spec.host, spec.port, spec.username)
+        if problem != "" {
+            fail refusal("invalid_server", problem)
+        }
+        let id = launch(fleet, flights, spec)?
+        try {
+            let _ = told(fleet, id, mc_core.PilotAsk.Arrive, JOIN_WAIT_NS)?
+            id
+        } catch {
+            failure => {
+                // A bot that never arrived leaves no trace: its place is free
+                // again before the caller hears about it. One whose session
+                // ended by itself is left to go, so that its own reason stays.
+                let late = failure.code == "bot_unresponsive"
+                if late || !departed(fleet, id, GONE_WAIT_NS) {
+                    let _ = dismiss(fleet, .Some(id))
+                }
+                let target = "${spec.host}:${spec.port}"
+                if late {
+                    fail refusal("join_timeout", "the bot did not get into the world of $target within ${JOIN_WAIT_NS / 1_000_000_000u64} seconds")
+                }
+                let reason = end_reason(fleet, id) ?? failure.code
+                fail refusal(reason, "the bot did not get into the world of $target: $reason")
+            },
+        }
+    }
+    fn disconnect(bot: u64, reason: str) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        if !is_live(fleet, bot) {
+            fail std.sync.Shared.with_mutex(fleet) { mut f => missing(f, bot) }
+        }
+        if !dismiss(fleet, .Some(bot)) {
+            fail refusal("still_stopping", "bot $bot was told to stop and has not let go of its connection yet")
+        }
+        let o = std.json.object()
+        o.push("bot_id", std.json.Value.from_u64(bot))
+        o.push("disconnected", std.json.Value.Bool { value: true })
+        o.push("reason", std.json.Value.Str { value: reason.clone() })
+        o.finish()
+    }
+    fn observe(bot: u64) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        told(fleet, bot, mc_core.PilotAsk.Observe, LOOK_WAIT_NS)?
+    }
+    fn query_blocks(bot: u64, from: mc_mcp.BlockPos, to: mc_mcp.BlockPos) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        told(fleet, bot, mc_core.PilotAsk.Blocks { from: cell_of(from), to: cell_of(to) }, LOOK_WAIT_NS)?
+    }
+    fn query_entities(bot: u64, radius: f64, limit: u64) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        told(fleet, bot, mc_core.PilotAsk.Entities { radius: radius, limit: limit }, LOOK_WAIT_NS)?
+    }
+    fn query_particles(bot: u64, radius: f64, limit: u64) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        told(fleet, bot, mc_core.PilotAsk.Particles { radius: radius, limit: limit }, LOOK_WAIT_NS)?
+    }
+    fn render_view(bot: u64, yaw: f64, pitch: f64, width: u64, height: u64) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        match consult(fleet, bot, mc_core.PilotAsk.Scene, LOOK_WAIT_NS)? {
+            // Drawn on the thread of this call; the bot only made the copy.
+            .Seen(scene) => scene_picture(scene, yaw, pitch, width.to_u32(), height.to_u32()),
+            .Refused { code, message } => fail refusal(code, message),
+            .Told(_) => fail refusal("internal", "the bot answered without a scene"),
+        }
+    }
+    fn move_to(bot: u64, x: f64, y: f64, z: f64, sprint: bool) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        if sprint {
+            fail unsupported("sprinting is not supported; leave sprint out to walk")
+        }
+        let goal = interact.BlockPos.new(x.floor().to_i32(), y.floor().to_i32(), z.floor().to_i32())
+        told(fleet, bot, mc_core.PilotAsk.Move(goal), ACT_WAIT_NS)?
+    }
+    fn look_at(bot: u64, x: f64, y: f64, z: f64) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        told(fleet, bot, mc_core.PilotAsk.Look(interact.Vec3.new(x, y, z)), LOOK_WAIT_NS)?
+    }
+    fn dig(bot: u64, at: mc_mcp.BlockPos, face: mc_mcp.Face, item: str) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        told(fleet, bot, mc_core.PilotAsk.Dig { at: cell_of(at), face: side_of(face), item: item.clone() }, ACT_WAIT_NS)?
+    }
+    fn place(bot: u64, at: mc_mcp.BlockPos, face: mc_mcp.Face, hand: mc_mcp.Hand, item: str) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        main_hand_only(hand)?
+        told(fleet, bot, mc_core.PilotAsk.Place { at: cell_of(at), face: side_of(face), item: item.clone() }, ACT_WAIT_NS)?
+    }
+    fn interact(bot: u64, at: mc_mcp.BlockPos, target: mc_mcp.InteractTarget, entity: u64, hand: mc_mcp.Hand, item: str) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        main_hand_only(hand)?
+        let ask = match target {
+            .Block => mc_core.PilotAsk.Touch { at: cell_of(at), item: item.clone() },
+            .Entity => mc_core.PilotAsk.Greet { entity: entity_of(entity)?, item: item.clone() },
+        }
+        told(fleet, bot, move ask, ACT_WAIT_NS)?
+    }
+    fn craft(bot: u64, item: str, count: u64, table: bool) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        told(fleet, bot, mc_core.PilotAsk.Craft { item: item.clone(), count: count.to_u32(), table: table }, ACT_WAIT_NS)?
+    }
+    fn inventory(bot: u64) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        told(fleet, bot, mc_core.PilotAsk.Inventory, LOOK_WAIT_NS)?
+    }
+    fn trade(_bot: u64, _entity: u64, _index: u64, _count: u64) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        fail unsupported("trading is not supported yet")
+    }
+    fn attack(bot: u64, entity: u64, critical: bool, item: str) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        if critical {
+            fail unsupported("critical hits are not supported; leave critical out for a normal hit")
+        }
+        told(fleet, bot, mc_core.PilotAsk.Hit { entity: entity_of(entity)?, item: item.clone() }, ACT_WAIT_NS)?
+    }
+    fn use_item(bot: u64, hand: mc_mcp.Hand, action: mc_mcp.UseAction, item: str) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        main_hand_only(hand)?
+        told(fleet, bot, mc_core.PilotAsk.Use { item: item.clone(), release: action == mc_mcp.UseAction.Release }, ACT_WAIT_NS)?
+    }
+    fn chat(bot: u64, message: str) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        told(fleet, bot, mc_core.PilotAsk.Say(message.clone()), ACT_WAIT_NS)?
+    }
+    fn raw_packet(bot: u64, packet: str, payload: std.json.Value) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        match mc_core.raw_packet(packet, raw_body(payload)?) {
+            .Ok(body) => told(fleet, bot, mc_core.PilotAsk.Raw(body), LOOK_WAIT_NS)?,
+            .Err(why) => fail refusal("bad_packet", why),
+        }
+    }
+    fn start_trace(_bot: u64, _label: str, _duration_ticks: u64) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        fail unsupported("recording a trace of a live bot is not supported yet")
+    }
+    fn set_policy_mode(bot: u64, mode: mc_mcp.PolicyMode) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        let wanted = match mode {
+            .Manual => mc_core.PilotMode.Manual,
+            .Assist => mc_core.PilotMode.Assist,
+            .Policy => mc_core.PilotMode.Policy,
+        }
+        told(fleet, bot, mc_core.PilotAsk.Steer(wanted), LOOK_WAIT_NS)?
+    }
+    fn set_goal(bot: u64, goal: str, priority: mc_mcp.Priority) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        let word = match priority {
+            .Low => "low",
+            .Normal => "normal",
+            .High => "high",
+        }
+        told(fleet, bot, mc_core.PilotAsk.Goal { text: goal.clone(), priority: word }, LOOK_WAIT_NS)?
+    }
+    fn wait_event(bot: u64, event: str, timeout_ms: u64) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        let ask = mc_core.PilotAsk.Await { want: mc_core.happening_of(event), ticks: (timeout_ms / TICK_MS).to_u32() }
+        told(fleet, bot, move ask, timeout_ms * 1_000_000u64 + LOOK_WAIT_NS)?
+    }
+    fn release_all() {
+        let _ = dismiss(fleet, .None)
+    }
+}
+
+// ── the server ──────────────────────────────────────────────────────────────
+
+/// Largest request a client may send. No tool takes more than a few kilobytes.
+const MCP_PAYLOAD_MAX: u64 = 1048576u64
+
+/// Writes a line for the operator. Standard output carries the protocol and
+/// nothing else.
+fn note(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(text) ?? ()
+}
+
+/// `bloodcraft mcp`: serves MCP until the client leaves or a signal says so, and
+/// answers the exit code. `main` calls it directly, like [[run_daemon]].
+pub fn run_mcp(args: std.Vec<str>) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Signals, std.tasks.Tasks, mc_core.Shm,
+    } {
+    match plan_mcp(args) {
+        Result.Ok { value: plan } => serve_mcp(plan),
+        Result.Err { error: refused } => {
+            note(refused.text)
+            refused.code
+        },
+    }
+}
+
+fn serve_mcp(plan: McpPlan) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Signals, std.tasks.Tasks, mc_core.Shm,
+    } {
+    // The bot threads start before the transport opens its own watcher. This
+    // one makes sure that they leave the signals alone too.
+    let opened: std.Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([.Int, .Term])?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(guard) = move opened else {
+        note("mcp: cannot watch for signals\n")
+        return EXIT_FAILED
+    }
+    defer close_guard(move guard)
+    let fleet = std.sync.Shared.new_mutex(Fleet {
+        roster: Roster.of(plan.max_bots),
+        berths: std.Vec.new_linear<Berth>(),
+    })
+    let flights = std.sync.Channel.new<Flight>(0u64)
+    let code = EXIT_OK
+    scope {
+        // One thread for every bot there may be, waiting until it is needed.
+        let workers: std.Vec<std.tasks.Task<(), std.tasks.NoError>> = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..plan.max_bots {
+            workers.push_linear(fork { flight_worker(flights, fleet) })
+        }
+        provide { FleetBackend(fleet.share(), std.sync.Channel.sink(flights)) } {
+            code = serve_transport(plan)
+        }
+        std.sync.Channel.close(flights)
+        std.Vec.drain_with(move workers) { move worker => std.tasks.Task.join_ok(move worker) }
+    }
+    release_flights(move flights)
+    release_fleet(move fleet)
+    code
+}
+
+/// Serves over the transport of the plan. It returns after every bot was told
+/// to stop.
+fn serve_transport(plan: McpPlan) -> u8
+    needs {
+        mc_mcp.BotBackend, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+    } {
+    let config = mc_mcp.TransportConfig {
+        options: mc_mcp.ServerOptions { max_bots: plan.max_bots, raw_packet: plan.raw_packets },
+        ..mc_mcp.TransportConfig.default()
+    }.with_max_payload_bytes(MCP_PAYLOAD_MAX)
+    let served = match plan.transport {
+        .Stdio => mc_mcp.serve_stdio_with(config),
+        .Sse(port) => {
+            let server = try {
+                mc_mcp.SseServer.open(port, config)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    note("mcp: cannot listen on 127.0.0.1:$port\n")
+                    return EXIT_FAILED
+                },
+            }
+            note("mcp: listening on http://127.0.0.1:${server.local_port()}/sse\n")
+            let code = server.serve()
+            mc_mcp.SseServer.close(move server)
+            code
+        },
+    }
+    if served == 0u8 { EXIT_OK } else { EXIT_FAILED }
+}
+
+fn close_guard(move guard: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    std.sys.Signals.close(move guard) ?? ()
+}

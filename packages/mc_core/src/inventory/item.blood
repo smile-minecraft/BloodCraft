@@ -129,7 +129,10 @@ pub fn split(item: Item, n: u32) -> (Item, Item) {
     if is_empty(item) || take == 0u32 {
         (empty(), item)
     } else {
-        (Item { id: item.id, count: take }, Item { id: item.id, count: item.count - take })
+        // An emptied slot has no item id: the server says so, and a comparison
+        // with its answer has to agree.
+        let rest = if take == item.count { empty() } else { Item { id: item.id, count: item.count - take } }
+        (Item { id: item.id, count: take }, rest)
     }
 }
 

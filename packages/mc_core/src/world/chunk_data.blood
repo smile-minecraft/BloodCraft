@@ -82,33 +82,55 @@ fn wire_words(entries: u64, bits: u64) -> u64 {
     (entries + per_word - 1u64) / per_word
 }
 
-/// The entry at `idx`, read out of the word that holds it.
-@inline
-fn wire_get(words: [u64], bits: u64, idx: u64) -> u64 {
-    if bits == 0u64 {
-        return 0u64
-    }
-    let per_word = 64u64 / bits
-    let word = idx / per_word
-    let shift = (idx % per_word) * bits
-    (words[word] >> shift) & ((1u64 << bits) - 1u64)
-}
-
-@inline
-fn storage_set(mut words: [u64], bits: u64, idx: u64, value: u64) {
-    let per_word = 64u64 / bits
-    let word = idx / per_word
-    let shift = (idx % per_word) * bits
+/// Refuses 4096 packed palette indices when one is past a palette of `len`.
+///
+/// Both this and `repack` walk whole words instead of dividing for every
+/// entry: a chunk column is about a hundred thousand entries, and walking into
+/// new ground brings a row of columns in a single tick.
+fn check_indices(words: [u64], bits: u64, len: u64) fails { ChunkDataError } {
     let mask = (1u64 << bits) - 1u64
-    words[word] = (words[word] & ~(mask << shift)) | ((value & mask) << shift)
+    if len > mask { return }
+    let per_word = 64u64 / bits
+    let idx = 0u64
+    for w in 0..words.len() {
+        let word = words[w]
+        let last = if idx + per_word < 4096u64 { idx + per_word } else { 4096u64 }
+        while idx < last {
+            let value = word & mask
+            if value >= len {
+                fail ChunkDataError.BadPaletteIndex { at: idx, index: value, len: len }
+            }
+            word = word >> bits
+            idx = idx + 1u64
+        }
+    }
 }
 
-fn blank_words(count: u64) -> Vec<u64> {
-    let words = Vec.with_capacity<u64>(count)
-    for _ in 0..count {
-        words.push(0u64)
+/// 4096 entries of `from` bits packed again at `to` bits, in the same order.
+fn repack(words: [u64], from: u64, to: u64) -> Vec<u64> {
+    let mask = (1u64 << from) - 1u64
+    let per_word = 64u64 / from
+    let out = Vec.with_capacity<u64>(wire_words(4096u64, to))
+    let full = (64u64 / to) * to
+    let filling = 0u64
+    let shift = 0u64
+    let idx = 0u64
+    for w in 0..words.len() {
+        let word = words[w]
+        let last = if idx + per_word < 4096u64 { idx + per_word } else { 4096u64 }
+        while idx < last {
+            filling = filling | ((word & mask) << shift)
+            shift = shift + to
+            if shift == full {
+                out.push(filling)
+                filling = 0u64
+                shift = 0u64
+            }
+            word = word >> from
+            idx = idx + 1u64
+        }
     }
-    words
+    out
 }
 
 /// Reads one paletted container's palette and raw data words for `entries`
@@ -162,23 +184,11 @@ fn build_section(move palette: Palette, bits: u8, move words: Vec<u64>) -> Secti
     let len = Palette.len(palette)
     let target_bits = Palette.bits_for_len(len).to_u64()
     let kept: Vec<u64> = if bits.to_u64() == target_bits {
-        for idx in 0..4096u64 {
-            let value = wire_get(words.view_of(), bits.to_u64(), idx)
-            if value >= len {
-                fail ChunkDataError.BadPaletteIndex { at: idx, index: value, len: len }
-            }
-        }
+        check_indices(words.view_of(), bits.to_u64(), len)?
         move words
     } else {
-        let out = blank_words(wire_words(4096u64, target_bits))
-        for idx in 0..4096u64 {
-            let value = wire_get(words.view_of(), bits.to_u64(), idx)
-            if value >= len {
-                fail ChunkDataError.BadPaletteIndex { at: idx, index: value, len: len }
-            }
-            storage_set(mut out, target_bits, idx, value)
-        }
-        move out
+        check_indices(words.view_of(), bits.to_u64(), len)?
+        repack(words.view_of(), bits.to_u64(), target_bits)
     }
     Section.from_storage(move palette, move kept)
 }
@@ -189,11 +199,7 @@ fn build_direct_section(bits: u8, move words: Vec<u64>) -> Section {
     if bits == 32u8 {
         return Section.from_storage(Palette.Direct, move words)
     }
-    let out = blank_words(2048u64)
-    for idx in 0..4096u64 {
-        let value = wire_get(words.view_of(), bits.to_u64(), idx)
-        storage_set(mut out, 32u64, idx, value)
-    }
+    let out = repack(words.view_of(), bits.to_u64(), 32u64)
     Section.from_storage(Palette.Direct, move out)
 }
 

@@ -49,13 +49,12 @@ pub fn block_y(i: BlockIndex) -> LocalCoord {
 
 /// Floor division by 16, so a negative coordinate lands in the cell below zero.
 pub fn chunk_of(v: i64) -> i64 {
-    if v >= 0i64 { v / 16i64 } else { (v - 15i64) / 16i64 }
+    v >> 4i64
 }
 
 /// `v - chunk_of(v) * 16`, always 0..15, negative coordinates included.
 pub fn local_of(v: i64) -> LocalCoord {
-    let local = v - world.chunk_of(v) * 16i64
-    world.LocalCoord(local.to_u8())
+    world.LocalCoord((v & 15i64).to_u8())
 }
 
 /// A checked world coordinate; traps when the value is outside the border.

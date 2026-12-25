@@ -40,6 +40,7 @@ priv struct RuntimeState {
     resource_packs: u64
     teleports: u64
     chunk_batches: u64
+    done: bool
 }
 
 priv enum FrameTry {
@@ -49,7 +50,10 @@ priv enum FrameTry {
 }
 
 priv enum FrameRead {
-    Frame { body: Vec<u8>, rest: Vec<u8> }
+    /// `raw` is the frame exactly as it arrived, length prefix and compressed
+    /// stream included: it is what a recording writes down, so a replay re-runs
+    /// the framing and the inflate on the same bytes.
+    Frame { body: Vec<u8>, raw: Vec<u8>, rest: Vec<u8> }
     Idle { rest: Vec<u8> }
     Cancelled { rest: Vec<u8> }
     Closed { rest: Vec<u8> }
@@ -112,9 +116,49 @@ fn try_extract_frame(pending: [u8], compression: CompressionMode) -> FrameTry {
 /// Every outcome that is not a whole frame returns the bytes it holds in
 /// `rest`, so a partial frame is never lost: the caller decides what a timeout
 /// with half a frame on hand means.
-fn read_frame(link: WireLink, buffered: [u8], compression: CompressionMode, timeout_ns: u64, poll_ns: u64) -> FrameRead needs { Wire, std.tasks.Tasks, std.sys.Clock } {
-    let pending = Vec.new<u8>()
-    pending.push_bytes(buffered)
+const RX_INIT_CAP: u64 = 32768u64
+const RX_COMPACT_MIN_USED: u64 = 8192u64
+
+priv struct RxBuffer {
+    buf: Vec<u8>
+    used: u64
+}
+
+fn rx_new() -> RxBuffer {
+    RxBuffer { buf: Vec.with_capacity<u8>(RX_INIT_CAP), used: 0u64 }
+}
+
+fn rx_unread(rx: RxBuffer) -> [u8] {
+    rx.buf.view_of()[rx.used..rx.buf.len()]
+}
+
+/// Reclaims consumed prefix bytes in amortized O(1) per byte: O(1) clear when
+/// drained, and shifting only when at least half of the buffer is consumed and
+/// exceeds [[RX_COMPACT_MIN_USED]].
+fn rx_compact(mut rx: RxBuffer) {
+    let len = rx.buf.len()
+    if rx.used == len {
+        rx.buf.clear()
+        rx.used = 0u64
+    } else if rx.used >= RX_COMPACT_MIN_USED && rx.used >= len - rx.used {
+        let rem = len - rx.used
+        rx.buf.copy_within(0u64, rx.used, rem)
+        rx.buf.truncate(rem)
+        rx.used = 0u64
+    }
+}
+
+priv enum RxRead {
+    /// `start..end` in `rx.buf` holds the raw frame bytes.
+    Frame { body: Vec<u8>, start: u64, end: u64 }
+    Idle
+    Cancelled
+    Closed
+    Io
+    Malformed
+}
+
+fn read_frame_rx(link: WireLink, mut rx: RxBuffer, compression: CompressionMode, timeout_ns: u64, poll_ns: u64) -> RxRead needs { Wire, std.tasks.Tasks, std.sys.Clock } {
     // A zero poll slice would hand `Wire.recv` an unbounded wait, which is what
     // this budget exists to prevent.
     let slice = if poll_ns == 0u64 { timeout_ns } else if poll_ns > timeout_ns { timeout_ns } else { poll_ns }
@@ -124,26 +168,27 @@ fn read_frame(link: WireLink, buffered: [u8], compression: CompressionMode, time
     let frozen = 0u64
     loop {
         if std.tasks.scope_cancelled() {
-            return FrameRead.Cancelled { rest: pending }
+            return RxRead.Cancelled
         }
-        match try_extract_frame(pending.slice(0u64, pending.len()), compression) {
+        match try_extract_frame(rx_unread(rx), compression) {
             .NeedMore => (),
-            .Malformed { .. } => return FrameRead.Malformed { rest: pending },
+            .Malformed { .. } => return RxRead.Malformed,
             .Complete { body, consumed } => {
-                let len = pending.len()
-                let rest = pending.slice(consumed, len)
-                return FrameRead.Frame { body: body, rest: rest }
+                let start = rx.used
+                rx.used = start + consumed
+                return RxRead.Frame { body: body, start: start, end: start + consumed }
             },
         }
         let elapsed = std.sys.Clock.now() - started
         let spent = if elapsed > frozen { elapsed } else { frozen }
         if spent >= timeout_ns {
-            return FrameRead.Idle { rest: pending }
+            return RxRead.Idle
         }
         let left = timeout_ns - spent
         let wait = if slice < left { slice } else { left }
+        rx_compact(mut rx)
         let before = std.sys.Clock.now()
-        match Wire.recv(link, wait, mut pending) {
+        match Wire.recv(link, wait, mut rx.buf) {
             .Data => {
                 if std.sys.Clock.now() == before {
                     frozen = frozen + wait
@@ -155,9 +200,27 @@ fn read_frame(link: WireLink, buffered: [u8], compression: CompressionMode, time
                     frozen = frozen + wait
                 }
             },
-            .Closed => return FrameRead.Closed { rest: pending },
-            .Failed => return FrameRead.Io { rest: pending },
+            .Closed => return RxRead.Closed,
+            .Failed => return RxRead.Io,
         }
+    }
+}
+
+fn read_frame(link: WireLink, buffered: [u8], compression: CompressionMode, timeout_ns: u64, poll_ns: u64) -> FrameRead needs { Wire, std.tasks.Tasks, std.sys.Clock } {
+    let rx = RxBuffer { buf: Vec.with_capacity<u8>(buffered.len()), used: 0u64 }
+    rx.buf.push_bytes(buffered)
+    match read_frame_rx(link, mut rx, compression, timeout_ns, poll_ns) {
+        .Frame { body, start, end } => {
+            let raw = Vec.with_capacity<u8>(end - start)
+            raw.push_bytes(rx.buf.view_of()[start..end])
+            let rest = rx.buf.slice(rx.used, rx.buf.len())
+            FrameRead.Frame { body: body, raw: raw, rest: rest }
+        },
+        .Idle => FrameRead.Idle { rest: rx.buf.slice(rx.used, rx.buf.len()) },
+        .Cancelled => FrameRead.Cancelled { rest: rx.buf.slice(rx.used, rx.buf.len()) },
+        .Closed => FrameRead.Closed { rest: rx.buf.slice(rx.used, rx.buf.len()) },
+        .Io => FrameRead.Io { rest: rx.buf.slice(rx.used, rx.buf.len()) },
+        .Malformed => FrameRead.Malformed { rest: rx.buf.slice(rx.used, rx.buf.len()) },
     }
 }
 
@@ -193,9 +256,25 @@ fn send_body(link: WireLink, rt: RuntimeState, body: Vec<u8>) -> RuntimeState ne
     }
 }
 
-fn deliver(hook: |PlayEvent| -> PlayApply from {}, event: PlayEvent) -> () fails { SessionError } {
-    if hook(event) == PlayApply.BadChunk {
-        fail SessionError.ChunkDecode
+fn send_all(link: WireLink, rt: RuntimeState, move bodies: Vec<Vec<u8>>) -> RuntimeState needs { Wire } fails { SessionError } {
+    let out = rt
+    for body in move bodies {
+        out = send_body(link, out, body)?
+    }
+    out
+}
+
+fn deliver(link: WireLink, rt: RuntimeState, hook: |PlayInput| -> PlayReply from {}, move event: PlayEvent) -> RuntimeState needs { Wire } fails { SessionError } {
+    match hook(PlayInput.Event(event)) {
+        .Ok => rt,
+        .BadChunk => fail SessionError.ChunkDecode,
+        .Send(body) => send_body(link, rt, body)?,
+        .SendAll(bodies) => send_all(link, rt, move bodies)?,
+        .Done => {
+            let out = rt
+            out.done = true
+            out
+        },
     }
 }
 
@@ -252,7 +331,7 @@ fn handle_login(link: WireLink, rt: RuntimeState, p: PacketView) -> RuntimeState
     }
 }
 
-fn handle_config(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayEvent| -> PlayApply from {}) -> RuntimeState needs { Wire } fails { SessionError } {
+fn handle_config(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayInput| -> PlayReply from {}) -> RuntimeState needs { Wire } fails { SessionError } {
     if p.id == std.u16.to_u32(PACKET_CONFIGURATION_TO_CLIENT_SELECT_KNOWN_PACKS_ID) {
         let r = do_action(rt, .RecvConfigSelectKnownPacks)?
         let r = send_body(link, r, encode_config_select_known_packs())?
@@ -317,7 +396,9 @@ fn handle_config(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayEve
         }
         let r = do_action(rt, .RecvConfigRegistryData)?
         for rec in records {
-            deliver(hook, PlayEvent.DimensionType { id: rec.id, name: rec.name.clone(), min_y: rec.min_y, height: rec.height })?
+            if !r.done {
+                r = deliver(link, r, hook, PlayEvent.DimensionType { id: rec.id, name: rec.name.clone(), min_y: rec.min_y, height: rec.height })?
+            }
         }
         r
     } else if p.id == std.u16.to_u32(PACKET_CONFIGURATION_TO_CLIENT_TAGS_ID) {
@@ -333,7 +414,7 @@ fn handle_config(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayEve
     }
 }
 
-fn handle_play(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayEvent| -> PlayApply from {}) -> RuntimeState needs { Wire } fails { SessionError } {
+fn handle_play(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayInput| -> PlayReply from {}) -> RuntimeState needs { Wire } fails { SessionError } {
     if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_LOGIN_ID) {
         let body = p.body.slice(0u64, p.body.len())
         let (login, next) = try {
@@ -345,7 +426,7 @@ fn handle_play(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayEvent
             fail SessionError.Protocol
         }
         let r = do_action(rt, .RecvPlayLogin)?
-        deliver(hook, PlayEvent.Login { dimension: login.world_state.dimension, name: login.world_state.name })?
+        let r = deliver(link, r, hook, PlayEvent.Login { dimension: login.world_state.dimension, name: login.world_state.name, entity_id: login.entity_id })?
         send_body(link, r, encode_play_player_loaded())?
     } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_RESPAWN_ID) {
         let body = p.body.slice(0u64, p.body.len())
@@ -357,8 +438,7 @@ fn handle_play(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayEvent
         if next != p.body.len() {
             fail SessionError.Protocol
         }
-        deliver(hook, PlayEvent.Respawn { dimension: respawn.world_state.dimension, name: respawn.world_state.name })?
-        rt
+        deliver(link, rt, hook, PlayEvent.Respawn { dimension: respawn.world_state.dimension, name: respawn.world_state.name })?
     } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_MAP_CHUNK_ID) {
         let body = p.body.slice(0u64, p.body.len())
         let (chunk, next) = try {
@@ -369,8 +449,7 @@ fn handle_play(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayEvent
         if next != p.body.len() {
             fail SessionError.Protocol
         }
-        deliver(hook, PlayEvent.Chunk(chunk))?
-        rt
+        deliver(link, rt, hook, PlayEvent.Chunk(chunk))?
     } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_UNLOAD_CHUNK_ID) {
         let body = p.body.slice(0u64, p.body.len())
         let (unload, next) = try {
@@ -381,8 +460,7 @@ fn handle_play(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayEvent
         if next != p.body.len() {
             fail SessionError.Protocol
         }
-        deliver(hook, PlayEvent.UnloadChunk(unload))?
-        rt
+        deliver(link, rt, hook, PlayEvent.UnloadChunk(unload))?
     } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_BLOCK_CHANGE_ID) {
         let body = p.body.slice(0u64, p.body.len())
         let (change, next) = try {
@@ -393,8 +471,7 @@ fn handle_play(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayEvent
         if next != p.body.len() {
             fail SessionError.Protocol
         }
-        deliver(hook, PlayEvent.BlockChange(change))?
-        rt
+        deliver(link, rt, hook, PlayEvent.BlockChange(change))?
     } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_MULTI_BLOCK_CHANGE_ID) {
         let body = p.body.slice(0u64, p.body.len())
         let (change, next) = try {
@@ -405,8 +482,7 @@ fn handle_play(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayEvent
         if next != p.body.len() {
             fail SessionError.Protocol
         }
-        deliver(hook, PlayEvent.MultiBlockChange(change))?
-        rt
+        deliver(link, rt, hook, PlayEvent.MultiBlockChange(change))?
     } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_CHUNK_BATCH_FINISHED_ID) {
         let body = p.body.slice(0u64, p.body.len())
         let (batch_size, next) = try {
@@ -445,16 +521,21 @@ fn handle_play(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayEvent
         out.pings = r.pings + 1u64
         out
     } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_POSITION_ID) {
-        let teleport_id = match packet_var_u32(p) {
-            Option.Some(v) => v,
-            Option.None => fail SessionError.Protocol,
+        let body = p.body.slice(0u64, p.body.len())
+        let (pos, next) = try {
+            get_play_position(body, p.fields_at)?
+        } catch {
+            _ => fail SessionError.Protocol
+        }
+        if next != p.body.len() {
+            fail SessionError.Protocol
         }
         let r = do_action(rt, .RecvPlayPosition)?
-        let r = send_body(link, r, encode_play_teleport_confirm(teleport_id))?
+        let r = send_body(link, r, encode_play_teleport_confirm(pos.teleport_id))?
         let r = do_action(r, .SendPlayTeleportConfirm)?
         let out = r
         out.teleports = r.teleports + 1u64
-        out
+        deliver(link, out, hook, PlayEvent.Position(pos))?
     } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_START_CONFIGURATION_ID) {
         let r = do_action(rt, .RecvPlayStartConfiguration)?
         let r = send_body(link, r, encode_play_configuration_acknowledged())?
@@ -477,12 +558,169 @@ fn handle_play(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayEvent
         let out = r
         out.resource_packs = r.resource_packs + 1u64
         out
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ANIMATION_ID) {
+        let body = p.body.slice(0u64, p.body.len())
+        let (animation, next) = try {
+            get_play_animation(body, p.fields_at)?
+        } catch {
+            _ => fail SessionError.Protocol
+        }
+        if next != p.body.len() {
+            fail SessionError.Protocol
+        }
+        deliver(link, rt, hook, PlayEvent.Animation(animation))?
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ACKNOWLEDGE_PLAYER_DIGGING_ID) {
+        let body = p.body.slice(0u64, p.body.len())
+        let (ack, next) = try {
+            get_play_ack_player_digging(body, p.fields_at)?
+        } catch {
+            _ => fail SessionError.Protocol
+        }
+        if next != p.body.len() {
+            fail SessionError.Protocol
+        }
+        deliver(link, rt, hook, PlayEvent.BlockChangedAck { sequence: ack.sequence_id })?
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_BLOCK_BREAK_ANIMATION_ID) {
+        let body = p.body.slice(0u64, p.body.len())
+        let (entity_id, location, stage, next) = try {
+            get_play_block_break_animation(body, p.fields_at)?
+        } catch {
+            _ => fail SessionError.Protocol
+        }
+        if next != p.body.len() {
+            fail SessionError.Protocol
+        }
+        deliver(link, rt, hook, PlayEvent.BlockBreakAnimation {
+            entity_id: entity_id,
+            x: location.x,
+            y: location.y,
+            z: location.z,
+            stage: stage,
+        })?
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_DAMAGE_EVENT_ID) {
+        let body = p.body.slice(0u64, p.body.len())
+        let (entity_id, source_type, source_cause, source_direct, next) = try {
+            get_play_damage_event(body, p.fields_at)?
+        } catch {
+            _ => fail SessionError.Protocol
+        }
+        if next != p.body.len() {
+            fail SessionError.Protocol
+        }
+        deliver(link, rt, hook, PlayEvent.DamageEvent {
+            entity_id: entity_id,
+            source_type: source_type,
+            source_cause: source_cause,
+            source_direct: source_direct,
+        })?
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ENTITY_STATUS_ID) {
+        let body = p.body.slice(0u64, p.body.len())
+        let (status, next) = try {
+            get_play_entity_status(body, p.fields_at)?
+        } catch {
+            _ => fail SessionError.Protocol
+        }
+        if next != p.body.len() {
+            fail SessionError.Protocol
+        }
+        deliver(link, rt, hook, PlayEvent.EntityStatus(status))?
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_HURT_ANIMATION_ID) {
+        let body = p.body.slice(0u64, p.body.len())
+        let (entity_id, yaw, next) = try {
+            get_play_hurt_animation(body, p.fields_at)?
+        } catch {
+            _ => fail SessionError.Protocol
+        }
+        if next != p.body.len() {
+            fail SessionError.Protocol
+        }
+        deliver(link, rt, hook, PlayEvent.HurtAnimation { entity_id: entity_id, yaw: yaw })?
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_WORLD_EVENT_ID) {
+        let body = p.body.slice(0u64, p.body.len())
+        let (event, next) = try {
+            get_play_world_event(body, p.fields_at)?
+        } catch {
+            _ => fail SessionError.Protocol
+        }
+        if next != p.body.len() {
+            fail SessionError.Protocol
+        }
+        deliver(link, rt, hook, PlayEvent.WorldEvent(event))?
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_WORLD_PARTICLES_ID) {
+        let body = p.body.slice(0u64, p.body.len())
+        let (burst, next) = try {
+            get_play_world_particles(body, p.fields_at)?
+        } catch {
+            _ => fail SessionError.Protocol
+        }
+        if next != p.body.len() {
+            fail SessionError.Protocol
+        }
+        deliver(link, rt, hook, PlayEvent.WorldParticles(burst))?
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ENTITY_VELOCITY_ID) {
+        let body = p.body.slice(0u64, p.body.len())
+        let (entity_id, velocity, next) = try {
+            get_play_entity_velocity(body, p.fields_at)?
+        } catch {
+            _ => fail SessionError.Protocol
+        }
+        if next != p.body.len() {
+            fail SessionError.Protocol
+        }
+        deliver(link, rt, hook, PlayEvent.EntityVelocity {
+            entity_id: entity_id,
+            x: velocity.x,
+            y: velocity.y,
+            z: velocity.z,
+        })?
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ENTITY_UPDATE_ATTRIBUTES_ID) {
+        let body = p.body.slice(0u64, p.body.len())
+        let (entity_id, values, next) = try {
+            get_play_entity_update_attributes(body, p.fields_at)?
+        } catch {
+            _ => fail SessionError.Protocol
+        }
+        if next != p.body.len() {
+            fail SessionError.Protocol
+        }
+        deliver(link, rt, hook, PlayEvent.EntityAttributes { entity_id: entity_id, values: values })?
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_SPAWN_ENTITY_ID) {
+        let body = p.body.slice(0u64, p.body.len())
+        let (spawn, next) = try {
+            get_play_spawn_entity(body, p.fields_at)?
+        } catch {
+            _ => fail SessionError.Protocol
+        }
+        if next != p.body.len() {
+            fail SessionError.Protocol
+        }
+        deliver(link, rt, hook, PlayEvent.SpawnEntity {
+            entity_id: spawn.entity_id,
+            entity_type: spawn.entity_type,
+            x: spawn.x,
+            y: spawn.y,
+            z: spawn.z,
+        })?
+    } else if p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ENTITY_DESTROY_ID) {
+        let body = p.body.slice(0u64, p.body.len())
+        let (destroy, next) = try {
+            get_play_entity_destroy(body, p.fields_at)?
+        } catch {
+            _ => fail SessionError.Protocol
+        }
+        if next != p.body.len() {
+            fail SessionError.Protocol
+        }
+        deliver(link, rt, hook, PlayEvent.EntityDestroy { entity_ids: destroy.entity_ids })?
     } else {
-        rt
+        match state_event(p)? {
+            Option.Some(event) => deliver(link, rt, hook, move event)?,
+            Option.None => rt,
+        }
     }
 }
 
-fn handle_packet(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayEvent| -> PlayApply from {}) -> RuntimeState needs { Wire } fails { SessionError } {
+fn handle_packet(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayInput| -> PlayReply from {}) -> RuntimeState needs { Wire } fails { SessionError } {
     match rt.model.phase {
         .Login => handle_login(link, rt, p)?,
         .Configuration => handle_config(link, rt, p, hook)?,
@@ -493,6 +731,25 @@ fn handle_packet(link: WireLink, rt: RuntimeState, p: PacketView, hook: |PlayEve
 }
 
 fn drive_loop(link: WireLink, host: str, port: u16, username: str, heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>, hook: |PlayEvent| -> PlayApply from {}) -> RuntimeState needs { Wire, std.tasks.Tasks, std.sys.Clock } fails { SessionError } {
+    provide { Tap = Tap.Off } {
+        drive_loop_tick(link, host, port, username, heartbeat_ns, deadline, max_frames, 0u64, |input| -> PlayReply {
+            match input {
+                .Tick => PlayReply.Ok,
+                .Event(event) => match hook(event) {
+                    .Ok => PlayReply.Ok,
+                    .BadChunk => PlayReply.BadChunk,
+                },
+            }
+        })?
+    }
+}
+
+/// The longest one read waits before the loop looks at its budgets again. It
+/// bounds how late a cancelled session notices, not when a tick starts: a read
+/// never waits past the next tick.
+const SESSION_POLL_NS: u64 = 100_000_000u64
+
+fn drive_loop_tick(link: WireLink, host: str, port: u16, username: str, heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>, tick_ns: u64, hook: |PlayInput| -> PlayReply from {}) -> RuntimeState needs { Wire, Tap, std.tasks.Tasks, std.sys.Clock } fails { SessionError } {
     let rt = RuntimeState {
         model: session_initial(),
         comp: CompressionMode.Off,
@@ -503,64 +760,102 @@ fn drive_loop(link: WireLink, host: str, port: u16, username: str, heartbeat_ns:
         resource_packs: 0u64,
         teleports: 0u64,
         chunk_batches: 0u64,
+        done: false,
     }
     let rt = send_body(link, rt, encode_handshake(host, port))?
     let rt = do_action(rt, .SendHandshake)?
     let uuid = offline_uuid(username)
     let rt = send_body(link, rt, encode_login_start(username, uuid.slice(0u64, uuid.len())))?
-    let pending = Vec.new<u8>()
+    // Reuse a single receive buffer and advance `rx.used` across frames so
+    // buffered bursts are drained in linear time without per-frame shifts.
+    let rx = rx_new()
+    let started = std.sys.Clock.now()
+    let last_rx = started
+    let next_tick = started + tick_ns
     loop {
         match max_frames {
             Option.Some(limit) => if rt.received >= limit { return rt },
             Option.None => (),
         }
+        if tick_ns > 0u64 {
+            let tick_now = std.sys.Clock.now()
+            while tick_now >= next_tick {
+                Tap.tick()
+                match hook(PlayInput.Tick) {
+                    .Ok => (),
+                    .BadChunk => fail SessionError.ChunkDecode,
+                    .Send(body) => {
+                        rt = send_body(link, rt, body)?
+                    },
+                    .SendAll(bodies) => {
+                        rt = send_all(link, rt, move bodies)?
+                    },
+                    .Done => return rt,
+                }
+                next_tick = next_tick + tick_ns
+            }
+        }
         let now = std.sys.Clock.now()
-        let timeout_ns = match deadline {
+        let timeout_ns = heartbeat_ns
+        match deadline {
             Option.Some(dl) => {
                 if now >= dl { return rt }
                 let remaining = dl - now
-                if remaining < heartbeat_ns { remaining } else { heartbeat_ns }
+                if remaining < timeout_ns { timeout_ns = remaining }
             },
-            Option.None => heartbeat_ns,
+            Option.None => (),
         }
-        let raced = read_frame(link, pending.slice(0u64, pending.len()), rt.comp, timeout_ns, 1_000_000u64)
+        let hb_edge = last_rx + heartbeat_ns
+        if now < hb_edge {
+            let hb_rem = hb_edge - now
+            if hb_rem < timeout_ns { timeout_ns = hb_rem }
+        } else {
+            timeout_ns = 0u64
+        }
+        if tick_ns > 0u64 && now < next_tick {
+            let tick_rem = next_tick - now
+            if tick_rem < timeout_ns { timeout_ns = tick_rem }
+        }
+        let raced = match try_extract_frame(rx_unread(rx), rt.comp) {
+            .Complete { body, consumed } => {
+                let start = rx.used
+                rx.used = start + consumed
+                RxRead.Frame { body: body, start: start, end: start + consumed }
+            },
+            _ => read_frame_rx(link, mut rx, rt.comp, timeout_ns, SESSION_POLL_NS),
+        }
         match raced {
-            .Frame { body, rest } => {
-                let next_pending = rest
+            .Frame { body, start, end } => {
+                Tap.frame(rx.buf.view_of()[start..end])
                 let p = match packet_view(move body) {
                     Option.Some(v) => v,
                     Option.None => fail SessionError.Protocol,
                 }
                 let next_rt = handle_packet(link, rt, p, hook)?
+                last_rx = std.sys.Clock.now()
                 rt = note_received(next_rt)
-                pending = next_pending
+                if rt.done { return rt }
             },
-            .Idle { rest } => {
-                let _gone = rest
+            .Idle => {
+                let now2 = std.sys.Clock.now()
                 match deadline {
-                    Option.Some(dl) => if std.sys.Clock.now() >= dl { return rt },
+                    Option.Some(dl) => if now2 >= dl { return rt },
                     Option.None => (),
                 }
-                let _closed = do_action(rt, .HeartbeatTimeout)?
-                fail SessionError.HeartbeatTimeout
+                if tick_ns > 0u64 && now2 < last_rx + heartbeat_ns {
+                    // woke up on a tick boundary; loop back to run the ticks
+                } else {
+                    let _closed = do_action(rt, .HeartbeatTimeout)?
+                    fail SessionError.HeartbeatTimeout
+                }
             },
-            .Cancelled { rest } => {
-                let _gone = rest
-                fail SessionError.Cancelled
-            },
-            .Closed { rest } => {
-                let _gone = rest
+            .Cancelled => fail SessionError.Cancelled,
+            .Closed => {
                 let _closed = do_action(rt, .PeerClosed)?
                 fail SessionError.ConnectionClosed
             },
-            .Io { rest } => {
-                let _gone = rest
-                fail SessionError.Transport
-            },
-            .Malformed { rest } => {
-                let _gone = rest
-                fail SessionError.Protocol
-            },
+            .Io => fail SessionError.Transport,
+            .Malformed => fail SessionError.Protocol,
         }
     }
     rt
@@ -610,6 +905,53 @@ pub fn run_offline_with(host: str, port: u16, username: str, heartbeat_ns: u64, 
     driven
 }
 
+/// Same as `run_offline_with`, but the session loop also ticks the hook every
+/// `tick_ns` nanoseconds with `PlayInput.Tick`, letting the hook send packets or
+/// end the session from the tick path.
+pub fn run_offline_loop(host: str, port: u16, username: str, heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>, tick_ns: u64, hook: |PlayInput| -> PlayReply from {}) -> SessionReport needs { Wire, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { SessionError } {
+    provide { Tap = Tap.Off } {
+        run_offline_loop_tapped(host, port, username, heartbeat_ns, deadline, max_frames, tick_ns, hook)?
+    }
+}
+
+/// Same as `run_offline_loop`, but the caller decides what the tick loop taps:
+/// provide [[Tap.Capture]] and every frame and every tick lands in its log.
+pub fn run_offline_loop_tapped(host: str, port: u16, username: str, heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>, tick_ns: u64, hook: |PlayInput| -> PlayReply from {}) -> SessionReport needs { Wire, Tap, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { SessionError } {
+    let ip = try {
+        std.sys.Ipv4Addr.parse(host)?
+    } catch {
+        _ => fail SessionError.BadHost
+    }
+    let fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.v4(ip, port), Option.None)?
+    } catch {
+        _ => fail SessionError.ConnectFailed
+    }
+    let nonblocking = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !nonblocking {
+        std.sys.Net.close_quiet(move fd)
+        fail SessionError.ConnectFailed
+    }
+    let link = WireLink.Tcp { fd: fd }
+    let driven = try {
+        // This is the tapped entry: going through the untapped loop would wire
+        // the tap off and leave the caller's log empty.
+        run_session_loop_tapped(link, host, port, username, heartbeat_ns, deadline, max_frames, tick_ns, hook)?
+    } catch {
+        e => {
+            Wire.close(move link)
+            fail e
+        }
+    }
+    Wire.close(move link)
+    driven
+}
+
 /// Drives one offline-mode session on an already connected transport endpoint
 /// without closing it: the caller keeps ownership of `link`. `heartbeat_ns`
 /// bounds the wait for the next server frame, `deadline` (an absolute
@@ -624,6 +966,32 @@ pub fn run_session(link: WireLink, host: str, port: u16, username: str, heartbea
 /// `hook` before the next frame is read.
 pub fn run_session_with_hook(link: WireLink, host: str, port: u16, username: str, heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>, hook: |PlayEvent| -> PlayApply from {}) -> SessionReport needs { Wire, std.tasks.Tasks, std.sys.Clock } fails { SessionError } {
     let final_rt = drive_loop(link, host, port, username, heartbeat_ns, deadline, max_frames, hook)?
+    SessionReport {
+        final_phase: final_rt.model.phase,
+        compression_on: match final_rt.comp { .Off => false, .On { .. } => true },
+        frames_sent: final_rt.sent,
+        frames_received: final_rt.received,
+        keep_alives_answered: final_rt.keep_alives,
+        pings_answered: final_rt.pings,
+        resource_packs_answered: final_rt.resource_packs,
+        teleports_confirmed: final_rt.teleports,
+        chunk_batches_answered: final_rt.chunk_batches,
+    }
+}
+
+/// Same seam as `run_session_with_hook`, plus a fixed tick rate: every
+/// `tick_ns` nanoseconds the hook receives `PlayInput.Tick`. A hook reply of
+/// `PlayReply.Send` sends that packet body, and `PlayReply.Done` stops the loop.
+pub fn run_session_loop(link: WireLink, host: str, port: u16, username: str, heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>, tick_ns: u64, hook: |PlayInput| -> PlayReply from {}) -> SessionReport needs { Wire, std.tasks.Tasks, std.sys.Clock } fails { SessionError } {
+    provide { Tap = Tap.Off } {
+        run_session_loop_tapped(link, host, port, username, heartbeat_ns, deadline, max_frames, tick_ns, hook)?
+    }
+}
+
+/// Same as `run_session_loop`, but the caller decides what the tick loop taps:
+/// provide [[Tap.Capture]] and every frame and every tick lands in its log.
+pub fn run_session_loop_tapped(link: WireLink, host: str, port: u16, username: str, heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>, tick_ns: u64, hook: |PlayInput| -> PlayReply from {}) -> SessionReport needs { Wire, Tap, std.tasks.Tasks, std.sys.Clock } fails { SessionError } {
+    let final_rt = drive_loop_tick(link, host, port, username, heartbeat_ns, deadline, max_frames, tick_ns, hook)?
     SessionReport {
         final_phase: final_rt.model.phase,
         compression_on: match final_rt.comp { .Off => false, .On { .. } => true },

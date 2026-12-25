@@ -3,7 +3,7 @@
 
 Run by 'make shm-roundtrip'. The run has three participants:
 
-    mcbot --shm-roundtrip <token>   creates the channel, pushes one
+    bloodcraft --shm-roundtrip <token>  creates the channel, pushes one
                                     McObservationFrame per round, waits for the
                                     answer, checks every answer word
     peer.py --token <token>         the other process: verifies every
@@ -42,10 +42,10 @@ WALL_TIMEOUT_S = 600.0
 SAMPLE_INTERVAL_S = 0.05
 
 
-def resolve_mcbot(explicit: str | None) -> pathlib.Path:
-    path = pathlib.Path(explicit) if explicit else shm.find_checkout() / "build" / "bin" / "mcbot"
+def resolve_bloodcraft(explicit: str | None) -> pathlib.Path:
+    path = pathlib.Path(explicit) if explicit else shm.find_checkout() / "build" / "bin" / "bloodcraft"
     if not path.is_file():
-        raise SystemExit(f"roundtrip: mcbot binary not found at {path}; run 'make build'")
+        raise SystemExit(f"roundtrip: bloodcraft binary not found at {path}; run 'make build'")
     return path
 
 
@@ -65,18 +65,18 @@ def kv(line: str) -> dict:
 
 def main(argv: list | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mcbot", default=None)
+    parser.add_argument("--bloodcraft", default=None)
     parser.add_argument("--count", type=int, default=100000)
     parser.add_argument("--attach-timeout-ms", type=int, default=20000)
     parser.add_argument("--op-timeout-ms", type=int, default=30000)
     parser.add_argument("--wall-timeout-s", type=float, default=WALL_TIMEOUT_S)
     args = parser.parse_args(argv)
 
-    mcbot = resolve_mcbot(args.mcbot)
+    bloodcraft = resolve_bloodcraft(args.bloodcraft)
     library = shm.load_library()
     here = pathlib.Path(__file__).resolve().parent
     token = secrets.randbits(63) | 1
-    print(f"roundtrip: mcbot={mcbot} token={token} count={args.count}")
+    print(f"roundtrip: bloodcraft={bloodcraft} token={token} count={args.count}")
 
     failures: list = []
     rss_samples: list = []
@@ -98,7 +98,7 @@ def main(argv: list | None = None) -> int:
         text=True,
     )
     blood = subprocess.Popen(
-        [str(mcbot), "--shm-roundtrip", str(token)],
+        [str(bloodcraft), "--shm-roundtrip", str(token)],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -115,7 +115,7 @@ def main(argv: list | None = None) -> int:
                 peer.kill()
                 break
             time.sleep(SAMPLE_INTERVAL_S)
-        mcbot_output, _ = blood.communicate(timeout=30)
+        bloodcraft_output, _ = blood.communicate(timeout=30)
         peer_output, _ = peer.communicate(timeout=30)
     finally:
         for process in (blood, peer):
@@ -124,22 +124,22 @@ def main(argv: list | None = None) -> int:
                 process.communicate()
 
     elapsed = time.monotonic() - started
-    print(f"roundtrip: mcbot exit={blood.returncode} peer exit={peer.returncode} wall_s={elapsed:.1f}")
-    for line in mcbot_output.strip().splitlines():
-        print(f"roundtrip: mcbot> {line}")
+    print(f"roundtrip: bloodcraft exit={blood.returncode} peer exit={peer.returncode} wall_s={elapsed:.1f}")
+    for line in bloodcraft_output.strip().splitlines():
+        print(f"roundtrip: bloodcraft> {line}")
     for line in peer_output.strip().splitlines():
         print(f"roundtrip: peer>  {line}")
     if blood.returncode != 0:
-        failures.append(f"mcbot exited {blood.returncode}")
+        failures.append(f"bloodcraft exited {blood.returncode}")
     if peer.returncode != 0:
         failures.append(f"peer exited {peer.returncode}")
 
-    blood_match = ROUNDTRIP_OK.search(mcbot_output)
+    blood_match = ROUNDTRIP_OK.search(bloodcraft_output)
     peer_match = PEER_OK.search(peer_output)
     if blood_match is None:
-        failed = ROUNDTRIP_FAILED.search(mcbot_output)
+        failed = ROUNDTRIP_FAILED.search(bloodcraft_output)
         failures.append(
-            "mcbot did not report a completed round trip"
+            "bloodcraft did not report a completed round trip"
             + (f" (stage {failed.group(1)})" if failed else " and printed no summary")
         )
     if peer_match is None:
@@ -148,11 +148,11 @@ def main(argv: list | None = None) -> int:
         blood_token, blood_rounds, blood_slots = (int(value) for value in blood_match.groups())
         peer_token, peer_count, peer_obs, peer_act = (int(value) for value in peer_match.groups())
         if {blood_token, peer_token} != {token}:
-            failures.append(f"token mismatch: harness={token} mcbot={blood_token} peer={peer_token}")
+            failures.append(f"token mismatch: harness={token} bloodcraft={blood_token} peer={peer_token}")
         if blood_rounds != args.count or peer_count != args.count:
-            failures.append(f"round count mismatch: expected={args.count} mcbot={blood_rounds} peer={peer_count}")
+            failures.append(f"round count mismatch: expected={args.count} bloodcraft={blood_rounds} peer={peer_count}")
         if blood_slots != peer_obs or blood_slots != peer_act:
-            failures.append(f"ring size mismatch: mcbot={blood_slots} peer obs={peer_obs} act={peer_act}")
+            failures.append(f"ring size mismatch: bloodcraft={blood_slots} peer obs={peer_obs} act={peer_act}")
         fields = kv(peer_output)
         print(
             "roundtrip: peer numbers: elapsed_ms={} rate_per_s={} peak_rss_start={} peak_rss_end={}"
@@ -178,11 +178,11 @@ def main(argv: list | None = None) -> int:
             failures.append("the peer did not report its peak RSS")
     if rss_samples:
         spread = (max(rss_samples) - min(rss_samples)) * 1024
-        print(f"roundtrip: mcbot RSS samples (n={len(rss_samples)}): min_kib={min(rss_samples)} max_kib={max(rss_samples)}")
+        print(f"roundtrip: bloodcraft RSS samples (n={len(rss_samples)}): min_kib={min(rss_samples)} max_kib={max(rss_samples)}")
         if spread > 4 * 1024 * 1024:
-            failures.append(f"mcbot resident memory grew by {spread} bytes")
+            failures.append(f"bloodcraft resident memory grew by {spread} bytes")
     else:
-        print("roundtrip: mcbot RSS could not be sampled (ps unavailable in this environment)")
+        print("roundtrip: bloodcraft RSS could not be sampled (ps unavailable in this environment)")
 
     leftover = library.open(token)
     if leftover != 0:

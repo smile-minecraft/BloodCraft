@@ -14,8 +14,11 @@ pub enum PlayApply {
 pub enum PlayEvent {
     /// One entry of the dimension type registry, announced during configuration.
     DimensionType { id: u32, name: str, min_y: i64, height: i64 }
-    /// Play login chose the dimension the world will be loaded in.
-    Login { dimension: u32, name: str }
+    /// Play login chose the dimension the world will be loaded in, and named
+    /// the entity id the server knows this player by. The attribute and
+    /// damage paths need that id: it is how a packet about "the player" is
+    /// told apart from a packet about someone else.
+    Login { dimension: u32, name: str, entity_id: i32 }
     /// Respawn chose a (possibly different) dimension.
     Respawn { dimension: u32, name: str }
     /// A full chunk column arrived.
@@ -26,7 +29,96 @@ pub enum PlayEvent {
     BlockChange(PlayBlockChange)
     /// Many blocks inside one section changed.
     MultiBlockChange(PlayMultiBlockChange)
+    /// The server sent the authoritative player position (teleport).
+    Position(PlayPosition)
+    /// One block action's sequence was acknowledged. The server acks the
+    /// sequence as soon as it reads the packet, so this says the packet
+    /// arrived, not that the action was allowed.
+    BlockChangedAck { sequence: u32 }
+    /// Another player's dig progress at a block, or the stage its break
+    /// animation shows.
+    BlockBreakAnimation { entity_id: u32, x: i32, y: i32, z: i32, stage: i8 }
+    /// A LevelParticles burst (`world_particles`).
+    WorldParticles(PlayWorldParticles)
+    /// A global world effect (`world_event`), such as a potion splash.
+    WorldEvent(PlayWorldEvent)
+    /// An entity played an animation (swing, hurt, leave bed, ...).
+    Animation(PlayAnimation)
+    /// An entity event such as a heart pop or a totem revival.
+    EntityStatus(PlayEntityStatus)
+    /// An entity was hurt and the client should show its damage flash.
+    HurtAnimation { entity_id: u32, yaw: f32 }
+    /// An entity's velocity was set, which is what a knockback looks like.
+    EntityVelocity { entity_id: u32, x: f64, y: f64, z: f64 }
+    /// The server asked the client to flash damage on an entity
+    /// (`damage_event`).
+    DamageEvent { entity_id: u32, source_type: u32, source_cause: u32, source_direct: u32 }
+    /// One entity's attribute values, with their modifiers already applied.
+    EntityAttributes { entity_id: u32, values: Vec<PlayAttributeValue> }
+    /// An entity appeared in the world. The attacker path needs it to learn the
+    /// id of the thing it was asked to hit, since the command line only names a
+    /// coordinate for blocks and the server assigns entity ids.
+    SpawnEntity { entity_id: u32, entity_type: u32, x: f64, y: f64, z: f64 }
+    /// An entity left the world (died, despawned or walked out of view).
+    EntityDestroy { entity_ids: Vec<u32> }
+    /// An entity moved by an offset, in blocks.
+    EntityMoved { entity_id: u32, dx: f64, dy: f64, dz: f64 }
+    /// An entity's position was stated outright. `relative` keeps the wire's
+    /// flags (1 = x, 2 = y, 4 = z is an offset); it is 0 for a plain sync.
+    EntityPlaced { entity_id: u32, x: f64, y: f64, z: f64, relative: u32 }
+    /// The player's own health and food changed. Zero health is death.
+    Health { health: f32, food: u32 }
+    /// The server opened a container window; its contents follow separately.
+    WindowOpened { window_id: u32, menu: u32 }
+    /// The whole contents of one window.
+    WindowItems(PlayWindowItems)
+    /// One slot of one window.
+    WindowSlot(PlaySetSlot)
+    /// The stack on the cursor.
+    CursorItem(Slot)
+    /// One slot of the player's own inventory, numbered from the hotbar.
+    PlayerItem(PlaySetPlayerInventory)
+    /// The server closed a window.
+    WindowClosed { window_id: u32 }
+    /// A window update named an item component this codec has no layout for, so
+    /// the window's contents are unknown from here on. It is reported instead
+    /// of ending the session: most sessions never look at an inventory.
+    WindowUnreadable { component: u32 }
+    /// A chat message reached the player. Its text is whatever somebody typed.
+    Chat(ChatMessage)
+    /// A chat message this codec could not read, or would not for its size. The
+    /// session goes on without it.
+    ChatUnreadable
+}
+
+/// One input passed to a ticking play session hook: either a decoded play
+/// event or a fixed-rate tick driven by the session loop.
+pub enum PlayInput {
+    Event(PlayEvent)
+    Tick
+}
+
+/// What a ticking play session hook asks the session loop to do next.
+pub enum PlayReply {
+    Ok
+    /// A decoded chunk column the layer above refused.
+    BadChunk
+    /// Send this packet body (already framed by the session) back to the server.
+    Send(Vec<u8>)
+    /// Send several packet bodies in order. One client tick can carry a move, a
+    /// look and an action, and the server reads them as one tick's worth.
+    SendAll(Vec<Vec<u8>>)
+    /// Stop the session loop after this input.
+    Done
 }
 
 /// Records the packet ids the session now answers on its own.
 pub const PLAY_CHUNK_BATCH_CHUNKS_PER_TICK: f32 = 1.0
+
+/// The `entity_update_attributes` mapper id of `generic.attack_speed`, from
+/// the pinned 26.1 protocol snapshot. The cooldown a live session honours is
+/// read from this attribute instead of a table constant, because the server
+/// is the only authority on the weapon the bot is really holding.
+pub const PLAY_ATTRIBUTE_ATTACK_SPEED: u32 = 4u32
+/// The `entity_update_attributes` mapper id of `generic.attack_damage`.
+pub const PLAY_ATTRIBUTE_ATTACK_DAMAGE: u32 = 2u32

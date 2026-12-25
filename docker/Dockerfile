@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# The slim headless image: the `mcbot` CLI, ffi-thin's C ABI library, the Blood
+# The slim headless image: the `bloodcraft` CLI, ffi-thin's C ABI library, the Blood
 # engine library and the Python SDK wheel - and nothing else.
 #
 # It installs artifacts, never a checkout. The build context is dist/ (what
@@ -18,7 +18,7 @@
 # would make two builds of the same commit install different interpreters.
 FROM python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7
 
-LABEL org.opencontainers.image.title="mcbot" \
+LABEL org.opencontainers.image.title="bloodcraft" \
       org.opencontainers.image.description="Headless Minecraft bot engine: CLI, C ABI and Python SDK" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.source="https://github.com/smile-minecraft/BloodCraft"
@@ -32,12 +32,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # The C ABI libraries and their headers, at the paths a C consumer links
 # against. The SDK does not need them to work - the wheel carries its own copy -
 # but a published image is also a C SDK distribution.
-COPY dist/lib/libmcbot.so /usr/local/lib/mcbot/libmcbot.so
-COPY dist/lib/libmcbot_engine.so /usr/local/lib/mcbot/libmcbot_engine.so
-COPY dist/include/mcbot.h /usr/local/include/mcbot/mcbot.h
-COPY dist/include/mcbot_shm.h /usr/local/include/mcbot/mcbot_shm.h
-COPY dist/include/mcbot_engine.h /usr/local/include/mcbot/mcbot_engine.h
-COPY dist/mcbot /usr/local/bin/mcbot
+COPY dist/lib/libmcbot.so /usr/local/lib/bloodcraft/libmcbot.so
+COPY dist/lib/libmcbot_engine.so /usr/local/lib/bloodcraft/libmcbot_engine.so
+COPY dist/include/mcbot.h /usr/local/include/bloodcraft/mcbot.h
+COPY dist/include/mcbot_shm.h /usr/local/include/bloodcraft/mcbot_shm.h
+COPY dist/include/mcbot_engine.h /usr/local/include/bloodcraft/mcbot_engine.h
+COPY dist/bloodcraft /usr/local/bin/bloodcraft
 
 # The wheel, installed from the artifact with the package index switched off:
 # a wheel that only works next to its checkout, or that needs the network to
@@ -49,33 +49,33 @@ RUN set -eu; \
     pip install --no-index --no-deps --disable-pip-version-check /tmp/wheels/*.whl; \
     rm -rf /tmp/wheels /root/.cache/pip
 
-COPY docker/entrypoint.sh /usr/local/bin/mcbot-entry
-COPY docker/smoke-cli.sh /usr/local/bin/mcbot-smoke-cli
-COPY docker/smoke-wheel.py /usr/local/bin/mcbot-smoke-wheel
-COPY docker/smoke-engine.py /usr/local/bin/mcbot-smoke-engine
+COPY docker/entrypoint.sh /usr/local/bin/bloodcraft-entry
+COPY docker/smoke-cli.sh /usr/local/bin/bloodcraft-smoke-cli
+COPY docker/smoke-wheel.py /usr/local/bin/bloodcraft-smoke-wheel
+COPY docker/smoke-engine.py /usr/local/bin/bloodcraft-smoke-engine
 
 RUN set -eu; \
-    chmod 0755 /usr/local/bin/mcbot /usr/local/bin/mcbot-entry \
-        /usr/local/bin/mcbot-smoke-cli /usr/local/bin/mcbot-smoke-wheel \
-        /usr/local/bin/mcbot-smoke-engine; \
-    chmod 0644 /usr/local/lib/mcbot/libmcbot.so /usr/local/lib/mcbot/libmcbot_engine.so \
-        /usr/local/include/mcbot/mcbot.h /usr/local/include/mcbot/mcbot_shm.h \
-        /usr/local/include/mcbot/mcbot_engine.h
+    chmod 0755 /usr/local/bin/bloodcraft /usr/local/bin/bloodcraft-entry \
+        /usr/local/bin/bloodcraft-smoke-cli /usr/local/bin/bloodcraft-smoke-wheel \
+        /usr/local/bin/bloodcraft-smoke-engine; \
+    chmod 0644 /usr/local/lib/bloodcraft/libmcbot.so /usr/local/lib/bloodcraft/libmcbot_engine.so \
+        /usr/local/include/bloodcraft/mcbot.h /usr/local/include/bloodcraft/mcbot_shm.h \
+        /usr/local/include/bloodcraft/mcbot_engine.h
 
 # The build-time smoke test is the acceptance criterion: inside a container that
 # has never seen Blood, run the CLI, then import the installed wheel, load the
 # shared library it carries and call the C ABI. smoke-wheel.py runs with
-# MCBOT_LIBRARY unset on purpose, so the wheel's own bundled library is the one
+# BLOODCRAFT_LIBRARY unset on purpose, so the wheel's own bundled library is the one
 # that answers.
 RUN set -eu; \
-    /usr/local/bin/mcbot-smoke-cli; \
-    python3 /usr/local/bin/mcbot-smoke-wheel; \
-    python3 /usr/local/bin/mcbot-smoke-engine
+    /usr/local/bin/bloodcraft-smoke-cli; \
+    python3 /usr/local/bin/bloodcraft-smoke-wheel; \
+    python3 /usr/local/bin/bloodcraft-smoke-engine
 
 # Unprivileged by default. 65532 is the conventional distroless "nonroot" uid,
 # given numerically so it needs no /etc/passwd entry.
 USER 65532:65532
 WORKDIR /work
 
-ENTRYPOINT ["/usr/local/bin/mcbot-entry"]
+ENTRYPOINT ["/usr/local/bin/bloodcraft-entry"]
 CMD ["--version"]

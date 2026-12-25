@@ -49,6 +49,17 @@ priv fn member_text(v: std.json.Value, key: str) -> str {
     got.as_str() ?? ""
 }
 
+/// The text of an optional string member: None when the member is absent or
+/// null, Some of its text otherwise.
+priv fn member_opt_text(v: std.json.Value, key: str) -> Option<str> {
+    let got = member(v, key)
+    if got is .Null {
+        Option.None
+    } else {
+        Option.Some(got.as_str() ?? "")
+    }
+}
+
 /// The integer member, or 0 when it is missing.
 priv fn member_i64(v: std.json.Value, key: str) -> i64 {
     let got = member(v, key)

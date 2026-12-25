@@ -2,7 +2,7 @@ Package {
     name: "mc_core"
     version: "0.1.0"
     src: "src"
-    deps: [Dep { name: "mc_proto" }]
+    deps: [Dep { name: "mc_proto", allow_ffi: true }]
     ffi: Ffi {
         symbols: ["mcbot_*"]
         common: Link {

@@ -1,0 +1,291 @@
+namespace mc_core
+
+// What a replay has to catch, and what it has to ignore.
+//
+// The tests here are about the property a recording exists for: the same bytes,
+// the same virtual time, the same decisions — and a difference in any of those
+// caught at the tick it happened, with the part of the state that disagreed
+// named.
+
+/// The state a tick of the fixture leaves: every field at zero, which is all the
+/// hash tests care about.
+fn zero_parts(tick: u32) -> StateParts {
+    StateParts {
+        tick: tick,
+        position: 0u64,
+        look: 0u64,
+        vitals: 0u64,
+        inventory: 0u64,
+        window: 0u64,
+        particles: 0u64,
+        packets: 0u64,
+        plan: 0u64,
+    }
+}
+
+/// A frame that is one whole compressed-or-not packet, so a replay can feed it.
+fn replay_frame_of(body: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let _ = mc_proto.put_frame(mut out, body)
+    out
+}
+
+/// The recording the replay tests run on: the memory world's opening frames,
+/// each stamped so the first arrivals fall before the first tick and later ones
+/// between ticks.
+fn replay_body() -> TraceBody {
+    let frames = Vec.new<TraceFrame>()
+    let opening = memory_opening_frames()
+    let i = 0u64
+    for frame in opening {
+        frames.push(TraceFrame { ticks_before: std.u64.to_u32(i / 2u64), bytes: frame.clone() })
+        i = i + 1u64
+    }
+    let ticks = Vec.new<TraceTick>()
+    let t = 0u32
+    while t < 4u32 {
+        ticks.push(recording_tick(zero_parts(t)))
+        t = t + 1u32
+    }
+    TraceBody {
+        setup: TraceSetup {
+            wire: TRACE_WIRE_MEMORY,
+            tick_hz: 20u32,
+            heartbeat_ns: 50_000_000u64,
+            user: "Player",
+            host: "localhost",
+            port: 0u16,
+            seed: 0u64,
+            limit_ticks: 0u32,
+        },
+        frames: frames,
+        ticks: ticks,
+    }
+}
+
+test "the state hash folds every part, and each part changes it" {
+    let base = StateParts {
+        tick: 1u32,
+        position: 10u64,
+        look: 20u64,
+        vitals: 30u64,
+        inventory: 40u64,
+        window: 50u64,
+        particles: 60u64,
+        packets: 70u64,
+        plan: 80u64,
+    }
+    let folded = StateParts.hash(base)
+    assert folded == StateParts.hash(base)
+    assert StateParts.hash(StateParts { position: 11u64, ..base }) != folded
+    assert StateParts.hash(StateParts { look: 21u64, ..base }) != folded
+    assert StateParts.hash(StateParts { vitals: 31u64, ..base }) != folded
+    assert StateParts.hash(StateParts { inventory: 41u64, ..base }) != folded
+    assert StateParts.hash(StateParts { window: 51u64, ..base }) != folded
+    assert StateParts.hash(StateParts { particles: 61u64, ..base }) != folded
+    assert StateParts.hash(StateParts { packets: 71u64, ..base }) != folded
+    assert StateParts.hash(StateParts { plan: 81u64, ..base }) != folded
+    assert StateParts.hash(StateParts { tick: 2u32, ..base }) != folded
+}
+
+test "the first differing part is named, in a fixed order" {
+    let a = StateParts { tick: 0u32, position: 1u64, look: 2u64, vitals: 3u64, inventory: 4u64, window: 5u64, particles: 6u64, packets: 7u64, plan: 8u64 }
+    assert first_part_difference(a, a) == PART_NONE
+    assert first_part_difference(a, StateParts { inventory: 9u64, ..a }) == PART_INVENTORY
+    assert first_part_difference(a, StateParts { plan: 9u64, ..a }) == PART_PLAN
+    // Position comes before everything after it.
+    assert first_part_difference(a, StateParts { position: 9u64, look: 9u64, ..a }) == PART_POSITION
+    assert hash_part_name(PART_INVENTORY) == "inventory"
+    assert hash_part_name(PART_PARTICLES) == "particles"
+    assert hash_part_name(PART_NONE) == "none"
+}
+
+test "a tick that matches advances the watch" {
+    let w = replay_watch_new(replay_body())
+    let got = StateParts { tick: 0u32, position: 0u64, look: 0u64, vitals: 0u64, inventory: 0u64, window: 0u64, particles: 0u64, packets: 0u64, plan: 0u64 }
+    assert replay_watch_tick(mut w, got)
+    assert w.at == 1u64
+    assert w.seen == 1u64
+    assert !replay_watch_complete(w)
+}
+
+test "a tick whose state differs stops the replay and names the part" {
+    let w = replay_watch_new(replay_body())
+    let got = StateParts { tick: 0u32, position: 0u64, look: 0u64, vitals: 9u64, inventory: 0u64, window: 0u64, particles: 0u64, packets: 0u64, plan: 0u64 }
+    assert !replay_watch_tick(mut w, got)
+    assert w.failed_at == 0u64
+    assert w.failed_part == PART_VITALS
+    let outcome = replay_watch_outcome(w.clone(), REPLAY_HASH_MISMATCH, 5u64)
+    assert outcome.code == REPLAY_HASH_MISMATCH
+    assert outcome.first_diff_part == PART_VITALS
+    assert outcome.ticks == 1u32
+    let said = replay_problem(outcome.code, outcome.first_diff_tick, outcome.first_diff_part)
+    assert said == "tick 0 differs in vitals"
+}
+
+test "a recording whose decisions changed is caught by the packets part" {
+    let w = replay_watch_new(replay_body())
+    // Same state, a different packet: a decision changed without moving the body.
+    let got = StateParts { tick: 0u32, position: 0u64, look: 0u64, vitals: 0u64, inventory: 0u64, window: 0u64, particles: 0u64, packets: 7u64, plan: 0u64 }
+    assert !replay_watch_tick(mut w, got)
+    assert w.failed_part == PART_PACKETS
+}
+
+test "a recording whose plan took another step is caught" {
+    let w = replay_watch_new(replay_body())
+    let got = StateParts { tick: 0u32, position: 0u64, look: 0u64, vitals: 0u64, inventory: 0u64, window: 0u64, particles: 0u64, packets: 0u64, plan: 3u64 }
+    assert !replay_watch_tick(mut w, got)
+    assert w.failed_part == PART_PLAN
+}
+
+test "a replay that stops short of the recorded ticks is not complete" {
+    let w = replay_watch_new(replay_body())
+    let got = StateParts { tick: 0u32, position: 0u64, look: 0u64, vitals: 0u64, inventory: 0u64, window: 0u64, particles: 0u64, packets: 0u64, plan: 0u64 }
+    let _ = replay_watch_tick(mut w, got)
+    // Two of four ticks replayed.
+    assert !replay_watch_complete(w)
+}
+
+test "packets hash the same bytes to the same word and a changed byte to another" {
+    let one = Vec.new<Vec<u8>>()
+    one.push([1u8, 2u8, 3u8])
+    one.push([4u8, 5u8])
+    let two = Vec.new<Vec<u8>>()
+    two.push([1u8, 2u8, 3u8])
+    two.push([4u8, 5u8])
+    assert hash_packets(one.view_of()) == hash_packets(two.view_of())
+
+    let changed = Vec.new<Vec<u8>>()
+    changed.push([1u8, 2u8, 3u8])
+    changed.push([4u8, 6u8])
+    let other = hash_packets(changed.view_of())
+    assert other != hash_packets(one.view_of())
+
+    // A different split of the same bytes is a different sequence, because the
+    // packets are what the server reads.
+    let split = Vec.new<Vec<u8>>()
+    split.push([1u8, 2u8])
+    split.push([3u8, 4u8, 5u8])
+    assert hash_packets(split.view_of()) != hash_packets(one.view_of())
+}
+
+test "the inventory hash covers the cursor and every slot" {
+    let slots = Vec.new<inventory.Item>()
+    slots.push(inventory.Item { id: 5u32, count: 3u32 })
+    slots.push(inventory.empty())
+    let none = inventory.empty()
+    let with_item = hash_inventory(slots.view_of(), none)
+
+    slots.push(inventory.empty())
+    assert hash_inventory(slots.view_of(), none) != with_item
+
+    // The same slots with something on the cursor is another state.
+    assert hash_inventory(slots.view_of(), inventory.Item { id: 5u32, count: 1u32 }) != hash_inventory(slots.view_of(), none)
+}
+
+test "the vitals hash tells unknown health from full health" {
+    let unknown = hash_vitals(Option.None, 20u32)
+    let full = hash_vitals(Option.Some(20.0f32), 20u32)
+    let hurt = hash_vitals(Option.Some(19.0f32), 20u32)
+    assert unknown != full
+    assert full != hurt
+    assert hash_vitals(Option.Some(20.0f32), 20u32) == full
+    assert hash_vitals(Option.Some(20.0f32), 19u32) != full
+}
+
+test "the window hash covers whether a window is open at all" {
+    let slots = Vec.new<inventory.Item>()
+    slots.push(inventory.empty())
+    let closed = hash_window(0u32, 0u32, false, Vec.new<inventory.Item>().view_of())
+    let open = hash_window(3u32, 1u32, true, slots.view_of())
+    assert closed != open
+    assert hash_window(3u32, 1u32, true, slots.view_of()) == open
+    assert hash_window(3u32, 2u32, true, slots.view_of()) != open
+    assert hash_window(4u32, 1u32, true, slots.view_of()) != open
+}
+
+test "the plan hash moves when the step, the stage or the retries move" {
+    let base = hash_plan("find_tree", 0u32, 0u32, false)
+    assert base == hash_plan("find_tree", 0u32, 0u32, false)
+    assert hash_plan("fell_tree", 0u32, 0u32, false) != base
+    assert hash_plan("find_tree", 1u32, 0u32, false) != base
+    assert hash_plan("find_tree", 0u32, 1u32, false) != base
+    assert hash_plan("find_tree", 0u32, 0u32, true) != base
+}
+
+test "a signed coordinate folds to a different word from its magnitude" {
+    assert hash_signed(0i64) != hash_signed(1i64)
+    assert hash_signed(-1i64) != hash_signed(1i64)
+    assert hash_signed(-1i64) == hash_signed(-1i64)
+    assert hash_position(0i64, 0i64, 0i64) != hash_position(-1i64, 0i64, 0i64)
+    assert hash_position(1i64, 2i64, 3i64) != hash_position(1i64, 2i64, 4i64)
+}
+
+test "the same input hashes the same way twice" {
+    // The property the whole format rests on: nothing here reads a clock, an
+    // address or a hash seed.
+    let slots = Vec.new<inventory.Item>()
+    slots.push(inventory.Item { id: 7u32, count: 2u32 })
+    let packets = Vec.new<Vec<u8>>()
+    packets.push([9u8, 8u8, 7u8])
+    let first = hash_packets(packets.view_of())
+    let second = hash_packets(packets.view_of())
+    assert first == second
+    assert hash_inventory(slots.view_of(), inventory.empty()) == hash_inventory(slots.view_of(), inventory.empty())
+    assert hash_window(1u32, 2u32, true, slots.view_of()) == hash_window(1u32, 2u32, true, slots.view_of())
+}
+
+test "a particle summary counts each kind and folds its clusters" {
+    let counts_a: Vec<u64> = [1u64, 2u64, 0u64]
+    let counts_b: Vec<u64> = [1u64, 3u64, 0u64]
+    let clusters = Vec.new<particles.ParticleCluster>()
+    let h1 = hash_particles(counts_a, clusters.view_of())
+    let h2 = hash_particles(counts_b, clusters.view_of())
+    assert h1 != h2
+    // A cluster with the same centre and no other change keeps the hash.
+    assert hash_particles(counts_a, clusters.view_of()) == h1
+    // A cluster with no clusters differs from one with a cluster.
+    let one = Vec.new<particles.ParticleCluster>()
+    one.push(particles.ParticleCluster { centroid_x: 1.5f32, centroid_y: 65.0f32, centroid_z: -2.25f32, count: 2u32, ..particles.ParticleCluster.empty() })
+    assert hash_particles(counts_a, one.view_of()) != h1
+    // And a moved centre differs from the same cluster where it was.
+    let moved = Vec.new<particles.ParticleCluster>()
+    moved.push(particles.ParticleCluster { centroid_x: 1.6f32, ..one[0u64] })
+    assert hash_particles(counts_a, moved.view_of()) != hash_particles(counts_a, one.view_of())
+}
+
+test "the recording of a trace keeps the frames in order with their stamps" {
+    let body = replay_body()
+    let frames = recording_frames_of(body)
+    assert frames.len() == 5u64
+    // The opening frames were stamped two per tick.
+    assert frames[0u64].ticks_before == 0u32
+    assert frames[1u64].ticks_before == 0u32
+    assert frames[2u64].ticks_before == 1u32
+    let (bytes, stamps) = replay_frames_of(body)
+    assert bytes.len() == 5u64
+    assert stamps[2u64] == 1u32
+}
+
+/// The frames a body holds, as trace frames, which is how a recording stores
+/// what the tap collected.
+fn recording_frames_of(body: TraceBody) -> Vec<TraceFrame> {
+    let out = Vec.with_capacity<TraceFrame>(body.frames.len())
+    for frame in body.frames {
+        out.push(TraceFrame { ticks_before: frame.ticks_before, bytes: frame.bytes.clone() })
+    }
+    out
+}
+
+test "a replay of a recording round trips through the file format" {
+    let body = replay_body()
+    let bytes = encode_trace(body.setup, body.frames.view_of(), body.ticks.view_of())
+    let loaded = decode_trace(bytes.view_of())
+    assert loaded.code == TRACE_OK
+    assert loaded.body.frames.len() == body.frames.len()
+    assert loaded.body.ticks.len() == body.ticks.len()
+    let (frames, stamps) = replay_frames_of(loaded.body)
+    assert frames.len() == 5u64
+    assert stamps[0u64] == 0u32
+    assert stamps[4u64] == 2u32
+}

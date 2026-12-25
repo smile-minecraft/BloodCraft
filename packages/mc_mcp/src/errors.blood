@@ -24,6 +24,12 @@ pub const FAIL_INVALID_PARAMS: str = "invalid_params"
 /// Stable error code for `bot_raw_packet` while the operator keeps it off.
 pub const FAIL_RAW_PACKET_DISABLED: str = "raw_packet_disabled"
 
+/// Stable error code for a tool call that arrived while every worker is taken.
+pub const FAIL_SERVER_BUSY: str = "server_busy"
+
+/// Stable error code for an operation this server does not offer.
+pub const FAIL_UNSUPPORTED: str = "unsupported"
+
 /// The failure one backend operation reports: a stable `code` for programs
 /// and a human `message`. Tests and real backends share this shape.
 pub struct BackendFailure {

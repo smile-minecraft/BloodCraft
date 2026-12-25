@@ -1,0 +1,87 @@
+namespace mc_proto
+
+// Play packets that only change state the layer above keeps: windows, tracked
+// entities and the player's own health. The session loop answers none of them,
+// so they decode here instead of in its dispatch.
+
+/// Blocks per unit of a relative entity move.
+const ENTITY_MOVE_SCALE: f64 = 4096.0f64
+
+fn entity_moved(entity_id: u32, dx: i16, dy: i16, dz: i16) -> PlayEvent {
+    PlayEvent.EntityMoved {
+        entity_id: entity_id,
+        dx: std.i16.to_f64(dx) / ENTITY_MOVE_SCALE,
+        dy: std.i16.to_f64(dy) / ENTITY_MOVE_SCALE,
+        dz: std.i16.to_f64(dz) / ENTITY_MOVE_SCALE,
+    }
+}
+
+/// Decodes one packet into its event and the offset after its last field, or
+/// None for a packet nobody above asks about.
+fn read_state_event(id: u32, body: [u8], at: u64) -> Option<(PlayEvent, u64)> fails { PlayError } {
+    if id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_REL_ENTITY_MOVE_ID) {
+        let (m, next) = get_play_rel_entity_move(body, at)?
+        Option.Some((entity_moved(m.entity_id, m.dx, m.dy, m.dz), next))
+    } else if id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ENTITY_MOVE_LOOK_ID) {
+        let (m, next) = get_play_entity_move_look(body, at)?
+        Option.Some((entity_moved(m.entity_id, m.dx, m.dy, m.dz), next))
+    } else if id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_SYNC_ENTITY_POSITION_ID) {
+        let (m, next) = get_play_sync_entity_position(body, at)?
+        Option.Some((PlayEvent.EntityPlaced { entity_id: m.entity_id, x: m.x, y: m.y, z: m.z, relative: 0u32 }, next))
+    } else if id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ENTITY_TELEPORT_ID) {
+        let (m, next) = get_play_entity_teleport(body, at)?
+        Option.Some((PlayEvent.EntityPlaced { entity_id: m.entity_id, x: m.x, y: m.y, z: m.z, relative: m.flags }, next))
+    } else if id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_UPDATE_HEALTH_ID) {
+        let (health, p1) = play_get_f32(body, at)?
+        let (food, p2) = play_get_var_u32(body, p1)?
+        let (_saturation, p3) = play_get_f32(body, p2)?
+        Option.Some((PlayEvent.Health { health: health, food: food }, p3))
+    } else if id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_OPEN_WINDOW_ID) {
+        let (w, next) = get_play_open_window(body, at)?
+        Option.Some((PlayEvent.WindowOpened { window_id: w.window_id, menu: w.menu }, next))
+    } else if id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_WINDOW_ITEMS_ID) {
+        let (w, next) = get_play_window_items(body, at)?
+        Option.Some((PlayEvent.WindowItems(w), next))
+    } else if id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_SET_SLOT_ID) {
+        let (w, next) = get_play_set_slot(body, at)?
+        Option.Some((PlayEvent.WindowSlot(w), next))
+    } else if id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_SET_CURSOR_ITEM_ID) {
+        let (item, next) = play_get_slot(body, at)?
+        Option.Some((PlayEvent.CursorItem(item), next))
+    } else if id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_SET_PLAYER_INVENTORY_ID) {
+        let (w, next) = get_play_set_player_inventory(body, at)?
+        Option.Some((PlayEvent.PlayerItem(w), next))
+    } else if id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_CLOSE_WINDOW_ID) {
+        let (w, next) = get_play_close_window(body, at)?
+        Option.Some((PlayEvent.WindowClosed { window_id: w.window_id }, next))
+    } else {
+        Option.None
+    }
+}
+
+/// The state event a packet carries, or None. A packet that does not decode to
+/// its last byte is a protocol error, except for an item component without a
+/// known layout: that one says which window contents became unreadable.
+fn state_event(p: PacketView) -> Option<PlayEvent> fails { SessionError } {
+    if chat_event(p) is .Some(event) {
+        return Option.Some(event)
+    }
+    let body: [u8] = p.body.view_of()
+    let read = try {
+        read_state_event(p.id, body, p.fields_at)?
+    } catch {
+        PlayError.Codec(Error.ComponentUnsupported { id, .. }) => {
+            return Option.Some(PlayEvent.WindowUnreadable { component: id })
+        },
+        _ => fail SessionError.Protocol,
+    }
+    match move read {
+        Option.Some((event, next)) => {
+            if next != body.len() {
+                fail SessionError.Protocol
+            }
+            Option.Some(event)
+        },
+        Option.None => Option.None,
+    }
+}

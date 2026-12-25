@@ -1,0 +1,427 @@
+namespace mc_core
+
+/// Own-state bits of McObservationFrame.own_flags (mcbot_shm.h; the SDK
+/// mirrors them in abi.py). The deterministic observation below fills the
+/// same bits the reference core in tests/sdk/core_peer.py fills.
+pub const OWN_ON_GROUND: u64 = 1u64
+pub const OWN_IN_WATER: u64 = 2u64
+pub const OWN_IN_LAVA: u64 = 4u64
+pub const OWN_SNEAKING: u64 = 8u64
+pub const OWN_SPRINTING: u64 = 16u64
+pub const OWN_DEAD: u64 = 32u64
+
+/// Entity row flag bits (mcbot_shm.h entity row).
+pub const ENTITY_HOSTILE: u64 = 1u64
+pub const ENTITY_VISIBLE: u64 = 2u64
+pub const ENTITY_PLAYER: u64 = 4u64
+
+/// Outcome of a driven tick whose control-block update failed: neither the
+/// policy's answer nor the safe default was recorded, so the tick cannot be
+/// counted either way.
+pub const TICK_CONTROL_FAILED: i32 = -2
+
+/// Result of one driven tick: the core_tick outcome, the control-block code
+/// that ended a failing tick, and what the policy answered. outcome is
+/// TICK_ANSWERED, TICK_SAFE_DEFAULT, TICK_OBS_FULL, TICK_HEARTBEAT_FAILED
+/// or TICK_CONTROL_FAILED; control_error is SHM_OK unless the control-block
+/// update failed; stale is how many stale answers the tick dropped before it
+/// ended; action_words holds the policy's frame when it answered;
+/// latency_ns is the round trip in monotonic nanoseconds, valid only when
+/// latency_valid is true (answered, published and measured).
+pub struct DrivenTick {
+    pub outcome: i32
+    pub control_error: i32
+    pub stale: u64
+    pub action_words: [u64; 16]
+    pub latency_ns: u64
+    pub latency_valid: bool
+}
+
+/// The reference core's 32-bit mix: (seed * 2654435761 + a * 40503 +
+/// b * 2246822519) & 0xFFFFFFFF, with the multiplies wrapping exactly like
+/// Python's unbounded arithmetic once only the low 32 bits are kept.
+fn mix32(seed: u64, a: u64, b: u64) -> u64 {
+    let s = std.u64.wrapping_mul(seed, 2654435761u64)
+    let x = std.u64.wrapping_mul(a, 40503u64)
+    let y = std.u64.wrapping_mul(b, 2246822519u64)
+    std.u64.wrapping_add(std.u64.wrapping_add(s, x), y) & 0xFFFF_FFFFu64
+}
+
+/// s64(mix32(seed, seq, tag) % span - half): a bounded signed field.
+fn mix_signed(seed: u64, seq: u64, tag: u64, span: u64, half: i64) -> i64 {
+    let value = mix32(seed, seq, tag) % span
+    std.i64.wrapping_sub(std.u64.to_i64(value), half)
+}
+
+/// Deterministic observation content for (seed, seq): every field is a pure
+/// function of the pair, word for word the observation the reference core
+/// builds in build_observation(seed, seq, 0) of tests/sdk/core_peer.py.
+pub fn observation_snapshot(seed: u64, seq: u64) -> shm.ObservationSnapshot {
+    let entity_count = 2u64 + seq % 7u64
+    let cluster_count = 1u64 + seq % 8u64
+
+    let own_flags = OWN_ON_GROUND
+        | (if seq % 2u64 == 0u64 { OWN_SPRINTING } else { 0u64 })
+        | (if seq % 7u64 == 0u64 { OWN_SNEAKING } else { 0u64 })
+
+    let goal_embedding: [i64; 16] = [0i64; 16]
+    let dim = 0u64
+    while dim < OBS_EMBEDDING_DIMS {
+        goal_embedding[dim] = mix_signed(seed, seq, 100u64 + dim, 2001u64, 1000i64)
+        dim = dim + 1u64
+    }
+
+    let entities: [shm.EntitySnapshot; 8] = [shm.EntitySnapshot.empty(); 8]
+    let row = 0u64
+    while row < entity_count {
+        let i = row
+        let flags = ENTITY_VISIBLE
+            | (if i % 2u64 == 0u64 { ENTITY_HOSTILE } else { 0u64 })
+            | (if i % 3u64 == 1u64 { ENTITY_PLAYER } else { 0u64 })
+        entities[i] = shm.EntitySnapshot {
+            id: std.u64.wrapping_add(std.u64.wrapping_mul(seq, 16u64), i),
+            kind: std.u64.to_i64(i % 4u64),
+            flags: flags,
+            pos_x: std.i64.wrapping_mul(
+                std.i64.wrapping_sub(
+                    std.u64.to_i64(mix32(seed, seq, 21u64 + i * 5u64) % 400u64),
+                    200i64,
+                ),
+                1000i64,
+            ),
+            pos_y: std.i64.wrapping_mul(std.i64.wrapping_add(std.u64.to_i64(i), 1i64), 1000i64),
+            pos_z: std.i64.wrapping_mul(
+                std.i64.wrapping_sub(0i64, std.i64.wrapping_add(std.u64.to_i64(i), 1i64)),
+                700i64,
+            ),
+            distance_milli: std.i64.wrapping_mul(
+                std.i64.wrapping_add(std.u64.to_i64(i), 1i64),
+                2500i64,
+            ),
+            health_milli: std.i64.wrapping_sub(
+                20000i64,
+                std.i64.wrapping_mul(std.u64.to_i64(i), 100i64),
+            ),
+        }
+        row = row + 1u64
+    }
+
+    let clusters: [shm.ClusterSnapshot; 8] = [shm.ClusterSnapshot.empty(); 8]
+    let crow = 0u64
+    while crow < cluster_count {
+        let i = crow
+        clusters[i] = shm.ClusterSnapshot {
+            center_x: std.i64.wrapping_mul(
+                std.i64.wrapping_sub(
+                    std.u64.to_i64(mix32(seed, seq, 50u64 + i) % 2000u64),
+                    1000i64,
+                ),
+                1000i64,
+            ),
+            center_y: std.i64.wrapping_mul(std.u64.to_i64(i), 1000i64),
+            center_z: std.i64.wrapping_mul(
+                std.i64.wrapping_sub(0i64, std.u64.to_i64(i)),
+                1000i64,
+            ),
+            weight: i + 1u64 + seq % 3u64,
+            kind: i % 3u64,
+            score_milli: std.i64.wrapping_mul(std.i64.wrapping_add(std.u64.to_i64(i), 1i64), 1000i64),
+        }
+        crow = crow + 1u64
+    }
+
+    shm.ObservationSnapshot {
+        pos_x: mix_signed(seed, seq, 1u64, 1024000u64, 512000i64),
+        // s64(64000 + ((seq * 1000 + seed) % 50000)), reduced so no term can
+        // leave u64 on the way.
+        pos_y: std.u64.to_i64(
+            64000u64 + ((seq % 50000u64) * 1000u64 + (seed % 50000u64)) % 50000u64,
+        ),
+        pos_z: mix_signed(seed, seq, 3u64, 1024000u64, 512000i64),
+        yaw_milli: mix_signed(seed, seq, 4u64, 360000u64, 180000i64),
+        pitch_milli: mix_signed(seed, seq, 5u64, 180000u64, 90000i64),
+        vel_x: mix_signed(seed, seq, 6u64, 4000u64, 2000i64),
+        vel_y: 0i64,
+        vel_z: mix_signed(seed, seq, 7u64, 4000u64, 2000i64),
+        health_milli: std.i64.wrapping_sub(
+            20000i64,
+            std.i64.wrapping_mul(std.u64.to_i64(seq % 17u64), 100i64),
+        ),
+        hunger_milli: std.i64.wrapping_add(
+            15000i64,
+            std.i64.wrapping_mul(std.u64.to_i64(seq % 50u64), 100i64),
+        ),
+        own_flags: own_flags,
+        dimension: seq % 3u64,
+        entity_count: entity_count,
+        cluster_count: cluster_count,
+        goal_dims: OBS_EMBEDDING_DIMS,
+        goal_hash: mix32(seed, seq, 11u64) | (mix32(seed, seq, 12u64) << 32u64),
+        goal_embedding: goal_embedding,
+        entities: entities,
+        clusters: clusters,
+    }
+}
+
+/// The final observation the reference core publishes after its ticks: only
+/// own_flags OWN_DEAD and goal_dims OBS_EMBEDDING_DIMS are set, so a policy
+/// env sees the episode end with the goal embedding vector full size.
+pub fn final_observation_snapshot() -> shm.ObservationSnapshot {
+    shm.ObservationSnapshot {
+        pos_x: 0i64,
+        pos_y: 0i64,
+        pos_z: 0i64,
+        yaw_milli: 0i64,
+        pitch_milli: 0i64,
+        vel_x: 0i64,
+        vel_y: 0i64,
+        vel_z: 0i64,
+        health_milli: 0i64,
+        hunger_milli: 0i64,
+        own_flags: OWN_DEAD,
+        dimension: 0u64,
+        entity_count: 0u64,
+        cluster_count: 0u64,
+        goal_dims: OBS_EMBEDDING_DIMS,
+        goal_hash: 0u64,
+        goal_embedding: [0i64; 16],
+        entities: [shm.EntitySnapshot.empty(); 8],
+        clusters: [shm.ClusterSnapshot.empty(); 8],
+    }
+}
+
+/// The 152 frame words write_observation publishes for this snapshot at this
+/// tick, built without a channel. write_observation stamps the same layout,
+/// so a digest over these words is a digest over the published frame.
+pub fn observation_frame_words(
+    seq: u64,
+    tick_ms: u64,
+    snapshot: shm.ObservationSnapshot,
+) -> [u64; 152] {
+    let words: [u64; 152] = [0u64; 152]
+    words[std.u32.to_u64(OBS_WORD_SEQ)] = seq
+    words[std.u32.to_u64(OBS_WORD_TICK_MS)] = tick_ms
+    words[std.u32.to_u64(OBS_WORD_POS_X)] = std.i64.to_u64(snapshot.pos_x)
+    words[std.u32.to_u64(OBS_WORD_POS_Y)] = std.i64.to_u64(snapshot.pos_y)
+    words[std.u32.to_u64(OBS_WORD_POS_Z)] = std.i64.to_u64(snapshot.pos_z)
+    words[std.u32.to_u64(OBS_WORD_YAW_MILLI)] = std.i64.to_u64(snapshot.yaw_milli)
+    words[std.u32.to_u64(OBS_WORD_PITCH_MILLI)] = std.i64.to_u64(snapshot.pitch_milli)
+    words[std.u32.to_u64(OBS_WORD_VEL_X)] = std.i64.to_u64(snapshot.vel_x)
+    words[std.u32.to_u64(OBS_WORD_VEL_Y)] = std.i64.to_u64(snapshot.vel_y)
+    words[std.u32.to_u64(OBS_WORD_VEL_Z)] = std.i64.to_u64(snapshot.vel_z)
+    words[std.u32.to_u64(OBS_WORD_HEALTH_MILLI)] = std.i64.to_u64(snapshot.health_milli)
+    words[std.u32.to_u64(OBS_WORD_HUNGER_MILLI)] = std.i64.to_u64(snapshot.hunger_milli)
+    words[std.u32.to_u64(OBS_WORD_OWN_FLAGS)] = snapshot.own_flags
+    words[std.u32.to_u64(OBS_WORD_DIMENSION)] = snapshot.dimension
+    words[std.u32.to_u64(OBS_WORD_ENTITY_COUNT)] = snapshot.entity_count
+    words[std.u32.to_u64(OBS_WORD_CLUSTER_COUNT)] = snapshot.cluster_count
+    words[std.u32.to_u64(OBS_WORD_GOAL_DIMS)] = snapshot.goal_dims
+    words[std.u32.to_u64(OBS_WORD_GOAL_HASH)] = snapshot.goal_hash
+
+    let embedding = std.u32.to_u64(OBS_WORD_GOAL_EMBEDDING)
+    let dim = 0u64
+    while dim < OBS_EMBEDDING_DIMS {
+        if dim < snapshot.goal_dims {
+            words[embedding + dim] = std.i64.to_u64(snapshot.goal_embedding[dim])
+        }
+        dim = dim + 1u64
+    }
+
+    let entity_base = std.u32.to_u64(OBS_WORD_ENTITIES)
+    let entity_stride = std.u32.to_u64(OBS_ENTITY_WORDS)
+    let row = 0u64
+    while row < OBS_ENTITIES && row < snapshot.entity_count {
+        let at = entity_base + row * entity_stride
+        let e = snapshot.entities[row]
+        words[at] = e.id
+        words[at + 1u64] = std.i64.to_u64(e.kind)
+        words[at + 2u64] = e.flags
+        words[at + 3u64] = std.i64.to_u64(e.pos_x)
+        words[at + 4u64] = std.i64.to_u64(e.pos_y)
+        words[at + 5u64] = std.i64.to_u64(e.pos_z)
+        words[at + 6u64] = std.i64.to_u64(e.distance_milli)
+        words[at + 7u64] = std.i64.to_u64(e.health_milli)
+        row = row + 1u64
+    }
+
+    let cluster_base = std.u32.to_u64(OBS_WORD_CLUSTERS)
+    let cluster_stride = std.u32.to_u64(OBS_CLUSTER_WORDS)
+    let crow = 0u64
+    while crow < OBS_CLUSTERS && crow < snapshot.cluster_count {
+        let at = cluster_base + crow * cluster_stride
+        let c = snapshot.clusters[crow]
+        words[at] = std.i64.to_u64(c.center_x)
+        words[at + 1u64] = std.i64.to_u64(c.center_y)
+        words[at + 2u64] = std.i64.to_u64(c.center_z)
+        words[at + 3u64] = c.weight
+        words[at + 4u64] = c.kind
+        words[at + 5u64] = std.i64.to_u64(c.score_milli)
+        crow = crow + 1u64
+    }
+
+    words
+}
+/// One core tick with its observation body taken from a snapshot: the same
+/// sequence core_tick performs (heartbeat, one obs produce_reserve, the
+/// observation written and committed, a wait bounded by timeout_ms for the
+/// action, up to four stale answers dropped, record_policy or record_default),
+/// plus the policy's action frame and the commit-to-release round trip the
+/// caller's summary reports.
+pub fn drive_tick(
+    channel: u64,
+    seq: u64,
+    timeout_ms: u64,
+    snapshot: shm.ObservationSnapshot,
+    measure_latency: bool,
+) -> DrivenTick needs { Shm, std.sys.Clock } {
+    if heartbeat(channel, seq) != SHM_OK {
+        return DrivenTick {
+            outcome: TICK_HEARTBEAT_FAILED,
+            control_error: SHM_OK,
+            stale: 0u64,
+            action_words: [0u64; 16],
+            latency_ns: 0u64,
+            latency_valid: false,
+        }
+    }
+
+    let published = 0i32
+    let published_ns = 0u64
+    if frame_reserve(channel, RING_OBS) == SHM_OK {
+        if write_observation(channel, seq, snapshot) != SHM_OK {
+            frame_abort(channel, RING_OBS)
+        } else if frame_commit(channel, RING_OBS) == SHM_OK {
+            published = 1i32
+            published_ns = std.sys.Clock.now()
+        }
+    }
+
+    let deadline = monotonic_ms() + timeout_ms
+    let answered = false
+    let answered_ns = 0u64
+    let action_words: [u64; 16] = [0u64; 16]
+    let stale = 0u64
+    let drops = 0u32
+    let waited = wait_within(channel, deadline)
+    while waited == 1i32 && !answered && drops < 4u32 {
+        let answer_seq = Shm.consume_get(channel, RING_ACT, ACT_WORD_SEQ)
+        if answer_seq == seq {
+            let word = 0u32
+            while word < ACT_WORDS {
+                action_words[std.u32.to_u64(word)] = Shm.consume_get(channel, RING_ACT, word)
+                word = word + 1u32
+            }
+            action_words[std.u32.to_u64(ACT_WORD_SEQ)] = answer_seq
+        }
+        if Shm.consume_release(channel, RING_ACT) != SHM_OK {
+            waited = 0i32
+            let total = std.u32.to_u64(ACT_WORDS)
+            let clear = 0u64
+            while clear < total {
+                action_words[clear] = 0u64
+                clear = clear + 1u64
+            }
+        } else if answer_seq == seq {
+            answered = true
+            answered_ns = std.sys.Clock.now()
+        } else {
+            let stale_code = record_stale(channel)
+            if stale_code != SHM_OK {
+                return DrivenTick {
+                    outcome: TICK_CONTROL_FAILED,
+                    control_error: stale_code,
+                    stale: stale,
+                    action_words: action_words,
+                    latency_ns: 0u64,
+                    latency_valid: false,
+                }
+            }
+            stale = stale + 1u64
+            drops = drops + 1u32
+            if drops < 4u32 {
+                waited = wait_within(channel, deadline)
+            }
+        }
+    }
+
+    if answered {
+        let code = record_policy(channel, seq)
+        if code != SHM_OK {
+            return DrivenTick {
+                outcome: TICK_CONTROL_FAILED,
+                control_error: code,
+                stale: stale,
+                action_words: action_words,
+                latency_ns: 0u64,
+                latency_valid: false,
+            }
+        }
+        let valid = measure_latency && published == 1i32
+        let span = if valid { answered_ns - published_ns } else { 0u64 }
+        return DrivenTick {
+            outcome: TICK_ANSWERED,
+            control_error: SHM_OK,
+            stale: stale,
+            action_words: action_words,
+            latency_ns: span,
+            latency_valid: valid,
+        }
+    }
+
+    let default_code = record_default(channel)
+    if default_code != SHM_OK {
+        return DrivenTick {
+            outcome: TICK_CONTROL_FAILED,
+            control_error: default_code,
+            stale: stale,
+            action_words: action_words,
+            latency_ns: 0u64,
+            latency_valid: false,
+        }
+    }
+    let outcome = if published == 1i32 { TICK_SAFE_DEFAULT } else { TICK_OBS_FULL }
+    DrivenTick {
+        outcome: outcome,
+        control_error: SHM_OK,
+        stale: stale,
+        action_words: action_words,
+        latency_ns: 0u64,
+        latency_valid: false,
+    }
+}
+
+/// Publishes the final observation, waiting up to timeout_ms for room in the
+/// obs ring: SHM_OK when it went out, SHM_FULL when the ring never had room
+/// or the frame could not be written, otherwise the code that failed.
+pub fn publish_final_observation(channel: u64, seq: u64, timeout_ms: u64) -> i32 needs { Shm, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000u64
+    let reserved = frame_reserve(channel, RING_OBS)
+    while reserved == SHM_FULL {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return SHM_FULL
+        }
+        let wait_ms = (deadline - now + 999999u64) / 1000000u64
+        let waited = Shm.wait(
+            channel,
+            RING_OBS,
+            WAIT_SPACE,
+            if wait_ms == 0u64 { 1u64 } else { wait_ms },
+        )
+        if waited < 0i32 {
+            return waited
+        }
+        reserved = frame_reserve(channel, RING_OBS)
+    }
+    if reserved != SHM_OK {
+        return reserved
+    }
+    if write_observation(channel, seq, final_observation_snapshot()) != SHM_OK {
+        frame_abort(channel, RING_OBS)
+        return SHM_FULL
+    }
+    if frame_commit(channel, RING_OBS) != SHM_OK {
+        return SHM_FULL
+    }
+    SHM_OK
+}

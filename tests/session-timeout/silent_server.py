@@ -14,7 +14,7 @@ that outlived the first fix: a budget charged only when a receive *times out*
 never decreases while bytes keep arriving, so neither `--duration-s` nor the
 heartbeat could fire.
 
-Each case starts a real listener on 127.0.0.1, runs the built `mcbot` against
+Each case starts a real listener on 127.0.0.1, runs the built `bloodcraft` against
 it, and fails unless the process ends inside a wall-clock window around its
 budget *and* reports the named error that budget produces. A crash or an
 immediate exit is a failure too: the lower bound is as much a part of "the
@@ -105,21 +105,21 @@ class Peer:
 
 
 def run_case(
-    mcbot: pathlib.Path,
+    bloodcraft: pathlib.Path,
     label: str,
     mode: str,
     args: list[str],
     budget_s: float,
     expect_message: str,
 ) -> list[str]:
-    """Runs one `mcbot connect` against `mode` and returns its failures."""
+    """Runs one `bloodcraft connect` against `mode` and returns its failures."""
     peer = Peer(mode)
-    command = f"mcbot connect {' '.join(args)} against a {mode} peer"
+    command = f"bloodcraft connect {' '.join(args)} against a {mode} peer"
     try:
         started = time.monotonic()
         try:
             done = subprocess.run(
-                [str(mcbot), "connect", "--host", "127.0.0.1", "--port", str(peer.port), *args],
+                [str(bloodcraft), "connect", "--host", "127.0.0.1", "--port", str(peer.port), *args],
                 capture_output=True,
                 text=True,
                 timeout=budget_s + SLACK_S,
@@ -167,12 +167,12 @@ def run_case(
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mcbot", required=True, type=pathlib.Path)
+    parser.add_argument("--bloodcraft", required=True, type=pathlib.Path)
     args = parser.parse_args(argv)
 
-    mcbot = args.mcbot.resolve()
-    if not mcbot.is_file():
-        print(f"session-timeout: no mcbot binary at {mcbot}", file=sys.stderr)
+    bloodcraft = args.bloodcraft.resolve()
+    if not bloodcraft.is_file():
+        print(f"session-timeout: no bloodcraft binary at {bloodcraft}", file=sys.stderr)
         return 1
 
     failures: list[str] = []
@@ -180,21 +180,21 @@ def main(argv: list[str]) -> int:
     # silent peer the deadline wins while the session is still in login, so the
     # named error is `not_in_play`; the point is that it ends near 1 s.
     failures += run_case(
-        mcbot, "silent/duration", "silent", ["--duration-s", "1", "--json"], 1.0, "not_in_play"
+        bloodcraft, "silent/duration", "silent", ["--duration-s", "1", "--json"], 1.0, "not_in_play"
     )
     # The same against a peer that keeps the receive loop busy: only a budget
     # that counts wall time can stop this one, and the same named error comes
     # back because no frame was ever delivered.
     failures += run_case(
-        mcbot, "trickle/duration", "trickle", ["--duration-s", "1", "--json"], 1.0, "not_in_play"
+        bloodcraft, "trickle/duration", "trickle", ["--duration-s", "1", "--json"], 1.0, "not_in_play"
     )
     # No duration at all: the heartbeat budget is the only bound there is.
     failures += run_case(
-        mcbot, "silent/heartbeat", "silent", ["--json"], HEARTBEAT_S, "heartbeat_timeout"
+        bloodcraft, "silent/heartbeat", "silent", ["--json"], HEARTBEAT_S, "heartbeat_timeout"
     )
     # ... and it has to hold while bytes keep trickling in as well.
     failures += run_case(
-        mcbot, "trickle/heartbeat", "trickle", ["--json"], HEARTBEAT_S, "heartbeat_timeout"
+        bloodcraft, "trickle/heartbeat", "trickle", ["--json"], HEARTBEAT_S, "heartbeat_timeout"
     )
 
     if failures:

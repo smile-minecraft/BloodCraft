@@ -508,6 +508,53 @@ test "a full block is taller than maxUpStep and blocks the walk" {
     }
 }
 
+test "a blocking face stops the box strictly outside the block" {
+    // Folia's movement check does not deflate the incoming box before it asks
+    // whether the move entered a new block, so a box that lands exactly on a
+    // face - or a couple of ulps past it after rounding - reads as a collision
+    // and the server teleports the player back. The clip has to leave a gap.
+    let w = flat()
+    w.set_block(0, 1, 1, BLOCK_STONE)
+    provide { Terrain.Memory(move w) } {
+        let e = player(0.5, 1.0, 0.5)
+        settle(mut e)
+        let n = 0u64
+        while n < 30u64 {
+            tick_entity(mut e, walk())
+            n = n + 1u64
+        }
+        // box max_z = z + 0.3 stays this far below the face at z = 1.0.
+        assert near(e.z + 0.3, 1.0 - FACE_SEPARATION, 1.0E-12)
+        assert e.z + 0.3 < 1.0
+    }
+}
+
+test "a box never overlaps a block it is pressed against in any axis" {
+    let w = flat()
+    w.set_block(0, 1, 1, BLOCK_STONE)
+    w.set_block(-1, 1, 0, BLOCK_STONE)
+    provide { Terrain.Memory(move w) } {
+        let e = player(0.5, 1.0, 0.5)
+        settle(mut e)
+        // Walk into +Z, then turn into -X: the two faces must both hold.
+        let n = 0u64
+        while n < 40u64 {
+            tick_entity(mut e, walk())
+            n = n + 1u64
+        }
+        assert e.z + 0.3 < 1.0
+        let west = player(0.5, 1.0, 0.5)
+        settle(mut west)
+        west.yaw = 90.0
+        let m = 0u64
+        while m < 40u64 {
+            tick_entity(mut west, walk())
+            m = m + 1u64
+        }
+        assert west.x - 0.3 > 0.0 - 1.0
+    }
+}
+
 test "stairs are climbed in half-block steps" {
     let w = flat()
     // Stair at y = 1 facing south (+Z): base 0.5 high everywhere, upper step
@@ -767,8 +814,8 @@ test "sneaking uses the 1.5 high crouching box" {
             n = n + 1u64
         }
         // Standing 1.8 high: the head hits the 2.5 ceiling and the walk stops
-        // with the box front at z = 2.0.
-        assert near(standing.z, 1.7, 1.0E-9)
+        // with the box front just short of z = 2.0 (FACE_SEPARATION).
+        assert near(standing.z, 1.7 - FACE_SEPARATION, 1.0E-9)
         assert standing.z < 2.0
 
         let sneaking = player(0.5, 1.0, 0.5)

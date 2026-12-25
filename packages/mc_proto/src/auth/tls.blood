@@ -1,0 +1,120 @@
+namespace mc_proto
+
+/// The verified TLS connection of `ffi-thin/include/mcbot_tls.h`, which documents
+/// the trust model. Every method is a plain forward; `TlsLink.System` is the only
+/// caller.
+extern service Tls {
+    fn refusal() -> i32 = "mcbot_tls_refusal";
+    fn open(host: [u8], port: u32, ca_file: [u8], setup_ms: u64, total_ms: u64) -> i64 = "mcbot_tls_open";
+    fn write(handle: i64, bytes: [u8], timeout_ms: u64) -> i32 = "mcbot_tls_write";
+    fn read(handle: i64, mut into: [u8], timeout_ms: u64) -> i64 = "mcbot_tls_read";
+    fn close(handle: i64) -> i32 = "mcbot_tls_close";
+}
+
+/// What a caller may choose about a connection. Whether the peer is verified is
+/// not on the list.
+pub struct TlsOptions {
+    /// A PEM file that replaces the platform's trust roots; empty uses those.
+    pub ca_file: str
+    /// How long one request may take from the name lookup to the last byte.
+    pub request_limit_ms: u64
+}
+
+/// The longest a connection may take to be set up, and the longest pause it may
+/// make afterwards. Both also end with `TlsOptions.request_limit_ms`.
+const SETUP_LIMIT_MS: u64 = 10000u64
+const PAUSE_LIMIT_MS: u64 = 10000u64
+
+/// `TlsOptions.request_limit_ms` when a user does not choose one.
+pub const DEFAULT_REQUEST_LIMIT_MS: u64 = 30000u64
+
+/// An open connection to a peer whose certificate has been verified. Linear, so
+/// that every path has to close it.
+pub linear struct TlsConnection {
+    priv handle: i64
+}
+
+/// The connection as the HTTP code sees it, so that a test can replace it: an
+/// `extern service` itself has only one implementation.
+pub service TlsLink {
+    /// `MCBOT_TLS_READY`, or the reason no connection can be made here.
+    fn refusal() -> i32
+    fn open(host: str, port: u16, options: TlsOptions) -> Result<TlsConnection, AuthError>
+    /// Sends all of `bytes`, or fails.
+    fn write(link: TlsConnection, bytes: [u8]) -> Result<(), AuthError>
+    /// Fills the front of `into` and returns how much; 0 once the peer has
+    /// properly ended the stream.
+    fn read(link: TlsConnection, mut into: [u8]) -> Result<u64, AuthError>
+    fn close(move link: TlsConnection) -> ()
+}
+
+pub layer TlsLink.System: TlsLink needs { Tls } {
+    fn refusal() -> i32 {
+        Tls.refusal()
+    }
+
+    fn open(host: str, port: u16, options: TlsOptions) -> Result<TlsConnection, AuthError> {
+        let limit = options.request_limit_ms
+        let handle = Tls.open(host, port.to_u32(), options.ca_file, std.num.min(limit, SETUP_LIMIT_MS), limit)
+        if handle > 0i64 {
+            Result.Ok { value: TlsConnection { handle: handle } }
+        } else {
+            Result.Err { error: tls_error(handle) }
+        }
+    }
+
+    fn write(link: TlsConnection, bytes: [u8]) -> Result<(), AuthError> {
+        let status = Tls.write(link.handle, bytes, PAUSE_LIMIT_MS)
+        if status == 0i32 {
+            Result.Ok { value: () }
+        } else {
+            Result.Err { error: tls_error(status.to_i64()) }
+        }
+    }
+
+    fn read(link: TlsConnection, mut into: [u8]) -> Result<u64, AuthError> {
+        let count = Tls.read(link.handle, mut into, PAUSE_LIMIT_MS)
+        if count >= 0i64 {
+            Result.Ok { value: count.to_u64() }
+        } else {
+            Result.Err { error: tls_error(count) }
+        }
+    }
+
+    fn close(move link: TlsConnection) -> () {
+        let TlsConnection { handle } = link
+        // The handle came from `open` and is spent here, so the one refusal there
+        // is (a handle nobody opened) cannot happen.
+        let _status = Tls.close(handle)
+    }
+}
+
+/// The codes of mcbot_tls.h as this module's refusals.
+fn tls_error(code: i64) -> AuthError {
+    match code {
+        -1i64 => AuthError.TlsUnavailable,
+        -3i64 => AuthError.SendFailed,
+        -5i64 => AuthError.TrustRootsMissing,
+        -8i64 => AuthError.Timeout,
+        -9i64 => AuthError.CertificateDates,
+        -10i64 => AuthError.CertificateName,
+        -11i64 => AuthError.CertificateUntrusted,
+        -12i64 => AuthError.HandshakeFailed,
+        -13i64 => AuthError.ConnectionClosed,
+        // Unresolved, unreachable, or the system refused a socket.
+        _ => AuthError.ConnectFailed,
+    }
+}
+
+/// Why this machine cannot make a verified connection, or "" when it can.
+pub fn tls_refusal() -> str needs { TlsLink } {
+    match TlsLink.refusal() {
+        0i32 => "",
+        1i32 => "no usable libcrypto was found",
+        2i32 => "the libcrypto found is older than OpenSSL 3.0 or is LibreSSL",
+        3i32 => "no libssl lies next to the libcrypto in use",
+        4i32 => "the libssl next to the libcrypto in use belongs to another one",
+        5i32 => "the libssl found lacks a function this build needs",
+        _ => "libssl could not be used",
+    }
+}

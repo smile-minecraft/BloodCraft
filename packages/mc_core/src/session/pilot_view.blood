@@ -1,0 +1,442 @@
+namespace mc_core
+
+// What a bot knows, as JSON, read from one tick.
+//
+// Everything is bounded, and whatever a bound cut off is said to be cut off.
+// What the server never told is null or named as unknown, never filled in.
+
+/// Blocks listed one by one in a block query.
+pub const BLOCKS_LISTED: u64 = 1024u64
+/// Entities and particle clusters listed in an observation.
+const OBSERVE_ENTITIES: u64 = 16u64
+const OBSERVE_RADIUS: f64 = 24.0
+const OBSERVE_CLUSTERS: u64 = 8u64
+
+/// How far a scene reaches from the eye, in blocks.
+pub const SCENE_RADIUS: i32 = 28i32
+pub const SCENE_HEIGHT: i32 = 16i32
+/// The block word of a cell the server has not sent.
+pub const SCENE_UNKNOWN: u16 = 0xffffu16
+
+/// One entity in a scene, as its bounding box is known: feet and size.
+@derive(Copy)
+pub struct SceneBody {
+    pub id: u32
+    pub kind: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub width: f64
+    pub height: f64
+}
+
+/// A copy of the loaded blocks around the eye, for drawing on another thread.
+pub struct Scene {
+    pub min: interact.BlockPos
+    pub size_x: i32
+    pub size_y: i32
+    pub size_z: i32
+    /// Block states by x, then z, then y.
+    pub states: Vec<u16>
+    pub unloaded: u64
+    pub eye: interact.Vec3
+    pub yaw: Option<f64>
+    pub pitch: Option<f64>
+    pub bodies: Vec<SceneBody>
+    /// Entity type of every body, in the same order.
+    pub body_types: Vec<str>
+    /// Name of every state in the box, in ascending order of state.
+    pub names: Vec<(u16, str)>
+    pub tick: u32
+}
+
+fn jhealth(health: Option<f32>) -> std.json.Value {
+    if health is .Some(points) { jd(points.to_f64()) } else { std.json.Value.Null }
+}
+
+fn jfood(food: Option<u32>) -> std.json.Value {
+    if food is .Some(points) { jn(std.u32.to_u64(points)) } else { std.json.Value.Null }
+}
+
+/// True only while the model on the SHM channel has answered recently.
+fn model_connected(p: Pilot) -> bool {
+    if p.shm is .Some(b) {
+        bridge_alive(b, p.rig.tick)
+    } else {
+        false
+    }
+}
+
+/// Who steers the bot and whether a model is answering on its SHM channel.
+fn control_view(p: Pilot) -> std.json.Value {
+    let o = std.json.object()
+    o.push("mode", js(p.mode.label()))
+    o.push("tool_actions_allowed", jb(p.mode != PilotMode.Policy))
+    if p.goal is .Some((text, priority)) {
+        o.push("goal", js(text))
+        o.push("goal_priority", js(priority))
+    } else {
+        o.push("goal", std.json.Value.Null)
+    }
+    o.push("model_connected", jb(model_connected(p)))
+    o.finish()
+}
+
+fn jstack(p: Pilot, slot: u64, item: inventory.Item) -> std.json.Value {
+    let o = std.json.object()
+    o.push("slot", jn(slot))
+    o.push("item", js(Names.item_name(p.names, item.id)))
+    o.push("count", jn(std.u32.to_u64(item.count)))
+    o.finish()
+}
+
+fn hand_view(p: Pilot) -> std.json.Value {
+    if !p.rig.bag.known {
+        return std.json.Value.Null
+    }
+    let held = Pilot.in_hand(p)
+    let o = std.json.object()
+    o.push("hotbar_slot", jn(Pilot.held_index(p)))
+    if inventory.is_empty(held) {
+        o.push("item", std.json.Value.Null)
+        o.push("count", jn(0u64))
+    } else {
+        o.push("item", js(Names.item_name(p.names, held.id)))
+        o.push("count", jn(std.u32.to_u64(held.count)))
+    }
+    o.finish()
+}
+
+fn jmob(p: Pilot, id: u32, mob: Mob, distance: f64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("entity_id", jn(std.u32.to_u64(id)))
+    o.push("type", js(Names.entity_name(p.names, mob.kind)))
+    o.push("x", jd(mob.x))
+    o.push("y", jd(mob.y))
+    o.push("z", jd(mob.z))
+    o.push("distance", jd(distance))
+    o.finish()
+}
+
+fn length(d: interact.Vec3) -> f64 {
+    std.f64.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+}
+
+/// The entities within `radius`, nearest first, at most `limit` of them.
+fn entities_view(p: Pilot, radius: f64, limit: u64) -> std.json.Value {
+    let feet = Rig.feet(p.rig)
+    let near: Vec<(f64, u32)> = []
+    for id in p.rig.mobs.seen.keys_view() {
+        if Mobs.get(p.rig.mobs, id) is .Some(mob) {
+            let d = length(interact.Vec3.new(mob.x, mob.y, mob.z).sub(feet))
+            // A position that is not a number is near nothing.
+            if d <= radius {
+                near.push((d, id))
+            }
+        }
+    }
+    near.sort_by_key({ |pair| std.f64.to_bits(pair.0) })
+    let listed: Vec<std.json.Value> = []
+    for (d, id) in near {
+        if listed.len() < limit && Mobs.get(p.rig.mobs, id) is .Some(mob) {
+            listed.push(jmob(p, id, mob, d))
+        }
+    }
+    let o = std.json.object()
+    o.push("truncated", jb(near.len() > listed.len()))
+    o.push("entities", jlist(move listed))
+    o.push("in_range", jn(near.len()))
+    // Past this many the session stops noting new ones.
+    o.push("tracking_full", jb(Mobs.count(p.rig.mobs) >= MAX_MOBS))
+    o.finish()
+}
+
+/// Who a kind of particle comes from. A client draws some itself, such as the
+/// flame of a torch, and this one derives those from the blocks around it. The
+/// particles are not marked one by one, so a kind that has come both ways in
+/// this session is said to be either.
+fn particle_source(p: Pilot, kind: u16) -> str {
+    let sent = p.rig.seen_particles.kind_counts.get(std.u16.to_u64(kind)) ?? 0u64
+    let derived = particles.AmbientSynthesizer.kind_emitted(p.rig.seen_particles.synth, kind)
+    if derived == 0u64 {
+        "server"
+    } else if sent == 0u64 {
+        "derived"
+    } else {
+        "server_or_derived"
+    }
+}
+
+fn jcluster(p: Pilot, c: particles.ParticleCluster) -> std.json.Value {
+    let from = Rig.feet(p.rig)
+    let at = interact.Vec3.new(c.centroid_x.to_f64(), c.centroid_y.to_f64(), c.centroid_z.to_f64())
+    let o = std.json.object()
+    o.push("kind", js(particles.kind_name(c.kind)))
+    o.push("source", js(particle_source(p, c.kind)))
+    o.push("label", js(particles.label_name(c.label)))
+    o.push("centre", jpoint(at))
+    o.push("radius", jd(c.radius.to_f64()))
+    o.push("count", jn(std.u32.to_u64(c.count)))
+    o.push("duration_ticks", jn(std.u32.to_u64(c.duration_ticks)))
+    o.push("distance", jd(length(at.sub(from))))
+    o.finish()
+}
+
+fn clusters_view(p: Pilot, limit: u64) -> std.json.Value {
+    let listed: Vec<std.json.Value> = []
+    let total = particles.Clusterer.cluster_count(p.rig.clusters)
+    for i in 0u64..total {
+        if listed.len() < limit && particles.Clusterer.cluster_at(p.rig.clusters, i) is .Some(cluster) {
+            listed.push(jcluster(p, cluster))
+        }
+    }
+    let o = std.json.object()
+    o.push("total", jn(total))
+    o.push("truncated", jb(total > listed.len()))
+    o.push("clusters", jlist(move listed))
+    o.finish()
+}
+
+/// The particles alive this tick within `radius`, nearest first.
+fn particles_view(p: Pilot, radius: f64, limit: u64) -> std.json.Value {
+    let feet = Rig.feet(p.rig)
+    let near: Vec<(f64, u64)> = []
+    for slot in 0u64..particles.PARTICLE_CAPACITY {
+        if particles.particle_alive(p.rig.particles, slot, p.rig.tick) {
+            if particles.particle_at_slot(p.rig.particles, slot) is .Some(one) {
+                let d = length(interact.Vec3.new(one.x.to_f64(), one.y.to_f64(), one.z.to_f64()).sub(feet))
+                if d <= radius {
+                    near.push((d, slot))
+                }
+            }
+        }
+    }
+    near.sort_by_key({ |pair| std.f64.to_bits(pair.0) })
+    let listed: Vec<std.json.Value> = []
+    for (d, slot) in near {
+        if listed.len() < limit && particles.particle_at_slot(p.rig.particles, slot) is .Some(one) {
+            let o = std.json.object()
+            o.push("kind", js(particles.kind_name(one.kind)))
+            o.push("source", js(particle_source(p, one.kind)))
+            o.push("x", jd(one.x.to_f64()))
+            o.push("y", jd(one.y.to_f64()))
+            o.push("z", jd(one.z.to_f64()))
+            o.push("distance", jd(d))
+            o.push("age_ticks", jn(std.u32.to_u64(p.rig.tick - one.born_tick)))
+            listed.push(o.finish())
+        }
+    }
+    let o = std.json.object()
+    o.push("truncated", jb(near.len() > listed.len()))
+    o.push("particles", jlist(move listed))
+    o.push("in_range", jn(near.len()))
+    o.push("clusters", clusters_view(p, OBSERVE_CLUSTERS))
+    o.finish()
+}
+
+fn observe_view(p: Pilot) -> std.json.Value {
+    let o = std.json.object()
+    o.push("tick", jn(std.u32.to_u64(p.rig.tick)))
+    o.push("in_play", jb(Rig.ready(p.rig)))
+    o.push("alive", jb(Pilot.alive(p)))
+    o.push("health", jhealth(p.rig.health))
+    o.push("food", jfood(p.food))
+    if p.rig.walk.initialized {
+        o.push("position", jpoint(Rig.feet(p.rig)))
+        o.push("on_ground", jb(p.rig.walk.entity.on_ground))
+    } else {
+        o.push("position", std.json.Value.Null)
+        o.push("on_ground", std.json.Value.Null)
+    }
+    if p.look is .Some((yaw, pitch)) {
+        o.push("yaw", jd(yaw.to_f64()))
+        o.push("pitch", jd(pitch.to_f64()))
+    } else {
+        o.push("yaw", std.json.Value.Null)
+        o.push("pitch", std.json.Value.Null)
+    }
+    o.push("dimension", js(WorldSession.dimension_name(p.rig.world)))
+    o.push("loaded_chunks", jn(WorldSession.loaded_chunks(p.rig.world)))
+    o.push("server_corrections", jn(WorldSession.pulls(p.rig.world)))
+    o.push("held", hand_view(p))
+    o.push("action", if p.active { js(Job.label(p.errand.job)) } else { std.json.Value.Null })
+    o.push("control", control_view(p))
+    o.push("model_connected", jb(model_connected(p)))
+    o.push("nearby", entities_view(p, OBSERVE_RADIUS, OBSERVE_ENTITIES))
+    o.push("chat", Journal.chat_view(p.journal, p.rig.tick))
+    o.push("particles", clusters_view(p, OBSERVE_CLUSTERS))
+    o.push("unread_events", jn(p.journal.notes.len()))
+    o.push("dropped_events", jn(p.journal.lost))
+    o.finish()
+}
+
+/// The open container, as far as this client can read it.
+fn window_view(p: Pilot) -> std.json.Value {
+    let o = std.json.object()
+    o.push("slots", jn(p.rig.bag.open_slots))
+    if p.rig.bag.ready {
+        let w = p.rig.bag.container
+        let items: Vec<std.json.Value> = []
+        for i in 0u64..inventory.player_base(w.kind) {
+            if !inventory.is_empty(w.slots[i]) {
+                items.push(jstack(p, i, w.slots[i]))
+            }
+        }
+        o.push("contents_known", jb(true))
+        o.push("contents", jlist(move items))
+    } else {
+        o.push("contents_known", jb(false))
+        o.push("contents", std.json.Value.Null)
+    }
+    o.finish()
+}
+
+fn inventory_view(p: Pilot) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for i in 0u64..p.rig.bag.own.slots.len() {
+        if !inventory.is_empty(p.rig.bag.own.slots[i]) {
+            items.push(jstack(p, i, p.rig.bag.own.slots[i]))
+        }
+    }
+    let o = std.json.object()
+    // Window 0: 0 the crafting result, 1-4 the grid, 5-8 armour, 9-35 the main
+    // slots, 36-44 the hotbar, 45 the off hand.
+    o.push("slots", jlist(move items))
+    o.push("selected_hotbar_slot", jn(Pilot.held_index(p)))
+    o.push("held", hand_view(p))
+    o.push("cursor", if inventory.is_empty(p.rig.bag.own.cursor) { std.json.Value.Null } else { js(Names.item_name(p.names, p.rig.bag.own.cursor.id)) })
+    o.push("open_window", if p.rig.bag.open_id == 0u32 { std.json.Value.Null } else { window_view(p) })
+    // A window update this client could not read makes the list above stale.
+    o.push("complete", jb(p.rig.bag.unreadable is .None))
+    o.finish()
+}
+
+/// The blocks of a box: every block by name with its count, and the ones that
+/// are not air one by one, as `[x, y, z, index into palette]`.
+fn blocks_view(p: Pilot, a: interact.BlockPos, b: interact.BlockPos) -> std.json.Value {
+    let lo = interact.BlockPos.new(low(a.x, b.x), low(a.y, b.y), low(a.z, b.z))
+    let hi = interact.BlockPos.new(high(a.x, b.x), high(a.y, b.y), high(a.z, b.z))
+    let states: Vec<u32> = []
+    let counts: Vec<u64> = []
+    let index: Map<u32, u64> = Map.new<u32, u64>()
+    let listed: Vec<std.json.Value> = []
+    let solid = 0u64
+    let unloaded = 0u64
+    let air = 0u64
+    for y in lo.y..hi.y + 1i32 {
+        for z in lo.z..hi.z + 1i32 {
+            for x in lo.x..hi.x + 1i32 {
+                match state_at(p.rig.world, interact.BlockPos.new(x, y, z)) {
+                    Option.None => { unloaded = unloaded + 1u64 },
+                    Option.Some(0u32) => { air = air + 1u64 },
+                    Option.Some(state) => {
+                        let at = index.lookup(state) ?? states.len()
+                        if at == states.len() {
+                            index.insert(state, at)
+                            states.push(state)
+                            counts.push(0u64)
+                        }
+                        counts[at] = counts[at] + 1u64
+                        solid = solid + 1u64
+                        if listed.len() < BLOCKS_LISTED {
+                            listed.push(jlist([ji(x), ji(y), ji(z), jn(at)]))
+                        }
+                    },
+                }
+            }
+        }
+    }
+    let palette: Vec<std.json.Value> = []
+    for i in 0u64..states.len() {
+        let entry = std.json.object()
+        entry.push("block", js(Names.block_name(p.names, states[i])))
+        entry.push("state", jn(std.u32.to_u64(states[i])))
+        entry.push("count", jn(counts[i]))
+        palette.push(entry.finish())
+    }
+    let o = std.json.object()
+    o.push("from", jcell(lo))
+    o.push("to", jcell(hi))
+    o.push("palette", jlist(move palette))
+    o.push("truncated", jb(solid > listed.len()))
+    o.push("blocks", jlist(move listed))
+    o.push("not_air", jn(solid))
+    o.push("air", jn(air))
+    o.push("unloaded", jn(unloaded))
+    o.finish()
+}
+
+fn low(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+fn high(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+/// Copies what a renderer needs out of the session.
+fn scene_of(p: Pilot) -> Scene {
+    let eye = Rig.eye(p.rig)
+    let own = eye.floor()
+    let min = interact.BlockPos.new(own.x - SCENE_RADIUS, own.y - SCENE_HEIGHT, own.z - SCENE_RADIUS)
+    let across = SCENE_RADIUS * 2i32 + 1i32
+    let up = SCENE_HEIGHT * 2i32 + 1i32
+    let states = Vec.with_capacity<u16>((across * across * up).to_u64())
+    let unloaded = 0u64
+    let seen: Vec<u16> = []
+    let latest = 0u16
+    for dy in 0i32..up {
+        for dz in 0i32..across {
+            for dx in 0i32..across {
+                let state = SCENE_UNKNOWN
+                if state_at(p.rig.world, interact.BlockPos.new(min.x + dx, min.y + dy, min.z + dz)) is .Some(raw) {
+                    state = raw.to_u16()
+                } else {
+                    unloaded = unloaded + 1u64
+                }
+                states.push(state)
+                // Neighbours are mostly alike.
+                if state != latest {
+                    latest = state
+                    if state != 0u16 && state != SCENE_UNKNOWN && !seen.contains(state) {
+                        seen.push(state)
+                    }
+                }
+            }
+        }
+    }
+    seen.sort()
+    let bodies: Vec<SceneBody> = []
+    for id in p.rig.mobs.seen.keys_view() {
+        if Mobs.get(p.rig.mobs, id) is .Some(mob) {
+            let near = length(interact.Vec3.new(mob.x, mob.y, mob.z).sub(eye)) <= std.i32.to_f64(SCENE_RADIUS)
+            if near && mob.kind < mc_proto.ENTITY_TYPE_COUNT {
+                let body = mc_proto.ENTITY_BODIES[std.u32.to_u64(mob.kind)]
+                bodies.push(SceneBody { id: id, kind: mob.kind, x: mob.x, y: mob.y, z: mob.z, width: body.width, height: body.height })
+            }
+        }
+    }
+    let (yaw, pitch): (Option<f64>, Option<f64>) = if p.look is .Some((a, b)) {
+        (Option.Some(a.to_f64()), Option.Some(b.to_f64()))
+    } else {
+        (Option.None, Option.None)
+    }
+    Scene {
+        min: min, size_x: across, size_y: up, size_z: across, states: states, unloaded: unloaded, eye: eye,
+        yaw: yaw, pitch: pitch, bodies: bodies,
+        body_types: [Names.entity_name(p.names, body.kind) for body in bodies],
+        names: [(state, Names.block_name(p.names, std.u16.to_u32(state))) for state in seen],
+        tick: p.rig.tick,
+    }
+}
+
+/// The block word at a position of a scene. Outside of it nothing is known.
+pub fn Scene.at(s: Scene, x: i32, y: i32, z: i32) -> u16 {
+    let dx = x - s.min.x
+    let dy = y - s.min.y
+    let dz = z - s.min.z
+    if dx < 0i32 || dy < 0i32 || dz < 0i32 || dx >= s.size_x || dy >= s.size_y || dz >= s.size_z {
+        return SCENE_UNKNOWN
+    }
+    s.states[((dy * s.size_z + dz) * s.size_x + dx).to_u64()]
+}

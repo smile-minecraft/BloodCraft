@@ -1,0 +1,143 @@
+namespace mc_core
+
+// Names to wire numbers, read once from the generated snapshot tables. Nothing
+// in the session layer writes an item id, a state id or a recipe by hand.
+
+/// The inclusive block-state range of one block.
+@derive(Copy, Eq)
+pub struct StateRange {
+    pub min: u32
+    pub max: u32
+}
+
+pub fn StateRange.holds(r: StateRange, state: u32) -> bool {
+    state >= r.min && state <= r.max
+}
+
+/// The state range a block name covers, or None for a name 26.1 does not have.
+pub fn block_states(name: str) -> Option<StateRange> {
+    let index = line_index(mc_proto.BLOCK_NAMES, name)?
+    for range in mc_proto.BLOCK_STATE_RANGES {
+        if std.u16.to_u64(range.block) == index {
+            return Option.Some(StateRange { min: std.u16.to_u32(range.min_state), max: std.u16.to_u32(range.max_state) })
+        }
+    }
+    Option.None
+}
+
+/// The item id of a name, or None for a name 26.1 does not have.
+pub fn item_id(name: str) -> Option<u32> {
+    let index = line_index(mc_proto.ITEM_NAMES, name)?
+    Option.Some(index.to_u32())
+}
+
+/// The name of an item id, or an empty string past the table.
+pub fn item_name(id: u32) -> str {
+    line_at(mc_proto.ITEM_NAMES, id)
+}
+
+/// The name of an entity type, or an empty string past the table.
+pub fn entity_name(id: u32) -> str {
+    line_at(mc_proto.ENTITY_NAMES, id)
+}
+
+fn line_index(text: str, wanted: str) -> Option<u64> {
+    let index = 0u64
+    for line in std.text.split(text, "\n") {
+        if line == wanted {
+            return Option.Some(index)
+        }
+        index = index + 1u64
+    }
+    Option.None
+}
+
+fn line_at(text: str, id: u32) -> str {
+    let index = 0u32
+    for line in std.text.split(text, "\n") {
+        if index == id {
+            return line.clone()
+        }
+        index = index + 1u32
+    }
+    ""
+}
+
+/// One recipe laid out the way a grid takes it. `width` is at least 1: a
+/// shapeless recipe is listed as one row per three ingredients, which any grid
+/// wide enough accepts.
+@derive(Copy)
+pub struct GridRecipe {
+    pub product: inventory.Item
+    pub width: u64
+    pub height: u64
+    /// Item ids row by row, `width` to a row; 0 is an empty cell.
+    pub cells: [u32; 9]
+}
+
+/// The item a recipe wants in one cell of a grid `grid` wide, 0 for none.
+pub fn GridRecipe.cell(r: GridRecipe, grid: u64, index: u64) -> u32 {
+    let x = index % grid
+    let y = index / grid
+    if x < r.width && y < r.height { r.cells[y * r.width + x] } else { 0u32 }
+}
+
+/// The first recipe for `product` that uses nothing outside `allowed`, or None.
+/// Twelve woods share most of these recipes, so the caller names the planks it
+/// really holds.
+pub fn recipe_for(product: u32, allowed: Vec<u32>) -> Option<GridRecipe> {
+    for row in mc_proto.CRAFTING_RECIPES {
+        if std.u16.to_u32(row.result) == product {
+            let cells: [u32; 9] = [0u32; 9]
+            let ok = true
+            let off = std.u32.to_u64(row.cell_off)
+            for i in 0u64..std.u8.to_u64(row.cell_len) {
+                let id = std.u16.to_u32(mc_proto.CRAFTING_CELLS[off + i])
+                if id != 0u32 && !allowed.contains(id) {
+                    ok = false
+                }
+                cells[i] = id
+            }
+            if ok {
+                let count = std.u8.to_u64(row.cell_len)
+                let shaped = row.width > 0u8
+                return Option.Some(GridRecipe {
+                    product: inventory.Item { id: product, count: std.u8.to_u32(row.count) },
+                    width: if shaped { std.u8.to_u64(row.width) } else if count < 3u64 { count } else { 3u64 },
+                    height: if shaped { std.u8.to_u64(row.height) } else { (count + 2u64) / 3u64 },
+                    cells: cells,
+                })
+            }
+        }
+    }
+    Option.None
+}
+
+/// One kind of wood a survival run can live on: the log block, the item it
+/// drops and the planks that item turns into.
+@derive(Copy, Eq)
+pub struct Wood {
+    pub states: StateRange
+    pub log: u32
+    pub planks: u32
+}
+
+/// Every wood whose log is a block, an item and the only ingredient of a planks
+/// recipe. Stripped logs are left out because no tree grows them.
+pub fn woods() -> Vec<Wood> {
+    let names = std.text.split(mc_proto.ITEM_NAMES, "\n")
+    let out: Vec<Wood> = []
+    for row in mc_proto.CRAFTING_RECIPES {
+        if row.width == 0u8 && row.cell_len == 1u8 {
+            let log = std.u16.to_u32(mc_proto.CRAFTING_CELLS[std.u32.to_u64(row.cell_off)])
+            let log_name = names[std.u32.to_u64(log)]
+            let planks_name = names[std.u16.to_u64(row.result)]
+            if log_name.ends_with("_log") && !log_name.starts_with("stripped_") && planks_name.ends_with("_planks") {
+                if block_states(log_name) is .Some(states) {
+                    out.push(Wood { states: states, log: log, planks: std.u16.to_u32(row.result) })
+                }
+            }
+        }
+    }
+    out
+}

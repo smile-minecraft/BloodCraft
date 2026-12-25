@@ -134,6 +134,41 @@ pub fn encode_play_teleport_confirm(teleport_id: u32) -> Vec<u8> {
     out
 }
 
+pub fn encode_play_position(x: f64, y: f64, z: f64, flags: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_POSITION_ID))
+    let _ = put_play_server_position(mut out, PlayServerPosition { x: x, y: y, z: z, flags: flags })
+    out
+}
+
+pub fn encode_play_position_look(x: f64, y: f64, z: f64, yaw: f32, pitch: f32, flags: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_POSITION_LOOK_ID))
+    let _ = put_play_server_position_look(mut out, PlayServerPositionLook {
+        x: x,
+        y: y,
+        z: z,
+        yaw: yaw,
+        pitch: pitch,
+        flags: flags,
+    })
+    out
+}
+
+pub fn encode_play_look(yaw: f32, pitch: f32, flags: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_LOOK_ID))
+    let _ = put_play_server_look(mut out, PlayServerLook { yaw: yaw, pitch: pitch, flags: flags })
+    out
+}
+
+pub fn encode_play_flying(flags: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_FLYING_ID))
+    let _ = put_play_server_flying(mut out, PlayServerFlying { flags: flags })
+    out
+}
+
 pub fn encode_play_configuration_acknowledged() -> Vec<u8> {
     let out = Vec.new<u8>()
     put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_CONFIGURATION_ACKNOWLEDGED_ID))
@@ -350,4 +385,228 @@ pub fn encode_play_player_loaded() -> Vec<u8> {
     let out = Vec.new<u8>()
     let _ = put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_PLAYER_LOADED_ID))
     out
+}
+
+// ── serverbound action packets ──────────────────────────────────────────────
+//
+// The mining, combat and item paths in mc_core decide *what* to send; this is
+// where those decisions become play-phase packets. Every body starts with its
+// packet id, the same shape the other encoders above use.
+
+/// The cap on attribute modifiers one `entity_update_attributes` entry may
+/// carry. A player has a handful; the bound keeps a corrupt count from
+/// spinning the decoder.
+pub const PLAY_MAX_ATTRIBUTE_MODIFIERS: u64 = 64u64
+/// The cap on the properties one `entity_update_attributes` may carry: the
+/// pinned snapshot names 35 attributes, so a valid packet never exceeds this.
+pub const PLAY_MAX_ATTRIBUTES: u64 = 64u64
+
+/// `ServerboundPlayerActionPacket`: start, abort or stop breaking a block (and
+/// the other player actions the same packet carries).
+pub fn encode_play_block_dig(status: u32, pos: PlayBlockPos, face: i8, sequence: u32) -> Vec<u8> fails { PlayError } {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_BLOCK_DIG_ID))
+    let _ = put_play_server_block_dig(mut out, PlayServerBlockDig {
+        status: status,
+        location: pos,
+        face: face,
+        sequence: sequence,
+    })?
+    out
+}
+
+/// Serverbound `arm_animation`: the player swung an arm.
+pub fn encode_play_arm_swing(hand: PlayHand) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let _ = put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_ARM_ANIMATION_ID))
+    put_var_u32(mut out, play_hand_code(hand))
+    out
+}
+
+/// Serverbound `attack`: one swing at an entity. The 26.1 table gives the
+/// attack its own packet with just the target id; `use_entity` stays the
+/// interact packet.
+pub fn encode_play_attack(entity_id: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let _ = put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_ATTACK_ID))
+    put_var_u32(mut out, entity_id)
+    out
+}
+
+/// Serverbound `use_entity`: right-click an entity, with the point the client
+/// clicked at.
+pub fn encode_play_use_entity(target: u32, hand: PlayHand, at: PlayVec3, sneaking: bool) -> Vec<u8> fails { PlayError } {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_USE_ENTITY_ID))
+    let _ = put_play_server_use_entity(mut out, PlayServerUseEntity {
+        target: target,
+        hand: hand,
+        location: at,
+        sneaking: sneaking,
+    })?
+    out
+}
+
+/// Serverbound `use_item`: right-click while holding an item (eat, drink, draw
+/// a bow, raise a shield).
+pub fn encode_play_use_item(hand: PlayHand, sequence: u32, yaw: f32, pitch: f32) -> Vec<u8> fails { PlayError } {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_USE_ITEM_ID))
+    let _ = put_play_server_use_item(mut out, PlayServerUseItem {
+        hand: hand,
+        sequence: sequence,
+        rotation: PlayVec2 { x: yaw, y: pitch },
+    })?
+    out
+}
+
+/// Serverbound `block_place`: right-click on a block face. The same packet
+/// places the held block against the face or opens the container it clicked.
+pub fn encode_play_block_place(value: PlayServerBlockPlace) -> Vec<u8> fails { PlayError } {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_BLOCK_PLACE_ID))
+    let _ = put_play_server_block_place(mut out, value)?
+    out
+}
+
+/// Serverbound `window_click`.
+pub fn encode_play_window_click(value: PlayServerWindowClick) -> Vec<u8> fails { PlayError } {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_WINDOW_CLICK_ID))
+    let _ = put_play_server_window_click(mut out, value)?
+    out
+}
+
+/// Serverbound `close_window`.
+pub fn encode_play_close_window(window_id: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_CLOSE_WINDOW_ID))
+    let _ = put_play_server_close_window(mut out, PlayServerCloseWindow { window_id: window_id })
+    out
+}
+
+/// Serverbound `held_item_slot`: the hotbar slot the player selected.
+pub fn encode_play_held_item_slot(slot: i16) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let _ = put_var_u32(mut out, std.u16.to_u32(PACKET_PLAY_TO_SERVER_HELD_ITEM_SLOT_ID))
+    put_i16(mut out, slot)
+    out
+}
+
+// ── clientbound decoders the action paths need ──────────────────────────────
+
+/// One attribute of `entity_update_attributes` with its modifiers applied the
+/// way vanilla `AttributeInstance.calculateValue` applies them: additions
+/// first, then the base-scaled multipliers, then the total multipliers.
+pub struct PlayAttributeValue {
+    pub key: u32
+    pub base: f64
+    pub value: f64
+}
+
+/// The three modifier operations of `AttributeModifier.Operation`, in the
+/// order vanilla applies them.
+const ATTRIBUTE_ADDITION: i8 = 0i8
+const ATTRIBUTE_MULTIPLY_BASE: i8 = 1i8
+const ATTRIBUTE_MULTIPLY_TOTAL: i8 = 2i8
+
+/// `AttributeInstance.calculateValue` as a pure function of the modifiers.
+///
+/// The three operations are **not** applied in packet order: every addition is
+/// summed first, the base-scaled multipliers apply to that sum, and the total
+/// multipliers multiply the result. A packet with the same modifiers in another
+/// order has to produce the same number, which is what makes this a function of
+/// the set and not of the wire order.
+pub fn attribute_value(base: f64, additions: f64, multiplied_bases: f64, multiplied_totals: f64) -> f64 {
+    let summed = base + additions
+    let scaled = summed + summed * multiplied_bases
+    scaled * (1.0f64 + multiplied_totals)
+}
+
+/// Reads an `entity_update_attributes`. Only the numeric result is kept: the
+/// modifier names ride along on the wire but nothing above needs them.
+pub fn get_play_entity_update_attributes(input: [u8], at: u64) -> (u32, Vec<PlayAttributeValue>, u64) fails { PlayError } {
+    let (entity_id, p1) = play_get_var_u32(input, at)?
+    let (count, p2) = play_count(input, p1, PLAY_MAX_ATTRIBUTES)?
+    let values = Vec.new<PlayAttributeValue>()
+    let pos = p2
+    for i in 0..count {
+        let (key, p3) = play_get_var_u32(input, pos)?
+        let (base, p4) = play_get_f64(input, p3)?
+        let (modifier_count, p5) = play_count(input, p4, PLAY_MAX_ATTRIBUTE_MODIFIERS)?
+        // Accumulated per operation while the modifiers are read, then combined
+        // once: the wire order must not decide the number.
+        let additions = 0.0f64
+        let multiplied_bases = 0.0f64
+        let multiplied_totals = 0.0f64
+        let tail = p5
+        for m in 0..modifier_count {
+            let (name, p6) = play_get_string(input, tail)?
+            let (amount, p7) = play_get_f64(input, p6)?
+            let (operation, p8) = play_get_i8(input, p7)?
+            let _ = name
+            if operation == ATTRIBUTE_ADDITION {
+                additions = additions + amount
+            } else if operation == ATTRIBUTE_MULTIPLY_BASE {
+                multiplied_bases = multiplied_bases + amount
+            } else if operation == ATTRIBUTE_MULTIPLY_TOTAL {
+                // Total multipliers compose as a product of (1 + amount), kept
+                // here as that product minus one.
+                multiplied_totals = (1.0f64 + multiplied_totals) * (1.0f64 + amount) - 1.0f64
+            }
+            tail = p8
+        }
+        values.push(PlayAttributeValue {
+            key: key,
+            base: base,
+            value: attribute_value(base, additions, multiplied_bases, multiplied_totals),
+        })
+        pos = tail
+    }
+    (entity_id, values, pos)
+}
+
+/// Reads an `entity_velocity`.
+pub fn get_play_entity_velocity(input: [u8], at: u64) -> (u32, PlayVec3, u64) fails { PlayError } {
+    let (entity_id, p1) = play_get_var_u32(input, at)?
+    let (velocity, p2) = get_play_lp_vec3(input, p1)?
+    (entity_id, velocity, p2)
+}
+
+/// Reads a `hurt_animation`.
+pub fn get_play_hurt_animation(input: [u8], at: u64) -> (u32, f32, u64) fails { PlayError } {
+    let (entity_id, p1) = play_get_var_u32(input, at)?
+    let (yaw, p2) = play_get_f32(input, p1)?
+    (entity_id, yaw, p2)
+}
+
+/// Reads a `block_break_animation`.
+pub fn get_play_block_break_animation(input: [u8], at: u64) -> (u32, PlayBlockPos, i8, u64) fails { PlayError } {
+    let (entity_id, p1) = play_get_var_u32(input, at)?
+    let (location, p2) = get_play_block_pos(input, p1)?
+    let (stage, p3) = play_get_i8(input, p2)?
+    (entity_id, location, stage, p3)
+}
+
+/// Reads a `damage_event`: which entity flashes, and the damage type ids the
+/// server used. The optional source position is read and dropped, because the
+/// flash is what the client acts on.
+pub fn get_play_damage_event(input: [u8], at: u64) -> (u32, u32, u32, u32, u64) fails { PlayError } {
+    let (entity_id, p1) = play_get_var_u32(input, at)?
+    let (source_type, p2) = play_get_var_u32(input, p1)?
+    let (source_cause, p3) = play_get_var_u32(input, p2)?
+    let (source_direct, p4) = play_get_var_u32(input, p3)?
+    let (present, p5) = play_get_bool(input, p4)?
+    let end = if present {
+        let (x, p6) = play_get_f64(input, p5)?
+        let (y, p7) = play_get_f64(input, p6)?
+        let (z, p8) = play_get_f64(input, p7)?
+        let _ = x
+        let _ = y
+        let _ = z
+        p8
+    } else {
+        p5
+    }
+    (entity_id, source_type, source_cause, source_direct, end)
 }

@@ -164,6 +164,10 @@ priv fn spawn_tool(args: std.json.Value, options: ServerOptions) -> Result<std.j
     let port = member_u64(args, "port").to_u16()
     let username = member_text(args, "username")
     let auth_text = member_text(args, "auth")
+    let shm: Option<str> = match member_opt_text(args, "shm") {
+        Option.Some(text) => if text.len() == 0u64 { Option.None } else { Option.Some(text) },
+        Option.None => Option.None,
+    }
     let counted: Result<u64, ToolError> = try {
         .Ok(BotBackend.bot_count()?)
     } catch {
@@ -187,6 +191,7 @@ priv fn spawn_tool(args: std.json.Value, options: ServerOptions) -> Result<std.j
         port: port,
         username: username.clone(),
         auth: auth_mode_of(auth_text),
+        shm: shm,
     }
     let created: Result<u64, ToolError> = try {
         .Ok(BotBackend.spawn(spec)?)
@@ -337,7 +342,7 @@ priv fn dig_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> need
     let at = flat_pos_arg(args)
     let face = face_of(member_text(args, "face"))
     let out: Result<std.json.Value, ToolError> = try {
-        .Ok(BotBackend.dig(bot, at, face)?)
+        .Ok(BotBackend.dig(bot, at, face, member_text(args, "item"))?)
     } catch {
         BackendFailure { code, message } => .Err(execution("bot_dig", code.clone(), message.clone()))
     }
@@ -351,7 +356,7 @@ priv fn place_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> ne
     let face = face_of(member_text(args, "face"))
     let hand = hand_of(member_text(args, "hand"))
     let out: Result<std.json.Value, ToolError> = try {
-        .Ok(BotBackend.place(bot, at, face, hand)?)
+        .Ok(BotBackend.place(bot, at, face, hand, member_text(args, "item"))?)
     } catch {
         BackendFailure { code, message } => .Err(execution("bot_place", code.clone(), message.clone()))
     }
@@ -379,7 +384,7 @@ priv fn interact_tool(args: std.json.Value) -> Result<std.json.Value, ToolError>
     }
     let hand = hand_of(member_text(args, "hand"))
     let out: Result<std.json.Value, ToolError> = try {
-        .Ok(BotBackend.interact(bot, at, target, entity, hand)?)
+        .Ok(BotBackend.interact(bot, at, target, entity, hand, member_text(args, "item"))?)
     } catch {
         BackendFailure { code, message } => .Err(execution("bot_interact", code.clone(), message.clone()))
     }
@@ -431,7 +436,7 @@ priv fn attack_tool(args: std.json.Value) -> Result<std.json.Value, ToolError> n
     let entity = member_u64(args, "entity_id")
     let critical = member_bool(args, "critical")
     let out: Result<std.json.Value, ToolError> = try {
-        .Ok(BotBackend.attack(bot, entity, critical)?)
+        .Ok(BotBackend.attack(bot, entity, critical, member_text(args, "item"))?)
     } catch {
         BackendFailure { code, message } => .Err(execution("bot_attack", code.clone(), message.clone()))
     }
@@ -444,7 +449,7 @@ priv fn use_item_tool(args: std.json.Value) -> Result<std.json.Value, ToolError>
     let hand = hand_of(member_text(args, "hand"))
     let action = use_action_of(member_text(args, "action"))
     let out: Result<std.json.Value, ToolError> = try {
-        .Ok(BotBackend.use_item(bot, hand, action)?)
+        .Ok(BotBackend.use_item(bot, hand, action, member_text(args, "item"))?)
     } catch {
         BackendFailure { code, message } => .Err(execution("bot_use_item", code.clone(), message.clone()))
     }

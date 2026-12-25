@@ -6,8 +6,8 @@ PrismarineJS/minecraft-data:
 - Source: https://github.com/PrismarineJS/minecraft-data
 - Commit: 0472b895985a7be903a86dfd8ce814c1edb8d8d2
 - Path in the source repository: `data/pc/26.1`
-- Files: `blocks.json`, `entities.json`, `particles.json`, `protocol.json`,
-  `version.json`
+- Files: `blocks.json`, `entities.json`, `items.json`, `particles.json`,
+  `protocol.json`, `recipes.json`, `version.json`
 
 The copied files are checked against `SHA256SUMS` by
 `tools/codegen/codegen/snapshot.py` before any output is generated.

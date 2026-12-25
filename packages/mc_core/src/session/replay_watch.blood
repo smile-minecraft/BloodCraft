@@ -1,0 +1,103 @@
+namespace mc_core
+
+// The comparison a replay makes as it goes: every tick's state against the hash
+// the recording has for it, part by part.
+//
+// A replay cannot compare at the end. Once a decision has diverged, every later
+// tick differs as a consequence, and the run's own end tells nobody which tick
+// went wrong. So the comparison is per tick, and it stops at the first one that
+// disagrees.
+
+/// Where a replay's comparison stands.
+pub struct ReplayWatch {
+    /// The next tick the recording has a hash for.
+    pub at: u64,
+    /// The hashes, in tick order.
+    pub expected: Vec<u64>,
+    /// The expected parts of each tick, so a mismatch names the part.
+    pub parts: Vec<TraceTick>,
+    /// Set when a tick disagreed: its index, the part, and both hashes.
+    pub failed_at: u64,
+    pub failed_part: u8,
+    pub recorded: u64,
+    pub replayed: u64,
+    /// Ticks the replay got through.
+    pub seen: u64,
+}
+
+/// A comparison over one recording's hashes.
+pub fn replay_watch_new(body: TraceBody) -> ReplayWatch {
+    let hashes = Vec.with_capacity<u64>(body.ticks.len())
+    let parts = Vec.with_capacity<TraceTick>(body.ticks.len())
+    for tick in body.ticks {
+        hashes.push(tick.hash)
+        parts.push(tick)
+    }
+    ReplayWatch {
+        at: 0u64,
+        expected: hashes,
+        parts: parts,
+        failed_at: 0u64,
+        failed_part: PART_NONE,
+        recorded: 0u64,
+        replayed: 0u64,
+        seen: 0u64,
+    }
+}
+
+/// The stored parts of one recorded tick, in the shape a comparison reads.
+pub fn replay_watch_parts(tick: TraceTick) -> StateParts {
+    StateParts {
+        tick: tick.tick,
+        position: tick.position,
+        look: tick.look,
+        vitals: tick.vitals,
+        inventory: tick.inventory,
+        window: tick.window,
+        particles: tick.particles,
+        packets: tick.packets,
+        plan: tick.plan,
+    }
+}
+
+/// Compares one replayed tick against the recording, and says whether the run
+/// may go on.
+///
+/// A mismatch records which part disagreed first and stops: the run has already
+/// diverged, and every later tick's difference is a consequence of this one.
+pub fn replay_watch_tick(mut w: ReplayWatch, got: StateParts) -> bool {
+    w.seen = w.seen + 1u64
+    if w.at >= w.expected.len() {
+        return true
+    }
+    let want = w.parts[w.at]
+    let part = first_part_difference(replay_watch_parts(want), got)
+    let fold = StateParts.hash(got)
+    if part == PART_NONE && fold == w.expected[w.at] {
+        w.at = w.at + 1u64
+        return true
+    }
+    w.failed_at = w.at
+    w.failed_part = part
+    w.recorded = w.expected[w.at]
+    w.replayed = fold
+    false
+}
+
+/// Whether every tick the recording holds was reproduced.
+pub fn replay_watch_complete(w: ReplayWatch) -> bool {
+    w.at >= w.expected.len() && w.failed_part == PART_NONE && w.seen >= w.expected.len()
+}
+
+/// The outcome a finished replay reports.
+pub fn replay_watch_outcome(w: ReplayWatch, code: u8, frames: u64) -> ReplayOutcome {
+    ReplayOutcome {
+        code: code,
+        ticks: w.seen.to_u32(),
+        first_diff_tick: w.failed_at.to_u32(),
+        first_diff_part: w.failed_part,
+        recorded_hash: w.recorded,
+        replayed_hash: w.replayed,
+        frames: frames,
+    }
+}

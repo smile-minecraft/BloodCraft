@@ -1,0 +1,536 @@
+namespace mc_core
+
+
+/// Value the SHM channel addresses its segment by: FNV-1a over the name.
+pub fn token_from_name(name: str) -> u64 {
+    let h = 14695981039346656037u64
+    let i = 0u64
+    while i < name.len() {
+        h = std.u64.wrapping_mul(h ^ name.byte(i).to_u64(), 1099511628211u64)
+        i = i + 1u64
+    }
+    h
+}
+
+/// A non-empty single-line name no longer than 128 bytes.
+pub fn shm_name_valid(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 128u64 {
+        return false
+    }
+    let i = 0u64
+    while i < name.len() {
+        let c = name.byte(i).to_u64()
+        if c <= 32u64 || c == 127u64 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn goal_hash_of(goal: str) -> u64 {
+    if goal.len() == 0u64 {
+        return 0u64
+    }
+    token_from_name(goal)
+}
+
+pub fn goal_embedding_of(goal: str) -> [i64; 16] {
+    let out = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    let h = if goal.len() == 0u64 { 14695981039346656037u64 } else { token_from_name(goal) }
+    let i = 0u64
+    while i < 16u64 {
+        h = std.u64.wrapping_mul(h ^ (i + 11400714819323198485u64), 1099511628211u64)
+        out[i] = std.u64.to_i64(h % 2000001u64) - 1000000i64
+        i = i + 1u64
+    }
+    out
+}
+
+pub const SHM_OBS_SLOTS: u64 = 64u64
+pub const SHM_ACT_SLOTS: u64 = 64u64
+pub const SHM_POLICY_WAIT_MS: u64 = 10u64
+pub const SHM_MODEL_ALIVE_TICKS: u32 = 10u32
+pub const SHM_PENDING_TICKS: u64 = 3u64
+
+@derive(Copy)
+pub struct ShmBridge {
+    pub token: u64
+    pub channel: u64
+    pub seq: u64
+    pub pending: [u64; 16]
+    pub has_pending: bool
+    pub pending_fresh: u64
+    pub last_answer_tick: u64
+    pub ever_answered: bool
+    pub last_outcome: i32
+    pub answered: u64
+    pub stale: u64
+    pub defaults: u64
+    pub closed: bool
+}
+
+pub fn bridge_new(token: u64, channel: u64) -> ShmBridge {
+    ShmBridge {
+        token: token,
+        channel: channel,
+        seq: 0u64,
+        pending: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        has_pending: false,
+        pending_fresh: 0u64,
+        last_answer_tick: 0u64,
+        ever_answered: false,
+        last_outcome: 0i32,
+        answered: 0u64,
+        stale: 0u64,
+        defaults: 0u64,
+        closed: false,
+    }
+}
+
+/// Opens the channel named by `name`; returns the bridge and an error code.
+pub fn bridge_open(name: str) -> (Option<ShmBridge>, i32) needs { Shm } {
+    if !shm_name_valid(name) {
+        return (Option.None, -3i32)
+    }
+    let token = token_from_name(name)
+    let channel = create_channel(token, SHM_OBS_SLOTS, SHM_ACT_SLOTS)
+    if channel == 0u64 {
+        return (Option.None, shm_last_error())
+    }
+    (Option.Some(bridge_new(token, channel)), 0i32)
+}
+
+pub fn bridge_alive(b: ShmBridge, tick: u32) -> bool {
+    if b.closed || !b.ever_answered {
+        return false
+    }
+    let now = tick.to_u64()
+    if now < b.last_answer_tick {
+        return false
+    }
+    now - b.last_answer_tick <= SHM_MODEL_ALIVE_TICKS.to_u64()
+}
+
+@derive(Copy)
+pub struct ModelAction {
+    pub seq: u64
+    pub forward: i64
+    pub strafe: i64
+    pub look_yaw: i64
+    pub look_pitch: i64
+    pub buttons: u64
+    pub flags: u64
+    pub action_code: u64
+    pub hotbar: i64
+    pub target_entity: u64,
+    pub target_x: i64,
+    pub target_y: i64,
+    pub target_z: i64,
+}
+
+pub fn safe_model_action() -> ModelAction {
+    ModelAction {
+        seq: 0u64,
+        forward: 0i64,
+        strafe: 0i64,
+        look_yaw: 0i64,
+        look_pitch: 0i64,
+        buttons: 0u64,
+        flags: 1u64,
+        action_code: 0u64,
+        hotbar: -1i64,
+        target_entity: 0u64,
+        target_x: 0i64,
+        target_y: 0i64,
+        target_z: 0i64,
+    }
+}
+
+pub fn decode_model_action(words: [u64; 16]) -> ModelAction {
+    ModelAction {
+        seq: words[0u64],
+        forward: std.u64.to_i64(words[2u64]),
+        strafe: std.u64.to_i64(words[3u64]),
+        look_yaw: std.u64.to_i64(words[4u64]),
+        look_pitch: std.u64.to_i64(words[5u64]),
+        buttons: words[6u64],
+        action_code: words[7u64],
+        flags: words[8u64],
+        hotbar: std.u64.to_i64(words[9u64]),
+        target_entity: words[10u64],
+        target_x: std.u64.to_i64(words[11u64]),
+        target_y: std.u64.to_i64(words[12u64]),
+        target_z: std.u64.to_i64(words[13u64]),
+    }
+}
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn is_finite_f64(v: f64) -> bool {
+    v == v && (v - v) == 0.0
+}
+
+fn wrap_yaw(raw: f64) -> f64 {
+    if !is_finite_f64(raw) {
+        return 0.0
+    }
+    if raw >= -180.0 && raw <= 180.0 {
+        return raw
+    }
+    let y = raw - std.f64.floor((raw + 180.0) / 360.0) * 360.0
+    if !is_finite_f64(y) {
+        return 0.0
+    }
+    if y > 180.0 { y - 360.0 } else if y < -180.0 { y + 360.0 } else { y }
+}
+
+/// "alive" means something; pending for a policy tick.
+/// Pulls the next action from the bridge before a model-driven tick and
+/// returns both the decoded action and the updated bridge.
+pub fn model_take_action(b: ShmBridge, policy: bool) -> (ModelAction, ShmBridge) {
+    let next = b
+    let action = safe_model_action()
+    if b.has_pending && b.pending_fresh > 0u64 {
+        action = decode_model_action(b.pending)
+        next.pending_fresh = b.pending_fresh - 1u64
+        if next.pending_fresh == 0u64 {
+            next.has_pending = false
+        }
+    }
+    if !policy || (action.flags & 1u64) != 0u64 {
+        next.has_pending = false
+        next.pending_fresh = 0u64
+        (safe_model_action(), next)
+    } else {
+        (action, next)
+    }
+}
+
+fn nearest_attack_id(r: Rig, a: ModelAction) -> u64 {
+    if a.target_entity != 0u64 && a.target_entity <= 0xFFFF_FFFFu64 {
+        if Mobs.get(r.mobs, a.target_entity.to_u32()) is .Some(_) {
+            return a.target_entity
+        }
+    }
+    let feet = Rig.feet(r)
+    let near: Vec<(f64, u32)> = []
+    for id in r.mobs.seen.keys_view() {
+        if Mobs.get(r.mobs, id) is .Some(mob) {
+            let dx = mob.x - feet.x
+            let dz = mob.z - feet.z
+            let dy = mob.y - feet.y
+            let d = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            if d <= 4.5 {
+                near.push((d, id))
+            }
+        }
+    }
+    if near.len() == 0u64 {
+        return 0u64
+    }
+    near.sort_by_key({ |pair| std.f64.to_bits(pair.0) })
+    near[0u64].1.to_u64()
+}
+
+/// Applies one model action to the rig: look, movement physics, swing and use.
+pub fn apply_model_action(mut p: Pilot, action: ModelAction) {
+    let safe = (action.flags & 1u64) != 0u64
+    let (base_yaw, base_pitch) = match p.look {
+        Option.Some((ly, lp)) => (ly.to_f64(), lp.to_f64()),
+        Option.None => (p.rig.walk.entity.yaw, p.rig.walk.entity.pitch),
+    }
+    let yaw = wrap_yaw(base_yaw)
+    let pitch = if is_finite_f64(base_pitch) { clamp_f64(base_pitch, -90.0, 90.0) } else { 0.0 }
+    let look_changed = false
+    if !safe && (action.look_yaw != 0i64 || action.look_pitch != 0i64) {
+        let next_yaw = yaw + std.i64.to_f64(clamp_i64(action.look_yaw, -180000i64, 180000i64)) / 1000.0
+        let next_pitch = pitch + std.i64.to_f64(clamp_i64(action.look_pitch, -90000i64, 90000i64)) / 1000.0
+        if is_finite_f64(next_yaw) && is_finite_f64(next_pitch) {
+            yaw = wrap_yaw(next_yaw)
+            pitch = clamp_f64(next_pitch, -90.0, 90.0)
+            look_changed = true
+        }
+    }
+    p.rig.walk.entity.yaw = yaw
+    p.rig.walk.entity.pitch = pitch
+    if look_changed {
+        p.look = Option.Some((yaw.to_f32(), pitch.to_f32()))
+    }
+    let input = physics.MoveInput.none()
+    if !safe {
+        input.forward = std.i64.to_f64(clamp_i64(action.forward, -1000i64, 1000i64)) / 1000.0
+        input.strafe = std.i64.to_f64(clamp_i64(action.strafe, -1000i64, 1000i64)) / 1000.0
+        input.jump = (action.buttons & 1u64) != 0u64
+        input.sneak = (action.buttons & 2u64) != 0u64
+        input.sprint = (action.buttons & 4u64) != 0u64
+    }
+    if body_loaded(p.rig.world, p.rig.walk) {
+        provide { physics.Terrain = SessionTerrain(p.rig.world, p.rig.cls) } {
+            physics.tick_entity(mut p.rig.walk.entity, input)
+        }
+    }
+    let e = p.rig.walk.entity
+    let move_flags = if e.on_ground { 1u8 } else { 0u8 }
+    if look_changed {
+        p.out.push(mc_proto.encode_play_position_look(e.x, e.y, e.z, yaw.to_f32(), pitch.to_f32(), move_flags))
+    } else {
+        p.out.push(mc_proto.encode_play_position(e.x, e.y, e.z, move_flags))
+    }
+    if !safe {
+        let attack = (action.buttons & 8u64) != 0u64 || action.action_code == 3u64 || action.action_code == 5u64
+        if attack {
+            let id = nearest_attack_id(p.rig, action)
+            if id != 0u64 {
+                p.out.push(mc_proto.encode_play_attack(id.to_u32()))
+            }
+            p.out.push(mc_proto.encode_play_arm_swing(mc_proto.PlayHand.MainHand))
+        }
+        let use = (action.buttons & 16u64) != 0u64 || action.action_code == 4u64 || action.action_code == 6u64
+        if use {
+            let seq = interact.Interactions.reserve_sequence(mut p.rig.hands)
+            let encoded: Result<Vec<u8>, mc_proto.PlayError> = try {
+                let packet = mc_proto.encode_play_use_item(mc_proto.PlayHand.MainHand, seq, yaw.to_f32(), pitch.to_f32())?
+                Result.Ok { value: packet }
+            } catch {
+                e => Result.Err { error: e }
+            }
+            match encoded {
+                Result.Ok { value: packet } => p.out.push(packet),
+                Result.Err { error: _ } => {},
+            }
+        }
+        if action.hotbar >= 0i64 && action.hotbar <= 8i64 {
+            let slot = action.hotbar.to_u64()
+            let changed = match p.held {
+                Option.Some(old) => old != slot,
+                Option.None => true,
+            }
+            if changed {
+                p.held = Option.Some(slot)
+                p.out.push(mc_proto.encode_play_held_item_slot(action.hotbar.to_i16()))
+            }
+        }
+    }
+    walk_track(mut p.rig.walk, mut p.rig.world)
+    ambient_tick(p.rig.world, mut p.rig.particles, mut p.rig.seen_particles)
+}
+
+/// Called from Pilot.tick: drives the rig from the model when policy owns it.
+pub fn shm_model_step(mut p: Pilot) {
+    if p.mode != PilotMode.Policy {
+        return
+    }
+    if p.shm is .Some(b) {
+        let (action, next) = model_take_action(b, true)
+        p.shm = Option.Some(next)
+        apply_model_action(mut p, action)
+    }
+}
+
+/// Protocol 775 (26.1) entity type id for `player`.
+const ENTITY_KIND_PLAYER: u32 = 155u32
+
+fn is_hostile_entity(kind: u32) -> bool {
+    kind == 14u32 || kind == 16u32 || kind == 17u32 || kind == 22u32 || kind == 31u32 || kind == 32u32
+        || kind == 38u32 || kind == 40u32 || kind == 41u32 || kind == 42u32 || kind == 43u32 || kind == 46u32
+        || kind == 57u32 || kind == 59u32 || kind == 63u32 || kind == 64u32 || kind == 67u32 || kind == 68u32
+        || kind == 80u32 || kind == 99u32 || kind == 101u32 || kind == 102u32 || kind == 103u32 || kind == 109u32
+        || kind == 112u32 || kind == 114u32 || kind == 115u32 || kind == 117u32 || kind == 124u32 || kind == 128u32
+        || kind == 138u32 || kind == 140u32 || kind == 142u32 || kind == 144u32 || kind == 145u32 || kind == 146u32
+        || kind == 149u32 || kind == 150u32 || kind == 153u32 || kind == 154u32
+}
+
+/// Real observation of the rig in the shared ABI layout.
+pub fn observation_of_rig(r: Rig, food_milli: i64, goal: Option<str>, _seq: u64) -> shm.ObservationSnapshot {
+    let e = r.walk.entity
+    let own = 0u64
+    if e.on_ground { own = own | OWN_ON_GROUND }
+    if e.in_water { own = own | OWN_IN_WATER }
+    if e.in_lava { own = own | OWN_IN_LAVA }
+    if e.sneaking { own = own | OWN_SNEAKING }
+    if e.sprinting { own = own | OWN_SPRINTING }
+    let health_milli = match r.health {
+        Option.Some(h) => clamp_f64(h.to_f64() * 1000.0, 0.0, 20000.0).to_i64(),
+        Option.None => 0i64,
+    }
+    if r.health is .Some(h) && h <= 0.0f32 {
+        own = own | OWN_DEAD
+    }
+    let dimension = match r.world.dimension {
+        world.Dimension.Overworld => 0u64,
+        world.Dimension.Nether => 1u64,
+        world.Dimension.End => 2u64,
+        world.Dimension.Custom { .. } => 3u64,
+    }
+    let entities = [shm.EntitySnapshot.empty(); 8]
+    let ent_count = 0u64
+    for id in r.mobs.seen.keys_view() {
+        if Mobs.get(r.mobs, id) is .Some(mob) {
+            let dx = mob.x - e.x
+            let dy = mob.y - e.y
+            let dz = mob.z - e.z
+            let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            if !(dist >= 0.0) {
+                continue
+            }
+            let dist_milli = (dist * 1000.0).to_i64()
+            if ent_count < 8u64 || dist_milli < entities[7u64].distance_milli {
+                let at = if ent_count < 8u64 { ent_count } else { 7u64 }
+                while at > 0u64 && dist_milli < entities[at - 1u64].distance_milli {
+                    entities[at] = entities[at - 1u64]
+                    at = at - 1u64
+                }
+                let ef = ENTITY_VISIBLE
+                if is_hostile_entity(mob.kind) {
+                    ef = ef | ENTITY_HOSTILE
+                }
+                if mob.kind == ENTITY_KIND_PLAYER {
+                    ef = ef | ENTITY_PLAYER
+                }
+                entities[at] = shm.EntitySnapshot {
+                    id: id.to_u64(),
+                    kind: mob.kind.to_i64(),
+                    flags: ef,
+                    pos_x: (mob.x * 1000.0).to_i64(),
+                    pos_y: (mob.y * 1000.0).to_i64(),
+                    pos_z: (mob.z * 1000.0).to_i64(),
+                    distance_milli: dist_milli,
+                    health_milli: 0i64,
+                }
+                if ent_count < 8u64 { ent_count = ent_count + 1u64 }
+            }
+        }
+    }
+    let clusters = [shm.ClusterSnapshot.empty(); 8]
+    let cl_count = 0u64
+    let total = particles.Clusterer.cluster_count(r.clusters)
+    let ci = 0u64
+    while ci < total {
+        if particles.Clusterer.cluster_at(r.clusters, ci) is .Some(c) {
+            let score_milli = clamp_f64(c.score.to_f64() * 1000.0, 0.0, 1000000.0).to_i64()
+            if cl_count < 8u64 || score_milli > clusters[7u64].score_milli {
+                let at = if cl_count < 8u64 { cl_count } else { 7u64 }
+                while at > 0u64 && score_milli > clusters[at - 1u64].score_milli {
+                    clusters[at] = clusters[at - 1u64]
+                    at = at - 1u64
+                }
+                clusters[at] = shm.ClusterSnapshot {
+                    center_x: (c.centroid_x.to_f64() * 1000.0).to_i64(),
+                    center_y: (c.centroid_y.to_f64() * 1000.0).to_i64(),
+                    center_z: (c.centroid_z.to_f64() * 1000.0).to_i64(),
+                    weight: c.count.to_u64(),
+                    kind: c.kind.to_u64(),
+                    score_milli: score_milli,
+                }
+                if cl_count < 8u64 { cl_count = cl_count + 1u64 }
+            }
+        }
+        ci = ci + 1u64
+    }
+    let goal_hash = match goal {
+        Option.Some(text) => goal_hash_of(text),
+        Option.None => 0u64,
+    }
+    let goal_embedding = match goal {
+        Option.Some(text) => goal_embedding_of(text),
+        Option.None => [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64],
+    }
+    shm.ObservationSnapshot {
+        pos_x: (e.x * 1000.0).to_i64(),
+        pos_y: (e.y * 1000.0).to_i64(),
+        pos_z: (e.z * 1000.0).to_i64(),
+        yaw_milli: (e.yaw * 1000.0).to_i64(),
+        pitch_milli: (e.pitch * 1000.0).to_i64(),
+        vel_x: (e.vx * 1000.0).to_i64(),
+        vel_y: (e.vy * 1000.0).to_i64(),
+        vel_z: (e.vz * 1000.0).to_i64(),
+        health_milli: health_milli,
+        hunger_milli: food_milli,
+        own_flags: own,
+        dimension: dimension,
+        entity_count: ent_count,
+        cluster_count: cl_count,
+        goal_dims: 16u64,
+        goal_hash: goal_hash,
+        goal_embedding: goal_embedding,
+        entities: entities,
+        clusters: clusters,
+    }
+}
+
+/// Publish one real observation and pull the model's reply for the next tick.
+pub fn shm_after_tick(mut p: Pilot) needs { Shm, std.sys.Clock } {
+    if p.over is .Some(_) || !p.rig.walk.initialized {
+        return
+    }
+    if p.shm is .Some(b0) {
+        let b = b0
+        if b.closed {
+            return
+        }
+        b.seq = b.seq + 1u64
+        let food_milli = match p.food {
+            Option.Some(f) => std.u32.to_i64(f) * 1000i64,
+            Option.None => 0i64,
+        }
+        let goal: Option<str> = match p.goal {
+            Option.Some(g) => Option.Some(g.0.clone()),
+            Option.None => Option.None,
+        }
+        let snap = observation_of_rig(p.rig, food_milli, goal, b.seq)
+        let wait = if p.mode == PilotMode.Policy { SHM_POLICY_WAIT_MS } else { 0u64 }
+        let tick = drive_tick(b.channel, b.seq, wait, snap, true)
+        b.last_outcome = tick.outcome
+        if tick.outcome == TICK_ANSWERED {
+            b.pending = tick.action_words
+            b.has_pending = true
+            b.pending_fresh = SHM_PENDING_TICKS
+            b.last_answer_tick = p.rig.tick.to_u64()
+            b.ever_answered = true
+            b.answered = b.answered + 1u64
+        } else {
+            b.has_pending = false
+            b.pending_fresh = 0u64
+            if tick.outcome == TICK_SAFE_DEFAULT {
+                b.stale = b.stale + 1u64
+            }
+            b.defaults = b.defaults + 1u64
+        }
+        p.shm = Option.Some(b)
+    }
+}
+
+/// Attaches the named channel, if any, to a pilot. Returns 0 or an error code
+/// (-3 for an invalid name, otherwise the SHM error).
+pub fn attach_bridge(mut p: Pilot, name: Option<str>) -> i32 needs { Shm, std.sys.Clock } {
+    if name is .Some(n) {
+        let (opened, code) = bridge_open(n)
+        if opened is .Some(b) {
+            p.shm = Option.Some(b)
+            0i32
+        } else {
+            if code == 0i32 { -3i32 } else { code }
+        }
+    } else {
+        0i32
+    }
+}
+
+/// Publishes a final OWN_DEAD observation and releases the channel.
+pub fn shm_close(mut p: Pilot) needs { Shm, std.sys.Clock } {
+    if p.shm is .Some(b) {
+        if !b.closed {
+            let _ = publish_final_observation(b.channel, b.seq + 1u64, 0u64)
+            b.closed = true
+            let _ = destroy_channel(b.channel)
+        }
+        p.shm = Option.None
+    }
+}

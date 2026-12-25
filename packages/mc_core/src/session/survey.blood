@@ -1,0 +1,513 @@
+namespace mc_core
+
+// Questions about the surroundings: where a body can stand, what a line of
+// sight reaches, where the nearest tree is and which mobs are around.
+
+/// Sight through the session's chunks. Whatever stops a body stops the ray;
+/// flowers, grass and water do not. An unloaded cell stops it.
+pub layer SessionSight(world: WorldSession, cls: BlockClass): interact.World {
+    fn block_at(pos: interact.BlockPos) -> interact.BlockKind {
+        if block_solid(world, cls, pos.x, pos.y, pos.z) { interact.BlockKind.Stone } else { interact.BlockKind.Air }
+    }
+}
+
+/// The raw state at a block position, or None when it is not loaded.
+fn state_at(world: WorldSession, p: interact.BlockPos) -> Option<u32> {
+    WorldSession.block_at(world, std.i32.to_i64(p.x), std.i32.to_i64(p.y), std.i32.to_i64(p.z))
+}
+
+/// Whether a player can stand with its feet in this cell: room for the body,
+/// solid ground and no fluid.
+fn standable(world: WorldSession, cls: BlockClass, p: interact.BlockPos) -> bool {
+    if block_solid(world, cls, p.x, p.y, p.z) || block_solid(world, cls, p.x, p.y + 1i32, p.z)
+        || !block_solid(world, cls, p.x, p.y - 1i32, p.z) {
+        return false
+    }
+    match state_at(world, p) {
+        Option.Some(raw) => {
+            let kind = BlockClass.state_of(cls, raw)
+            kind != physics.BLOCK_WATER && kind != physics.BLOCK_LAVA
+        },
+        Option.None => false,
+    }
+}
+
+/// The six faces, in wire order.
+fn all_faces() -> [interact.Face; 6] {
+    [interact.Face.Down, interact.Face.Up, interact.Face.North, interact.Face.South, interact.Face.West, interact.Face.East]
+}
+
+/// The centre of one face of a block.
+fn face_centre(p: interact.BlockPos, face: interact.Face) -> interact.Vec3 {
+    let centre = interact.Vec3.new(std.i32.to_f64(p.x) + 0.5, std.i32.to_f64(p.y) + 0.5, std.i32.to_f64(p.z) + 0.5)
+    centre.add(face.normal().scale(0.5))
+}
+
+/// Looks at the centre of one face from `eye` and returns the hit when nothing
+/// is in the way and the block is within survival reach.
+fn aim_at_face(world: WorldSession, cls: BlockClass, eye: interact.Vec3, p: interact.BlockPos, face: interact.Face) -> Option<interact.RayHit> {
+    let line = face_centre(p, face).sub(eye)
+    let length = std.f64.sqrt(line.x * line.x + line.y * line.y + line.z * line.z)
+    if length > interact.REACH_SURVIVAL || length == 0.0 {
+        return Option.None
+    }
+    // The ray runs a little past the face, into the block it is meant to hit.
+    let hit = provide { interact.World = SessionSight(world, cls) } {
+        interact.raycast(eye, eye.add(line.scale(1.0 + 0.01 / length)))
+    }
+    if hit is .Some(found) {
+        if found.pos == p && found.face == face {
+            return Option.Some(found)
+        }
+    }
+    Option.None
+}
+
+/// The nearest visible face of a block, or None when none is in reach and in
+/// sight.
+fn aim_at(world: WorldSession, cls: BlockClass, eye: interact.Vec3, p: interact.BlockPos) -> Option<interact.RayHit> {
+    let best: Option<interact.RayHit> = Option.None
+    let best_d = 1.0e30
+    for face in all_faces() {
+        if aim_at_face(world, cls, eye, p, face) is .Some(hit) {
+            let d = hit.point.sub(eye)
+            let length = d.x * d.x + d.y * d.y + d.z * d.z
+            if length < best_d {
+                best = Option.Some(hit)
+                best_d = length
+            }
+        }
+    }
+    best
+}
+
+/// Yaw and pitch, in degrees, that look from `eye` at a point.
+fn look_angles(eye: interact.Vec3, at: interact.Vec3) -> (f32, f32) {
+    let d = at.sub(eye)
+    let flat = std.f64.sqrt(d.x * d.x + d.z * d.z)
+    let yaw = if flat == 0.0 { 0.0 } else { std.f64.atan2(0.0 - d.x, d.z) * RAD_TO_DEG }
+    let pitch = 0.0 - std.f64.atan2(d.y, flat) * RAD_TO_DEG
+    (yaw.to_f32(), pitch.to_f32())
+}
+
+// ── trees ───────────────────────────────────────────────────────────────────
+
+/// The logs above the base a player standing in the trunk's place still
+/// reaches, the base included.
+pub const TRUNK_REACH: i32 = 6i32
+/// The shortest trunk worth walking to.
+const TRUNK_MIN: i32 = 3i32
+/// How far, in chunks, a search goes before it gives up: a little further than
+/// the default view.
+const SEARCH_RINGS: i64 = 10i64
+
+/// A trunk: the lowest log, how many logs stand on it (capped at the reach) and
+/// what wood it is.
+@derive(Copy)
+pub struct Tree {
+    pub base: interact.BlockPos
+    pub height: i32
+    pub wood: Wood
+}
+
+/// Cells one search may walk over before it settles for no tree. The view of a
+/// server with the default distance holds some 55,000 of them.
+const FLOOD_CELLS: u64 = 65_536u64
+
+/// Chunk columns one step looks through for trunks.
+const SCAN_COLUMNS: i32 = 2i32
+
+/// The search for the nearest trunk the player can walk to. Each step looks
+/// through the next chunk columns for trunks and spreads a little further over the
+/// ground from where the player stands; the first trunk whose foot that spread
+/// reaches is the answer. A trunk across a river is never tried and given up,
+/// because the spread never gets there.
+pub struct TreeSearch {
+    woods: Vec<Wood>
+    /// The state range covering every wood in `woods`.
+    lo: u32
+    hi: u32
+    x: i64
+    z: i64
+    ring: i64
+    /// Which chunk of the current ring comes next.
+    index: i64
+    /// Every trunk seen, once for each cell beside it a player can stand in.
+    stands: Vec<Stand>
+    flood: path.Search
+    /// The stand with the cheapest way to it so far.
+    best: Option<Stand>
+    best_cost: u64
+}
+
+/// A cell beside a trunk.
+@derive(Copy)
+pub struct Stand {
+    pub tree: Tree
+    pub cell: interact.BlockPos
+}
+
+@derive(Copy)
+pub enum SearchStep {
+    Working
+    Found(Stand)
+    Nothing
+}
+
+fn path_pos(p: interact.BlockPos) -> path.Pos {
+    path.Pos.new(p.x, p.y, p.z)
+}
+
+pub fn TreeSearch.new(move woods: Vec<Wood>, from: interact.BlockPos) -> TreeSearch {
+    let lo = 0xffffffffu32
+    let hi = 0u32
+    for wood in woods {
+        if wood.states.min < lo { lo = wood.states.min }
+        if wood.states.max > hi { hi = wood.states.max }
+    }
+    let options = walk_options()
+    options.greed = 0u32
+    TreeSearch {
+        woods: woods, lo: lo, hi: hi, x: std.i32.to_i64(from.x), z: std.i32.to_i64(from.z),
+        ring: 0i64, index: 0i64, stands: Vec.new<Stand>(),
+        // No goal: a cell under the world is never walked into.
+        flood: path.Search.new(path_pos(from), path.Pos.new(from.x, -2000i32, from.z), options),
+        best: Option.None, best_cost: 0u64,
+    }
+}
+
+/// The chunk offset of the n-th position on a square ring.
+fn ring_offset(ring: i64, n: i64) -> (i64, i64) {
+    if ring == 0i64 {
+        return (0i64, 0i64)
+    }
+    let side = ring * 2i64
+    let along = n % side
+    match n / side {
+        0i64 => (along - ring, 0i64 - ring),
+        1i64 => (ring, along - ring),
+        2i64 => (ring - along, ring),
+        _ => (0i64 - ring, ring - along),
+    }
+}
+
+fn wood_of(woods: Vec<Wood>, state: u32) -> Option<Wood> {
+    for wood in woods {
+        if wood.states.holds(state) {
+            return Option.Some(wood)
+        }
+    }
+    Option.None
+}
+
+/// The tree whose lowest log is at `base`, or None when what is there is not
+/// the foot of a trunk: a branch, a stump too short, or a log hanging in the air.
+fn tree_at(world: WorldSession, cls: BlockClass, woods: Vec<Wood>, base: interact.BlockPos) -> Option<Tree> {
+    let raw = state_at(world, base)?
+    let wood = wood_of(woods, raw)?
+    let below = state_at(world, base.offset(interact.Face.Down))?
+    if wood.states.holds(below) || !physics.has_collision(BlockClass.state_of(cls, below)) {
+        return Option.None
+    }
+    let height = 1i32
+    while height < TRUNK_REACH {
+        let above = state_at(world, interact.BlockPos.new(base.x, base.y + height, base.z)) ?? 0u32
+        if !wood.states.holds(above) {
+            break
+        }
+        height = height + 1i32
+    }
+    if height < TRUNK_MIN { Option.None } else { Option.Some(Tree { base: base, height: height, wood: wood }) }
+}
+
+/// Notes the trunks of the next chunk column. False once the last ring is done.
+fn scan_column(mut s: TreeSearch, world: WorldSession, cls: BlockClass, skip: Vec<interact.BlockPos>) -> bool {
+    if s.ring > SEARCH_RINGS {
+        return false
+    }
+    let (ox, oz) = ring_offset(s.ring, s.index)
+    let cx = (s.x >> 4i64) + ox
+    let cz = (s.z >> 4i64) + oz
+    for section in 0u64..WorldSession.section_count(world) {
+        for (x, y, z) in WorldSession.find_states(world, cx, cz, section, s.lo, s.hi) {
+            let base = interact.BlockPos.new(x.to_i32(), y.to_i32(), z.to_i32())
+            if !skip.contains(base) {
+                if tree_at(world, cls, s.woods, base) is .Some(tree) {
+                    for cell in stand_cells(world, cls, tree) {
+                        s.stands.push(Stand { tree: tree, cell: cell })
+                    }
+                }
+            }
+        }
+    }
+    s.index = s.index + 1i64
+    if s.index >= (if s.ring == 0i64 { 1i64 } else { s.ring * 8i64 }) {
+        s.ring = s.ring + 1i64
+        s.index = 0i64
+    }
+    true
+}
+
+/// One tick of the search. Trees whose base is in `skip` are passed over: they
+/// were tried already.
+pub fn TreeSearch.step(mut s: TreeSearch, world: WorldSession, cls: BlockClass, skip: Vec<interact.BlockPos>) -> SearchStep {
+    let scanning = true
+    for _ in 0i32..SCAN_COLUMNS {
+        scanning = scanning && scan_column(mut s, world, cls, skip)
+    }
+    // Even spreading reaches the nearest foot first, so it stops there.
+    let spreading = s.best is .None && path.Search.expanded(s.flood) < FLOOD_CELLS
+    if spreading {
+        let outcome = provide { path.World = SessionPathWorld(world, cls) } {
+            path.Search.run(mut s.flood, WALK_SEARCH_BUDGET)
+        }
+        spreading = outcome is .Working { .. }
+    }
+    let best = s.best
+    let best_cost = s.best_cost
+    for stand in s.stands {
+        if path.Search.cost_to(s.flood, path_pos(stand.cell)) is .Some(cost) {
+            if best is .None || cost < best_cost {
+                best = Option.Some(stand)
+                best_cost = cost
+            }
+        }
+    }
+    s.best = best
+    s.best_cost = best_cost
+    // A trunk not looked at yet stands outside the finished rings, and walking
+    // there costs at least as much as the flat distance does.
+    let beyond = if s.ring > 1i64 { (s.ring - 1i64).to_u64() * 16u64 * walk_options().walk_cost.to_u64() } else { 0u64 }
+    if best is .Some(stand) && (!scanning || best_cost <= beyond) {
+        SearchStep.Found(stand)
+    } else if scanning || spreading {
+        SearchStep.Working
+    } else {
+        SearchStep.Nothing
+    }
+}
+
+/// The cells next to a trunk a player can stand in.
+fn stand_cells(world: WorldSession, cls: BlockClass, tree: Tree) -> Vec<interact.BlockPos> {
+    let out: Vec<interact.BlockPos> = []
+    for face in all_faces() {
+        if face != interact.Face.Up && face != interact.Face.Down {
+            let side = tree.base.offset(face)
+            for dy in [0i32, 1i32, -1i32] {
+                let cell = interact.BlockPos.new(side.x, side.y + dy, side.z)
+                if standable(world, cls, cell) {
+                    out.push(cell)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn cell_distance(p: interact.BlockPos, from: interact.Vec3) -> f64 {
+    let dx = std.i32.to_f64(p.x) + 0.5 - from.x
+    let dy = std.i32.to_f64(p.y) - from.y
+    let dz = std.i32.to_f64(p.z) + 0.5 - from.z
+    dx * dx + dy * dy + dz * dz
+}
+
+fn sort_by_distance(mut cells: Vec<interact.BlockPos>, from: interact.Vec3) {
+    let i = 1u64
+    while i < cells.len() {
+        let cell = cells[i]
+        let j = i
+        while j > 0u64 && cell_distance(cells[j - 1u64], from) > cell_distance(cell, from) {
+            cells[j] = cells[j - 1u64]
+            j = j - 1u64
+        }
+        cells[j] = cell
+        i = i + 1u64
+    }
+}
+
+/// The cells around a player where a block can be put on the ground: empty, on
+/// solid ground, with room above for a lid, clear of the player's own body, and
+/// not beside a block in `apart` (a chest next to a chest becomes one double
+/// chest). The ground is never one of `clickable`: a click on those opens them
+/// instead of putting something on top. Each is one the player can click from where it stands.
+fn place_cells(world: WorldSession, cls: BlockClass, feet: interact.Vec3, apart: StateRange, clickable: Vec<StateRange>) -> Vec<interact.BlockPos> {
+    let out: Vec<interact.BlockPos> = []
+    let eye = interact.Vec3.new(feet.x, feet.y + interact.EYE_HEIGHT, feet.z)
+    let own = feet.floor()
+    for dy in [0i32, -1i32, 1i32] {
+        for dx in -2i32..3i32 {
+            for dz in -2i32..3i32 {
+                let cell = interact.BlockPos.new(own.x + dx, own.y + dy, own.z + dz)
+                if cell_free(world, cls, cell, feet) && !beside(world, cell, apart)
+                    && !one_of(clickable, state_at(world, cell.offset(interact.Face.Down)) ?? 0u32)
+                    && aim_at_face(world, cls, eye, cell.offset(interact.Face.Down), interact.Face.Up).is_some() {
+                    out.push(cell)
+                }
+            }
+        }
+    }
+    sort_by_distance(mut out, feet)
+    out
+}
+
+/// The nearest cell, up to six blocks off, that the player could stand in and
+/// put a block down from. A walk ends a little beside the middle of its cell,
+/// where the far edge of the reach is lost, so one place alone is not enough.
+fn roomier_cell(world: WorldSession, cls: BlockClass, feet: interact.Vec3, apart: StateRange, clickable: Vec<StateRange>) -> Option<interact.BlockPos> {
+    let own = feet.floor()
+    let near: Vec<interact.BlockPos> = []
+    for dx in -6i32..7i32 {
+        for dz in -6i32..7i32 {
+            for dy in -2i32..3i32 {
+                let cell = interact.BlockPos.new(own.x + dx, own.y + dy, own.z + dz)
+                if cell != own && standable(world, cls, cell) {
+                    near.push(cell)
+                }
+            }
+        }
+    }
+    sort_by_distance(mut near, feet)
+    for cell in near {
+        let there = interact.Vec3.new(std.i32.to_f64(cell.x) + 0.5, std.i32.to_f64(cell.y), std.i32.to_f64(cell.z) + 0.5)
+        if place_cells(world, cls, there, apart, clickable).len() > 1u64 {
+            return Option.Some(cell)
+        }
+    }
+    Option.None
+}
+
+fn one_of(ranges: Vec<StateRange>, state: u32) -> bool {
+    for range in ranges {
+        if range.holds(state) {
+            return true
+        }
+    }
+    false
+}
+
+fn cell_free(world: WorldSession, cls: BlockClass, cell: interact.BlockPos, feet: interact.Vec3) -> bool {
+    // Half the player's width, plus a margin for the server's own rounding.
+    let half = physics.PLAYER_WIDTH / 2.0 + 0.05
+    let x = std.i32.to_f64(cell.x)
+    let z = std.i32.to_f64(cell.z)
+    let touches = feet.x + half > x && feet.x - half < x + 1.0 && feet.z + half > z && feet.z - half < z + 1.0
+    !touches && state_at(world, cell) == Option.Some(0u32) && standable(world, cls, cell)
+}
+
+fn beside(world: WorldSession, cell: interact.BlockPos, states: StateRange) -> bool {
+    for face in all_faces() {
+        if state_at(world, cell.offset(face)) is .Some(raw) {
+            if states.holds(raw) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ── mobs ────────────────────────────────────────────────────────────────────
+
+/// Cap on tracked entities: far more than a view holds, and a bound on what a
+/// server can make the session keep.
+const MAX_MOBS: u64 = 4096u64
+
+/// One entity the server placed in view.
+@derive(Copy)
+pub struct Mob {
+    pub kind: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub struct Mobs {
+    seen: Map<u32, Mob>
+}
+
+pub fn Mobs.new() -> Mobs {
+    Mobs { seen: Map.new<u32, Mob>() }
+}
+
+pub fn Mobs.get(m: Mobs, id: u32) -> Option<Mob> {
+    m.seen.lookup(id)
+}
+
+pub fn Mobs.count(m: Mobs) -> u64 {
+    m.seen.len()
+}
+
+/// Follows spawns, moves and removals.
+pub fn Mobs.apply(mut m: Mobs, event: mc_proto.PlayEvent) {
+    match event {
+        mc_proto.PlayEvent.SpawnEntity { entity_id, entity_type, x, y, z } => {
+            if m.seen.len() < MAX_MOBS || m.seen.contains(entity_id) {
+                m.seen.insert(entity_id, Mob { kind: entity_type, x: x, y: y, z: z })
+            }
+        },
+        mc_proto.PlayEvent.EntityMoved { entity_id, dx, dy, dz } => {
+            if m.seen.lookup(entity_id) is .Some(mob) {
+                m.seen.insert(entity_id, Mob { kind: mob.kind, x: mob.x + dx, y: mob.y + dy, z: mob.z + dz })
+            }
+        },
+        mc_proto.PlayEvent.EntityPlaced { entity_id, x, y, z, relative } => {
+            if m.seen.lookup(entity_id) is .Some(mob) {
+                m.seen.insert(entity_id, Mob {
+                    kind: mob.kind,
+                    x: if (relative & 1u32) != 0u32 { mob.x + x } else { x },
+                    y: if (relative & 2u32) != 0u32 { mob.y + y } else { y },
+                    z: if (relative & 4u32) != 0u32 { mob.z + z } else { z },
+                })
+            }
+        },
+        mc_proto.PlayEvent.EntityDestroy { entity_ids } => {
+            for id in entity_ids {
+                let _ = m.seen.remove(id)
+            }
+        },
+        mc_proto.PlayEvent.Login { .. } => m.seen.clear(),
+        mc_proto.PlayEvent.Respawn { .. } => m.seen.clear(),
+        _ => (),
+    }
+}
+
+/// The nearest entity `want` accepts within `radius` of a point, `skip` left out.
+fn Mobs.nearest(m: Mobs, from: interact.Vec3, radius: f64, skip: Vec<u32>, want: |u32| -> bool) -> Option<u32> {
+    let best: Option<u32> = Option.None
+    let best_d = radius * radius
+    for id in m.seen.keys_view() {
+        if m.seen.lookup(id) is .Some(mob) {
+            let dx = mob.x - from.x
+            let dy = mob.y - from.y
+            let dz = mob.z - from.z
+            let d = dx * dx + dy * dy + dz * dz
+            if d < best_d && want(mob.kind) && !skip.contains(id) {
+                best = Option.Some(id)
+                best_d = d
+            }
+        }
+    }
+    best
+}
+
+/// Whether an entity type is an animal, by the generated class table.
+fn is_animal(kind: u32) -> bool {
+    let i = std.u32.to_u64(kind)
+    kind < mc_proto.ENTITY_TYPE_COUNT && mc_proto.ENTITY_BODIES[i].class == mc_proto.ENTITY_CLASS_ANIMAL && attackable(kind)
+}
+
+/// The distance from an eye to the nearest point of a mob's bounding box, which
+/// is what the server measures an attack's range with.
+fn mob_distance(eye: interact.Vec3, mob: Mob) -> f64 {
+    let i = std.u32.to_u64(mob.kind)
+    let (half, height) = if mob.kind < mc_proto.ENTITY_TYPE_COUNT {
+        (mc_proto.ENTITY_BODIES[i].width / 2.0, mc_proto.ENTITY_BODIES[i].height)
+    } else {
+        (0.0f64, 0.0f64)
+    }
+    let dx = std.f64.abs(eye.x - mob.x) - half
+    let dz = std.f64.abs(eye.z - mob.z) - half
+    let dy = if eye.y < mob.y { mob.y - eye.y } else if eye.y > mob.y + height { eye.y - mob.y - height } else { 0.0 }
+    let fx = if dx > 0.0 { dx } else { 0.0 }
+    let fz = if dz > 0.0 { dz } else { 0.0 }
+    std.f64.sqrt(fx * fx + dy * dy + fz * fz)
+}

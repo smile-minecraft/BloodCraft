@@ -21,7 +21,7 @@
  * ===========================================================================
  *
  *   magic          'M' 'C' 'B' '2' - identifies the channel layout family. The
- *                  Phase 0 word-only skeleton used 'M' 'C' 'B' 'C' and is
+ *                  Legacy v1 word-only format used 'M' 'C' 'B' 'C' and is
  *                  refused with MCBOT_SHM_BAD_MAGIC, never reinterpreted.
  *   abi_version    MCBOT_SHM_ABI_VERSION, the revision of this layout.
  *   header_bytes   MCBOT_SHM_HEADER_BYTES, the offset of the obs payload.
@@ -216,6 +216,10 @@
  *   - one producer and one consumer per direction; every field is one aligned
  *     64-bit word, so no field is ever torn, and a slot is never read before
  *     the counter that publishes it is visible;
+ *   - thread-safe process handle table: distinct channels operate on independent
+ *     per-slot locks without cross-channel contention, destroy() waits for any
+ *     in-flight wait() before unmapping, and mcbot_shm_last_error() is
+ *     thread-local;
  *   - zero-copy: both processes read and write the same mapped bytes;
  *   - bounded waiting: every wait takes a millisecond timeout and returns 0
  *     when it expires, so no caller has to busy-loop without a limit;
@@ -272,7 +276,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Identifies this channel layout family: 'M' 'C' 'B' '2'. The Phase 0
+/* Identifies this channel layout family: 'M' 'C' 'B' '2'. The legacy v1
  * word-only skeleton used 'M' 'C' 'B' 'C' and is refused with BAD_MAGIC. */
 #define MCBOT_SHM_MAGIC 0x4D434232u
 
@@ -769,7 +773,7 @@ int32_t mcbot_shm_destroy(int64_t channel);
 /* Unlinks a segment by token, for cleanup when no handle is held. */
 int32_t mcbot_shm_unlink(uint64_t token);
 
-/* The code of the last create/open failure in this process. */
+/* The code of the last failure on the calling thread. */
 int32_t mcbot_shm_last_error(void);
 
 /* ---- producer side -------------------------------------------------------- */

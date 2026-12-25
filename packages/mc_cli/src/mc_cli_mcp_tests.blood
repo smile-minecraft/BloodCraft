@@ -1,0 +1,132 @@
+namespace mc_cli
+
+/// A fleet and the way its flights go. Nobody flies them, so a bot in it has a
+/// session that never reads its mail.
+fn idle_fleet() -> (std.sync.Shared<std.sync.Mutex<Fleet>>, std.sync.Channel<Flight>) {
+    (
+        std.sync.Shared.new_mutex(Fleet { roster: Roster.of(2u64), berths: std.Vec.new_linear<Berth>() }),
+        std.sync.Channel.new<Flight>(0u64),
+    )
+}
+
+fn alice(host: str) -> mc_mcp.SpawnSpec {
+    mc_mcp.SpawnSpec { host: host.clone(), port: 25565u16, username: "Alice", auth: mc_mcp.AuthMode.Offline, shm: Option.None }
+}
+
+/// The code a question about a bot fails with, or "" when it is answered.
+fn ask_code(fleet: std.sync.Shared<std.sync.Mutex<Fleet>>, id: u64, wait_ns: u64) -> str {
+    try {
+        let _ = told(fleet, id, mc_core.PilotAsk.Observe, wait_ns)?
+        ""
+    } catch {
+        mc_mcp.BackendFailure { code, .. } => code.clone()
+    }
+}
+
+fn launch_code(fleet: std.sync.Shared<std.sync.Mutex<Fleet>>, flights: std.sync.Channel<Flight>, spec: mc_mcp.SpawnSpec) -> str {
+    let way = std.sync.Channel.sink(flights)
+    let code: str = try {
+        let _ = launch(fleet, way, spec)?
+        ""
+    } catch {
+        mc_mcp.BackendFailure { code, .. } => code.clone()
+    }
+    std.sync.Sink.release(move way)
+    code
+}
+
+test "a bot that does not answer costs its caller the wait and nothing more" {
+    let (fleet, flights) = idle_fleet()
+    let keep = std.sync.Channel.sink(flights)
+    assert launch_code(fleet, flights, alice("127.0.0.1")) == ""
+    for _ in 0u64..mc_core.MAILBOX_LETTERS {
+        assert ask_code(fleet, 1u64, 1_000_000u64) == "bot_unresponsive"
+    }
+    // The mailbox is full now, so the next caller does not even wait.
+    assert ask_code(fleet, 1u64, 3_600_000_000_000u64) == "bot_unresponsive"
+    assert ask_code(fleet, 2u64, 1_000_000u64) == "unknown_bot"
+    release_flights(move flights)
+    std.sync.Sink.release(move keep)
+    release_fleet(move fleet)
+}
+
+test "a bot that is over says why" {
+    let (fleet, flights) = idle_fleet()
+    let keep = std.sync.Channel.sink(flights)
+    assert launch_code(fleet, flights, alice("127.0.0.1")) == ""
+    std.sync.Shared.with_mutex(fleet) { mut f => {
+        Roster.finish(mut f.roster, SessionReport { id: 1u64, status: BOT_ENDED.clone(), reason: "disconnected" })
+    } }
+    // The mailbox closes with the session, whoever still knows it.
+    release_flights(move flights)
+    assert ask_code(fleet, 1u64, 3_600_000_000_000u64) == "bot_ended"
+    assert end_reason(fleet, 1u64) == .Some("disconnected")
+    std.sync.Sink.release(move keep)
+    release_fleet(move fleet)
+}
+
+test "a name joins one server once and the cap holds" {
+    let (fleet, flights) = idle_fleet()
+    let keep = std.sync.Channel.sink(flights)
+    assert launch_code(fleet, flights, alice("127.0.0.1")) == ""
+    assert launch_code(fleet, flights, alice("127.0.0.1")) == "username_in_use"
+    assert launch_code(fleet, flights, mc_mcp.SpawnSpec { username: "aLICE", ..alice("127.0.0.1") }) == "username_in_use"
+    // The same name on another server is another player.
+    assert launch_code(fleet, flights, alice("127.0.0.2")) == ""
+    assert launch_code(fleet, flights, alice("127.0.0.3")) == "bot_limit_reached"
+    release_flights(move flights)
+    std.sync.Sink.release(move keep)
+    release_fleet(move fleet)
+}
+
+test "a user name is what an account name is made of" {
+    for good in ["a", "Alice_01", "ABCDEFGHIJKLMNOP"] {
+        assert valid_mcp_user(good)
+    }
+    for bad in ["", "ABCDEFGHIJKLMNOPQ", "a b", "a-b", "é", "a\n"] {
+        assert !valid_mcp_user(bad)
+    }
+}
+
+/// A scene of air with a floor of state 1 one block below the eye, a cave air
+/// cell in it and a strip the server has not sent.
+fn small_scene() -> mc_core.Scene {
+    let states: std.Vec<u16> = []
+    for y in 0i32..5i32 {
+        for z in 0i32..9i32 {
+            for _ in 0i32..9i32 {
+                states.push(if z == 8i32 { mc_core.SCENE_UNKNOWN } else if y == 0i32 { 1u16 } else { 7u16 })
+            }
+        }
+    }
+    mc_core.Scene {
+        min: interact.BlockPos.new(-4i32, 60i32, -4i32), size_x: 9i32, size_y: 5i32, size_z: 9i32,
+        states: states, unloaded: 45u64, eye: interact.Vec3.new(0.5f64, 62.5f64, 0.5f64),
+        yaw: .None, pitch: .None,
+        bodies: [mc_core.SceneBody { id: 9u32, kind: 5u32, x: 0.5f64, y: 61.0f64, z: -2.0f64, width: 0.9f64, height: 1.9f64 }],
+        body_types: ["pig"], names: [(1u16, "stone"), (7u16, "cave_air")], tick: 3u32,
+    }
+}
+
+fn picture_count(picture: std.json.Value, member: str) -> i64 {
+    match std.json.Value.get_view(picture, member) {
+        .Some(value) => value.as_i64() ?? -1i64,
+        .None => -1i64,
+    }
+}
+
+test "a picture tells the ground, an entity, an unsent chunk and the open air apart" {
+    let scene = small_scene()
+    let down = scene_picture(scene, 0.0f64, 90.0f64, 16u32, 16u32)
+    let text = std.json.Value.encode(down)
+    assert text.contains("\"block\":\"stone\"")
+    assert !text.contains("cave_air")
+    // South, the strip that was never sent.
+    assert picture_count(scene_picture(scene, 0.0f64, 0.0f64, 16u32, 16u32), "not_loaded_pixels") > 0i64
+    // North, the pig.
+    let north = std.json.Value.encode(scene_picture(scene, 180.0f64, 0.0f64, 16u32, 16u32))
+    assert north.contains("\"type\":\"pig\"")
+    assert north.contains("\"entity_id\":9")
+    // Up, nothing at all.
+    assert picture_count(scene_picture(scene, 0.0f64, -90.0f64, 16u32, 16u32), "background_pixels") == 256i64
+}

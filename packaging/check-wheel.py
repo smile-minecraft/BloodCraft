@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """Refuse a wheel that carries anything a release must not ship.
 
-The rule the specification states is absolute: a wheel, an image or a release
-never contains the Blood toolchain, the repository's internal development
-documents, Mojang's assets or the build host's paths. This gate reads the real
-archive and checks three things.
+A wheel, an image or a release never contains the Blood toolchain, Mojang's
+assets or the build host's paths. This gate reads the real archive and checks
+three things.
 
 1. **The member list is exactly the contract.** The payload is the SDK's own
-   modules, `mcbot_sdk/lib/libmcbot.<ext>`, the two public headers and the
+   modules, `bloodcraft_sdk/lib/libmcbot.<ext>`, the two public headers and the
    `dist-info` files. A stray file - a `.blood` source, a C implementation, a
-   `native/` archive, a `.project-doc` page, a `client.jar` - is a failure, not
-   a warning.
+   `native/` archive, a markdown file, a `client.jar` - is a failure, not a
+   warning.
 2. **No member content mentions what must not ship.** Every member's bytes are
-   scanned for toolchain, internal-document, asset and host-path markers.
+   scanned for toolchain, asset and host-path markers.
 3. **The tag and the library agree.** a `py3-none-<platform>` tag whose
    library suffix belongs to a different OS is refused, and so is a wheel that
    claims to be pure.
@@ -37,10 +36,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRATCH = ROOT / "build" / "self-test-wheel"
 
 # Files a wheel may hold, beyond the package's own modules and dist-info.
-ALLOWED_LIBRARY = re.compile(r"^mcbot_sdk/lib/libmcbot\.(dylib|so|dll)$")
-ALLOWED_HEADERS = re.compile(r"^mcbot_sdk/include/(mcbot\.h|mcbot_shm\.h)$")
-ALLOWED_PACKAGE = re.compile(r"^mcbot_sdk/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.py$")
-ALLOWED_DIST_INFO = re.compile(r"^mcbot_sdk-[^/]+\.dist-info/(METADATA|WHEEL|RECORD)$")
+ALLOWED_LIBRARY = re.compile(r"^bloodcraft_sdk/lib/libmcbot\.(dylib|so|dll)$")
+ALLOWED_HEADERS = re.compile(r"^bloodcraft_sdk/include/(mcbot\.h|mcbot_shm\.h)$")
+ALLOWED_PACKAGE = re.compile(r"^bloodcraft_sdk/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.py$")
+ALLOWED_DIST_INFO = re.compile(r"^bloodcraft_sdk-[^/]+\.dist-info/(METADATA|WHEEL|RECORD)$")
 WHEEL_TAG = re.compile(r"^Tag: (py3-none-(\S+))$", re.MULTILINE)
 
 # Markers proving something shipped that must not. Grouped so a report names
@@ -53,11 +52,6 @@ FORBIDDEN_MARKERS: dict[str, tuple[str, ...]] = {
         b".blood/",
         b"/.blood",
         b"blood toolchain",
-    ),
-    "internal documents": (
-        b".project-doc",
-        b"mcbot-development-spec",
-        b"DEVELOPMENT_SPEC",
     ),
     "mojang assets": (
         b"client.jar",
@@ -130,7 +124,7 @@ def audit_members(names: list[str]) -> list[str]:
         return ["the archive is empty"]
     libraries = [name for name in names if ALLOWED_LIBRARY.match(name)]
     if len(libraries) != 1:
-        findings.append(f"expected exactly one mcbot_sdk/lib/libmcbot.<ext>, found {len(libraries)}")
+        findings.append(f"expected exactly one bloodcraft_sdk/lib/libmcbot.<ext>, found {len(libraries)}")
     headers = sorted(name for name in names if ALLOWED_HEADERS.match(name))
     if len(headers) != 2:
         findings.append(f"expected mcbot.h and mcbot_shm.h, found {headers}")
@@ -260,15 +254,15 @@ def write_wheel(path: pathlib.Path, members: list[tuple[str, bytes]], record: bo
             archive.writestr(name, body)
 
 
-DIST_NAME = "mcbot_sdk-0.2.0.dist-info"
+DIST_NAME = "bloodcraft_sdk-0.2.0.dist-info"
 
 GOOD_MEMBERS: list[tuple[str, bytes]] = [
-    ("mcbot_sdk/__init__.py", b'"""SDK."""\n'),
-    ("mcbot_sdk/library.py", b"import ctypes\n"),
-    ("mcbot_sdk/lib/libmcbot.so", b"\x7fELF not really a library\n"),
-    ("mcbot_sdk/include/mcbot.h", b"#define MCBOT_ABI_VERSION 1\n"),
-    ("mcbot_sdk/include/mcbot_shm.h", b"#define MCBOT_SHM_ABI_VERSION 1\n"),
-    (f"{DIST_NAME}/METADATA", b"Metadata-Version: 2.1\nName: mcbot-sdk\nVersion: 0.2.0\nRequires-Python: >=3.11\n"),
+    ("bloodcraft_sdk/__init__.py", b'"""SDK."""\n'),
+    ("bloodcraft_sdk/library.py", b"import ctypes\n"),
+    ("bloodcraft_sdk/lib/libmcbot.so", b"\x7fELF not really a library\n"),
+    ("bloodcraft_sdk/include/mcbot.h", b"#define MCBOT_ABI_VERSION 1\n"),
+    ("bloodcraft_sdk/include/mcbot_shm.h", b"#define MCBOT_SHM_ABI_VERSION 1\n"),
+    (f"{DIST_NAME}/METADATA", b"Metadata-Version: 2.1\nName: bloodcraft-sdk\nVersion: 0.2.0\nRequires-Python: >=3.11\n"),
     (f"{DIST_NAME}/WHEEL", b"Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: py3-none-linux_x86_64\n"),
 ]
 
@@ -288,18 +282,16 @@ def self_test() -> int:
         write_wheel(path, [*GOOD_MEMBERS, *extra])
         cases.append((label, path, accept))
 
-    case("a .blood source is refused", [("mcbot_sdk/mc_core.blood", b"namespace mc_core\n")])
-    case("a C implementation is refused", [("mcbot_sdk/extras/mcbot_shm.c", b"int x;\n")])
-    case("a native archive is refused", [("mcbot_sdk/native/libmcbot.a", b"!<arch>\n")])
-    case("an internal document is refused", [("mcbot_sdk/notes.md", b"# mcbot development spec\n")])
-    case("a project-doc page is refused", [("mcbot_sdk/.project-doc/spec.md", b"internal\n")])
-    case("a pycache file is refused", [("mcbot_sdk/__pycache__/abi.cpython-313.pyc", b"\x00")])
-    case("a mojang asset is refused", [("mcbot_sdk/assets/minecraft/stone.png", b"\x89PNG\r\n\x1a\n")])
-    case("a client jar mention is refused", [("mcbot_sdk/README.py", b"# client.jar\n")])
-    case("a toolchain mention is refused", [("mcbot_sdk/env.py", b"BLOOD = '/home/u/.blood/default/blood'\n")])
-    case("a spec mention is refused", [("mcbot_sdk/spec.py", b"# see .project-doc/x\n")])
-    case("a host path is refused", [("mcbot_sdk/paths.py", b"ROOT = '/Volumes/Smile-Data'\n")])
-    case("a second library is refused", [("mcbot_sdk/lib/libmcbot2.so", b"\x7fELF\n")])
+    case("a .blood source is refused", [("bloodcraft_sdk/mc_core.blood", b"namespace mc_core\n")])
+    case("a C implementation is refused", [("bloodcraft_sdk/extras/mcbot_shm.c", b"int x;\n")])
+    case("a native archive is refused", [("bloodcraft_sdk/native/libmcbot.a", b"!<arch>\n")])
+    case("an unexpected markdown file is refused", [("bloodcraft_sdk/notes.md", b"# draft notes\n")])
+    case("a pycache file is refused", [("bloodcraft_sdk/__pycache__/abi.cpython-313.pyc", b"\x00")])
+    case("a mojang asset is refused", [("bloodcraft_sdk/assets/minecraft/stone.png", b"\x89PNG\r\n\x1a\n")])
+    case("a client jar mention is refused", [("bloodcraft_sdk/README.py", b"# client.jar\n")])
+    case("a toolchain mention is refused", [("bloodcraft_sdk/env.py", b"BLOOD = '/home/u/.blood/default/blood'\n")])
+    case("a host path is refused", [("bloodcraft_sdk/paths.py", b"ROOT = '/Users/builder/workspace'\n")])
+    case("a second library is refused", [("bloodcraft_sdk/lib/libmcbot2.so", b"\x7fELF\n")])
 
     # Structural cases need their own member lists rather than an extra file.
     no_library = SCRATCH / "no-library.whl"

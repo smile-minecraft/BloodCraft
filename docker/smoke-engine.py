@@ -18,7 +18,7 @@ import pathlib
 import sys
 
 # Where the slim and render images install it.
-DEFAULT_ENGINE = pathlib.Path("/usr/local/lib/mcbot/libmcbot_engine.so")
+DEFAULT_ENGINE = pathlib.Path("/usr/local/lib/bloodcraft/libmcbot_engine.so")
 
 
 def main(argv: list[str] | None = None) -> int:

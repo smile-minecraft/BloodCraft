@@ -1,0 +1,273 @@
+namespace mc_core
+
+// A whole replay, end to end, against a recording made with no server.
+//
+// The recording here is made by the same loop and the same recording code a
+// live run uses — the memory transport in place of a socket, the deterministic
+// task pool and a simulated clock in place of the wall — so replaying it walks
+// the path a live trace walks: framing, inflate, decode, the plan, the physics,
+// the particles, the hash of both sides, and the verdict.
+//
+// What is under test is the verdict: a recording that replays is a success, and
+// every way of not replaying it is a failure with its own code. A replay that
+// reports success while it stopped at tick two of sixty is the one thing a
+// verification tool may never do.
+
+/// How many ticks of the chain the fixture recording runs: few enough that a
+/// test playing it on a real clock still finishes in half a second.
+const REPLAY_RUN_TICKS: u32 = 8u32
+
+/// The plan a recorded memory run plays: the survival chain from its first step.
+fn replay_run_plan() -> Plan {
+    let planned = Plan.new()
+    assert planned.is_some()
+    planned ?? replay_run_plan()
+}
+
+/// A recording of the memory transport, made the way a live one is made.
+///
+/// The opening frames are the whole world it gets: a column to stand in and a
+/// teleport to stand at. The run is given eight ticks, so it ends on its own
+/// deadline a tick later and the recording holds nine ticks — the shape a
+/// recording of a finished run has, and the same length every time.
+fn replay_run_recording() -> TraceBody needs { std.sys.Clock } {
+    let taken: Vec<mc_proto.TapRecord> = Vec.new<mc_proto.TapRecord>()
+    let ticks: Vec<TraceTick> = Vec.new<TraceTick>()
+    // The clock is the test's own, so a recording takes real seconds rather
+    // than simulated ones: on a frozen clock the loop would never reach its
+    // deadline and never run a tick.
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.tasks.Tasks.Deterministic } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        server_send(server, login_success_frame())
+        server_send(server, finish_configuration_frame())
+        server_send(server, play_login_frame("minecraft:overworld"))
+        server_send(server, map_chunk_frame(0i32, 0i32, ground_column()))
+        server_send(server, position_frame(7u32, 0.5, 64.0, 0.5))
+        server_send(server, chunk_batch_finished_frame(1u32))
+        let s = survivor_new(move replay_run_plan(), REPLAY_RUN_TICKS, 0u64)
+        let counters = std.perf.HwCounters.open()
+        let log = tick_log_new()
+        // No deadline of the loop's own: the run's own tick limit ends it, so
+        // the recording holds the same ticks whatever the machine's speed.
+        let deadline: Option<u64> = Option.None
+        let ended: Result<mc_proto.SessionReport, mc_proto.SessionError> = try {
+            Result.Ok { value: provide { mc_proto.Tap = mc_proto.Tap.Capture } {
+                let report = mc_proto.run_session_loop_tapped(
+                    client, "localhost", 25565u16, "Player", 5_000_000_000u64, deadline,
+                    Option.None, 50_000_000u64,
+                    { |input| record_input(mut s, counters, log, input) },
+                )?
+                taken = mc_proto.Tap.taken()
+                report
+            } }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        std.perf.HwCounters.close(move counters)
+        ticks = tick_log_take(log)
+        tick_log_release(move log)
+        let ended_ok = match ended {
+            Result.Ok { .. } => true,
+            Result.Err { .. } => false,
+        }
+        assert ended_ok
+    }
+    TraceBody {
+        setup: TraceSetup {
+            wire: TRACE_WIRE_MEMORY,
+            tick_hz: 20u32,
+            heartbeat_ns: 5_000_000_000u64,
+            user: "Player",
+            host: "localhost",
+            port: 25565u16,
+            seed: 0u64,
+            limit_ticks: REPLAY_RUN_TICKS,
+        },
+        frames: recording_frames(taken.view_of()),
+        ticks: ticks,
+    }
+}
+
+/// One frame with its bytes replaced by `0xFF`, length prefix kept: the frame
+/// still parses as a frame, so what breaks is the packet inside it.
+fn damaged(frame: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(frame.len())
+    let i = 0u64
+    while i < frame.len() {
+        out.push(0xFFu8)
+        i = i + 1u64
+    }
+    out
+}
+
+/// The recording gone round the file format and back, which is what a replay
+/// is handed.
+fn replay_run_through_file(body: TraceBody) -> TraceBody {
+    let bytes = encode_trace(body.setup, body.frames.view_of(), body.ticks.view_of())
+    let loaded = decode_trace(bytes.view_of())
+    assert loaded.code == TRACE_OK
+    loaded.body
+}
+
+/// One replay of a body, with the task pool and clock the test already wired.
+fn replay_run_of(body: TraceBody) -> ReplayReport needs { std.tasks.Tasks, std.sys.Clock } {
+    replay_trace(body)
+}
+
+test "a recording of the memory transport replays to the end and verifies" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock = std.sys.Clock.Live } {
+        let body = replay_run_through_file(replay_run_recording())
+        let recorded = body.ticks.len()
+        let frames = body.frames.len()
+        assert recorded >= 5u64
+        assert frames >= 6u64
+        let report = replay_run_of(body)
+        assert report.outcome.code == REPLAY_OK
+        assert report.ticks_recorded == recorded
+        assert report.ticks_run == recorded
+        assert report.frames_recorded == frames
+        assert report.outcome.frames == frames
+        assert report.outcome.first_diff_part == PART_NONE
+    }
+}
+
+test "a damaged frame stops the replay and is never reported as verified" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock = std.sys.Clock.Live } {
+        // The frames re-encoded, so the checksum is over the damaged body: the
+        // reader accepts the file and the replay has to catch the frame.
+        let body = replay_run_recording()
+        let broken = Vec.new<TraceFrame>()
+        for frame in body.frames {
+            broken.push(TraceFrame { ticks_before: frame.ticks_before, bytes: damaged(frame.bytes) })
+        }
+        let bytes = encode_trace(body.setup, broken.view_of(), body.ticks.view_of())
+        let loaded = decode_trace(bytes.view_of())
+        assert loaded.code == TRACE_OK
+        let report = replay_run_of(loaded.body)
+        assert report.outcome.code != REPLAY_OK
+        // A frame whose own bytes do not decode is the recording's damage, not
+        // the run's: the session stops on it before the ticks are through.
+        assert report.outcome.code == REPLAY_BAD_FRAME || report.outcome.code == REPLAY_SESSION_FAILED
+        assert report.ticks_run < report.ticks_recorded
+    }
+}
+
+test "a recording that stops short of the run is refused, not called verified" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock = std.sys.Clock.Live } {
+        // Two more ticks on the end than the run will reach: the replay ends
+        // when the run does, and what is left over is the difference.
+        let body = replay_run_recording()
+        let extra = Vec.new<TraceTick>()
+        for tick in body.ticks {
+            extra.push(tick)
+        }
+        let last = body.ticks[body.ticks.len() - 1u64].tick
+        let filler = StateParts {
+            tick: last + 1u32,
+            position: 1u64, look: 2u64, vitals: 3u64,
+            inventory: 4u64, window: 5u64, particles: 6u64, packets: 7u64, plan: 8u64,
+        }
+        extra.push(recording_tick(filler))
+        extra.push(recording_tick(StateParts { tick: last + 2u32, ..filler }))
+        let bytes = encode_trace(body.setup, body.frames.view_of(), extra.view_of())
+        let loaded = decode_trace(bytes.view_of())
+        assert loaded.code == TRACE_OK
+        let report = replay_run_of(loaded.body)
+        assert report.outcome.code != REPLAY_OK
+        assert report.outcome.code == REPLAY_HASHES_SHORT
+        assert report.ticks_run < report.ticks_recorded
+    }
+}
+
+test "a frame that arrived after the recording's last tick leaves the replay short" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock = std.sys.Clock.Live } {
+        // A frame stamped after every tick the recording holds can never be
+        // due: the replay ends at the last tick it can compare, with a frame it
+        // never consumed, and that is not a complete replay.
+        let body = replay_run_recording()
+        let late_frames = Vec.new<TraceFrame>()
+        for frame in body.frames {
+            late_frames.push(frame.clone())
+        }
+        late_frames.push(TraceFrame { ticks_before: 1_000_000u32, bytes: play_login_frame("minecraft:overworld") })
+        let bytes = encode_trace(body.setup, late_frames.view_of(), body.ticks.view_of())
+        let loaded = decode_trace(bytes.view_of())
+        assert loaded.code == TRACE_OK
+        let report = replay_run_of(loaded.body)
+        assert report.outcome.code != REPLAY_OK
+        assert report.outcome.code == REPLAY_FRAMES_SHORT
+        assert report.outcome.frames < report.frames_recorded
+    }
+}
+
+test "a recording whose frame differs from the state it produced names the tick" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock = std.sys.Clock.Live } {
+        // Drop one frame from the middle of the opening: the run that replays
+        // from the rest is not the run that was recorded, and the first tick
+        // where the two disagree is the one named.
+        let body = replay_run_recording()
+        let fewer = Vec.new<TraceFrame>()
+        let i = 0u64
+        for frame in body.frames {
+            if i != 3u64 {
+                fewer.push(frame.clone())
+            }
+            i = i + 1u64
+        }
+        let bytes = encode_trace(body.setup, fewer.view_of(), body.ticks.view_of())
+        let loaded = decode_trace(bytes.view_of())
+        assert loaded.code == TRACE_OK
+        let report = replay_run_of(loaded.body)
+        assert report.outcome.code != REPLAY_OK
+        assert report.outcome.code == REPLAY_HASH_MISMATCH
+        assert report.outcome.first_diff_part != PART_NONE
+        assert report.outcome.first_diff_tick < report.ticks_recorded
+        assert report.outcome.ticks < report.ticks_recorded
+    }
+}
+
+test "the verdict needs every recorded tick and frame, and a session that held" {
+    // `replay_code(mismatched, complete, bad_frame, broke, ticks_recorded,
+    // ticks_run, frames_recorded, frames_out)`: every way of coming up short
+    // has its own code, and only all of them together are success.
+    assert replay_code(false, true, false, false, 60u64, 60u64, 40u64, 40u64) == REPLAY_OK
+    assert replay_code(true, false, false, false, 60u64, 60u64, 40u64, 40u64) == REPLAY_HASH_MISMATCH
+    assert replay_code(false, false, true, true, 60u64, 12u64, 40u64, 9u64) == REPLAY_BAD_FRAME
+    assert replay_code(false, false, false, true, 60u64, 12u64, 40u64, 9u64) == REPLAY_SESSION_FAILED
+    // The comparison did not get through every recorded tick.
+    assert replay_code(false, false, false, false, 60u64, 59u64, 40u64, 40u64) == REPLAY_HASHES_SHORT
+    assert replay_code(false, false, false, false, 60u64, 60u64, 40u64, 40u64) == REPLAY_HASHES_SHORT
+    // Every tick matched, but a recorded frame was never consumed.
+    assert replay_code(false, true, false, false, 60u64, 60u64, 40u64, 39u64) == REPLAY_FRAMES_SHORT
+    assert replay_code(false, true, false, false, 0u64, 0u64, 3u64, 0u64) == REPLAY_FRAMES_SHORT
+    // A mismatch outranks every other reason: it is the one a reader needs.
+    assert replay_code(true, false, true, true, 60u64, 12u64, 40u64, 9u64) == REPLAY_HASH_MISMATCH
+}
+
+test "the plan's stage and retries both reach the hash" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let y = memory_world_seeded(1u64)
+        let s = play(mut y, 4000u32)
+        let packets: Vec<Vec<u8>> = []
+        let step = Step.label(s.plan.step)
+        let stage = Plan.stage_of(s.plan)
+        let retries = s.plan.retries
+        let base = hash_rig(s.rig, step, stage, retries, packets.view_of())
+        // The same tick with one field moved: a stage inside the step, or one
+        // more refusal lived through. Either shows in the plan's own part and
+        // in nothing else.
+        let deeper = hash_rig(s.rig, step, stage + 1u32, retries, packets.view_of())
+        let refused = hash_rig(s.rig, step, stage, retries + 1u32, packets.view_of())
+        assert deeper.plan != base.plan
+        assert refused.plan != base.plan
+        assert deeper.plan != refused.plan
+        assert deeper.position == base.position && deeper.inventory == base.inventory
+        assert refused.packets == base.packets && refused.particles == base.particles
+        // And the whole tick's fold differs too, so a recording notices.
+        assert StateParts.hash(deeper) != StateParts.hash(base)
+        assert StateParts.hash(refused) != StateParts.hash(base)
+    }
+}

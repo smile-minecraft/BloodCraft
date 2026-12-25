@@ -1,0 +1,239 @@
+namespace mc_cli
+
+// ── control socket file ─────────────────────────────────────────────────────
+// Whoever can talk to this socket can make the daemon open connections, so it
+// belongs to one user. Two checks hold that, and they are independent: the
+// socket is only served from a place other users cannot reach, and the kernel
+// is asked who is on the other end of every connection.
+//
+// The place is judged, not set: std has no path-based chmod, and fchmod on a
+// socket is EINVAL on macOS and changes nothing but the descriptor on Linux.
+
+/// Directory in $HOME that holds the default socket. bloodcraft makes it, mode 0700.
+pub const SOCKET_DIR: str = ".bloodcraft"
+
+/// File name of the default socket.
+pub const SOCKET_NAME: str = "daemon.sock"
+
+/// Connections the kernel queues before the daemon accepts them. Well past
+/// [[CONTROL_MAX_CLIENTS]], so a burst of clients is told the daemon is busy
+/// instead of being refused as if there were none. 128 is as far as macOS goes.
+const LISTEN_BACKLOG: i32 = 128
+
+/// rwx for the owner, nothing for anyone else.
+const PRIVATE_DIR_MODE: u32 = 448u32
+
+/// Every permission bit of the group and of everyone else.
+const OTHERS_BITS: u16 = 63u16
+
+/// The file-type bits of a mode, and their value for a socket.
+const TYPE_BITS: u16 = 61_440u16
+const TYPE_SOCKET: u16 = 49_152u16
+
+/// How often a socket that refuses a connection is asked again before it is
+/// taken for dead, and how long apart. macOS refuses a connection to a live
+/// listener whose queue is full with the same error as one to no listener.
+const PROBE_TRIES: u64 = 3u64
+const PROBE_GAP_NS: u64 = 100_000_000u64
+
+/// How often a directory another daemon is starting in is asked for again, and
+/// how long apart: past the time that daemon can need, which is a few probes.
+const CLAIM_TRIES: u64 = 40u64
+const CLAIM_GAP_NS: u64 = 50_000_000u64
+
+/// Why the daemon would not serve on a path.
+pub struct SocketRefused {
+    pub error: str,
+    pub message: str,
+}
+
+/// The listening control socket and the file it owns.
+pub linear struct ControlSocket {
+    pub fd: std.os.Fd,
+    path: str,
+    file: std.Option<std.sys.FileId>,
+}
+
+/// Where the daemon listens without --socket: a directory of this user's own
+/// home. Nothing when $HOME is not set.
+pub fn default_socket_path() -> std.Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home == "" {
+        return .None
+    }
+    .Some(std.path.join(std.path.join(home, SOCKET_DIR), SOCKET_NAME))
+}
+
+/// Makes the private directory the default socket goes in, and answers whether
+/// it had to. One that is already there is left as it is:
+/// [[ControlSocket.open]] judges it.
+pub fn make_socket_dir(path: str) -> bool needs { std.sys.Fs } fails { SocketRefused } {
+    let dir = std.path.parent(path) ?? "."
+    try {
+        std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR_MODE)?
+        true
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => false,
+        std.sys.IoError { kind, .. } => fail refused("socket_dir", "cannot create ${dir}: ${io_reason(kind)}")
+    }
+}
+
+/// Listens on `path`. Nothing that stands there is taken over except a socket
+/// nobody listens on, which is what a killed daemon leaves behind.
+pub fn ControlSocket.open(path: str) -> ControlSocket
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { SocketRefused } {
+    if path.len() > std.os.UNIX_PATH_MAX {
+        fail refused("path_too_long", "a socket path may hold ${std.os.UNIX_PATH_MAX} bytes, ${path} has ${path.len()}")
+    }
+    // Finding a socket dead, removing it and binding a new one is one step, or
+    // two daemons starting together could each remove the other's.
+    let claim = claim_dir(path)?
+    defer std.sys.Fs.close(move claim) ?? ()
+    clear_dead_socket(path)?
+    let fd = try {
+        std.sys.Unix.listen(path, LISTEN_BACKLOG)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail refused("bind_failed", "cannot listen on ${path}: ${io_reason(kind)}")
+    }
+    let socket = ControlSocket { fd: move fd, path: path.clone(), file: file_id(path) }
+    errdefer ControlSocket.close(move socket)
+    if !only_owner_reaches(path) {
+        fail refused("socket_not_private", "other users could reach ${path}: put it in a directory of your own with mode 0700")
+    }
+    let _ = std.sys.Net.set_nonblocking(socket.fd, true) ?? fail refused("bind_failed", "cannot poll ${path}")
+    socket
+}
+
+/// Stops listening. The file goes first: once it is gone another daemon binds
+/// its own, while one that starts any earlier still finds this one alive. A
+/// file somebody else put on the path since is not this daemon's to remove.
+pub fn ControlSocket.close(move socket: ControlSocket) needs { std.sys.Fs, std.sys.Net } {
+    let ControlSocket { fd, path, file } = move socket
+    if file.is_some() && file_id(path) == file {
+        std.sys.Fs.remove(path) ?? ()
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Whether the process on the other end of a connection runs as this user.
+pub fn same_user(fd: std.os.Fd) -> bool needs { std.sys.Unix } {
+    let peer: std.Option<u32> = try {
+        .Some(std.sys.Unix.peer(fd)?.uid())
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    peer.is_some() && peer == std.os.current_euid()
+}
+
+/// Holds the directory of `path` against other daemons that want to start in it
+/// until the descriptor is closed. Nothing is written: the lock is on the
+/// directory itself, and a daemon that dies gives it back.
+fn claim_dir(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { SocketRefused } {
+    let dir = std.path.parent(path) ?? ""
+    let fd = try {
+        std.sys.Fs.open(if dir == "" { "." } else { dir }, .Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail refused("bind_failed", "cannot open the directory of ${path}: ${io_reason(kind)}")
+    }
+    errdefer std.sys.Fs.close(move fd) ?? ()
+    for attempt in 0u64..CLAIM_TRIES {
+        if attempt > 0u64 {
+            std.sys.Clock.sleep(std.time.nanos(CLAIM_GAP_NS))
+        }
+        let held: bool = try {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            true
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => false
+            std.sys.IoError { kind, .. } => fail refused("bind_failed", "cannot lock the directory of ${path}: ${io_reason(kind)}")
+        }
+        if held {
+            return fd
+        }
+    }
+    fail refused("daemon_starting", "another daemon has been starting next to ${path} for too long")
+}
+
+/// Leaves `path` free to bind, or says what is in the way.
+fn clear_dead_socket(path: str)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { SocketRefused } {
+    let mode: u16 = try {
+        std.sys.Fs.lstat(path)?.mode
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        std.sys.IoError { kind, .. } => fail refused("bind_failed", "cannot look at ${path}: ${io_reason(kind)}")
+    }
+    if mode & TYPE_BITS != TYPE_SOCKET {
+        fail refused("path_exists", "${path} exists and is not a socket")
+    }
+    for attempt in 0u64..PROBE_TRIES {
+        if attempt > 0u64 {
+            std.sys.Clock.sleep(std.time.nanos(PROBE_GAP_NS))
+        }
+        if !socket_is_there(path)? {
+            return
+        }
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail refused("socket_stale", "cannot remove the dead socket ${path}: ${io_reason(kind)}")
+    }
+}
+
+/// Whether a socket nobody listens on still stands at `path`. One that somebody
+/// listens on, or that cannot be asked, is a refusal.
+fn socket_is_there(path: str) -> bool needs { std.sys.Unix, std.sys.Net } fails { SocketRefused } {
+    try {
+        std.sys.Net.close_quiet(std.sys.Unix.connect(path)?)
+    } catch {
+        std.sys.IoError { kind: .Other(code), .. } if code == std.os.ECONNREFUSED => return true
+        std.sys.IoError { kind: .NotFound, .. } => return false
+        std.sys.IoError { kind, .. } => fail refused("path_exists", "${path} is a socket this user cannot check: ${io_reason(kind)}")
+    }
+    fail refused("daemon_running", "a daemon is already listening on ${path}")
+}
+
+/// Whether the socket at `path` is out of everyone else's reach: its directory
+/// lets nobody but the owner in, or the file itself grants others nothing, as
+/// it does under a 077 umask.
+fn only_owner_reaches(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let parent = std.path.parent(path) ?? ""
+        let dir = std.sys.Fs.resolve(if parent == "" { "." } else { parent })?
+        is_private(std.sys.Fs.lstat(dir)?.mode) || is_private(std.sys.Fs.lstat(path)?.mode)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Whether a mode grants nothing past the owner. A layer that tracks no
+/// permissions answers 0, which vouches for nothing.
+fn is_private(mode: u16) -> bool {
+    mode != 0u16 && mode & OTHERS_BITS == 0u16
+}
+
+/// Which file stands at `path`, to tell it from one that replaced it.
+fn file_id(path: str) -> std.Option<std.sys.FileId> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lstat(path)?.file_id()
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+fn refused(error: str, message: str) -> SocketRefused {
+    SocketRefused { error: error.clone(), message: message.clone() }
+}
+
+/// An io failure in words, for a message a person reads.
+fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .Exists => "something is already there",
+        .NotDir => "a parent is not a directory",
+        .Other(code) => "os error ${code}",
+        _ => "the system refused",
+    }
+}

@@ -1,0 +1,1605 @@
+namespace mc_core
+
+// Live action sessions: mining, combat and particle decoding over a real play
+// session. All three ride the one tick loop the walk path already uses
+// (`mc_proto.run_offline_loop` at `LIVE_TICK_NS`), so a bot has a single
+// session driving every action instead of a second loop running beside it.
+//
+// What is wired where:
+//   mining   -> interact (Interactions: START/STOP/ABORT, sequence, destroy
+//               delay) + mining.ticks_to_break for the client's own progress
+//   combat   -> combat (attack cadence, interact pacing) and the server's own
+//               generic.attack_speed, read from entity_update_attributes
+//   particles-> particles (apply_level_particles / apply_world_event /
+//               apply_entity_event / apply_entity_animation) into the ring
+//               buffer, with a clustering pass every second
+
+/// One live action tick. Same 20 TPS the walk loop runs at.
+pub const LIVE_TICK_NS: u64 = WALK_TICK_NS
+/// That tick rate as a frequency, which is what a recording stores: a replay
+/// derives the tick length from it rather than being told both numbers.
+pub const LIVE_TICK_HZ: u32 = 20u32
+/// Ticks an action waits for its target chunk before giving up.
+pub const LIVE_LOAD_GRACE_TICKS: u64 = 200u64
+/// Ticks a dig waits after STOP for the server's own block change. The server
+/// decides when the block is really gone, and it completes the break on its own
+/// accumulation rather than on the client's stop, so the window has to cover a
+/// whole slow dig (the hand-on-stone case is 151 ticks) instead of a few ticks.
+pub const DIG_ACK_GRACE_TICKS: u64 = 200u64
+/// Ticks an attack waits after its last action for late damage events.
+pub const ATTACK_SETTLE_TICKS: u64 = 10u64
+/// Ticks an attack waits for a spawn packet to name its target.
+pub const ATTACK_TARGET_GRACE_TICKS: u32 = 200u32
+/// Ticks between particle clustering passes.
+pub const PARTICLE_CLUSTER_PERIOD: u32 = 20u32
+/// Kind slots the particle report counts: every modelled kind fits.
+pub const PARTICLE_KIND_SLOTS: u64 = 17u64
+
+/// The session-level numbers every live action reports, so the CLI prints one
+/// shape of connection line for all three.
+pub struct LiveInfo {
+    pub dimension: str
+    pub loaded_chunks: u64
+    pub frames_sent: u64
+    pub frames_received: u64
+    pub has_position: bool
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+fn live_info(world: WorldSession, report: mc_proto.SessionReport) -> LiveInfo {
+    LiveInfo {
+        dimension: WorldSession.dimension_name(world),
+        loaded_chunks: WorldSession.loaded_chunks(world),
+        frames_sent: report.frames_sent,
+        frames_received: report.frames_received,
+        has_position: WorldSession.has_position(world),
+        x: WorldSession.pos_x(world),
+        y: WorldSession.pos_y(world),
+        z: WorldSession.pos_z(world),
+    }
+}
+
+/// True for the block coordinate range the `position` wire field can carry
+/// (26 signed bits for x and z, 12 for y).
+///
+/// This takes i64 so a caller can test the coordinate it parsed *before*
+/// narrowing it: `2^32` fits an i64, wraps to 0 as an i32, and would otherwise
+/// turn a coordinate nobody asked for into the world origin.
+pub fn wire_block_fits_wide(x: i64, y: i64, z: i64) -> bool {
+    x >= -33554432i64 && x <= 33554431i64
+        && y >= -2048i64 && y <= 2047i64
+        && z >= -33554432i64 && z <= 33554431i64
+}
+
+/// The same test for a coordinate that has already been narrowed.
+pub fn wire_block_fits(x: i32, y: i32, z: i32) -> bool {
+    wire_block_fits_wide(std.i32.to_i64(x), std.i32.to_i64(y), std.i32.to_i64(z))
+}
+
+/// True when the block is inside the block interaction range vanilla accepts
+/// an action from, measured from the eye to the block centre. A live action
+/// waits for this: a dig the server refuses for distance advances nothing, and
+/// the harness teleports the bot after it connects.
+pub fn block_in_reach(world: WorldSession, x: i32, y: i32, z: i32) -> bool {
+    if !WorldSession.has_position(world) {
+        return false
+    }
+    let ex = WorldSession.pos_x(world)
+    let ey = WorldSession.pos_y(world) + 1.62f64
+    let ez = WorldSession.pos_z(world)
+    let dx = std.i32.to_f64(x) + 0.5f64 - ex
+    let dy = std.i32.to_f64(y) + 0.5f64 - ey
+    let dz = std.i32.to_f64(z) + 0.5f64 - ez
+    dx * dx + dy * dy + dz * dz <= interact.REACH_SURVIVAL * interact.REACH_SURVIVAL
+}
+
+// ── mining ──────────────────────────────────────────────────────────────────
+
+/// One live dig: where, which face, with what, and how the stop is timed.
+@derive(Copy)
+pub struct DigRequest {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    /// The face index the action packets carry (vanilla Direction order).
+    pub face: i8
+    /// The item the caller believes the bot holds. The server decides what is
+    /// really in the hand; when the two disagree the break does not land on
+    /// the predicted tick, which is exactly what a measurement reports.
+    pub tool: interact.Tool
+    /// Ticks after START to send STOP. None stops on the tick the client's own
+    /// f32 accumulation reaches 1.0F, which is `interact.ticks_to_break`.
+    pub stop_after: Option<u32>
+    /// Ticks after START to send ABORT instead of STOP: the button released
+    /// before the block was finished. An abort must leave the block standing,
+    /// which is what the report's `aborted` and `broke` fields tell apart.
+    pub abort_after: Option<u32>
+}
+
+@derive(Copy, Eq)
+priv enum DigPhase {
+    Waiting
+    Digging
+    Observing
+    Done
+}
+
+/// What one live dig measured. Every tick number counts from the
+/// START_DESTROY_BLOCK the session sent, and -1 means "never happened".
+pub struct DigReport {
+    pub target_x: i32
+    pub target_y: i32
+    pub target_z: i32
+    pub face: i8
+    /// The mining kind the target block resolved to.
+    pub block: str
+    pub block_state: u32
+    /// `interact.ticks_to_break` for this block, tool and effects.
+    pub predicted_ticks: u64
+    /// The `--stop-after` override, -1 when the formula decided.
+    pub stop_after: i32
+    pub abort_after: Option<u32>
+    pub starts: u64
+    pub stop_tick: i32
+    pub break_tick: i32
+    pub broke: bool
+    pub loaded: bool
+    /// The target block is not in the mining table, so no formula applies.
+    pub unmapped: bool
+    /// The action packet was refused by the encoder.
+    pub refused: bool
+    pub acks: u64
+    pub last_ack: i32
+    /// True when the dig ended with ABORT_DESTROY_BLOCK instead of a stop.
+    pub aborted: bool
+    /// True when the server changed the target before the client stopped digging,
+    /// so a break that answers the client's own STOP leaves this false. Either
+    /// the block went away (broke=true) or it became something else
+    /// (broke=false).
+    pub target_changed: bool
+    /// Wall-clock milliseconds from the START the session sent to the block
+    /// change that proved the break. The tick counter is what the client
+    /// counts, so the two together show whether the session held 20 Hz.
+    pub break_after_ms: u64
+    /// Wall-clock milliseconds the session itself took for `break_tick` ticks.
+    pub elapsed_ms_at_break: u64
+}
+
+@derive(Copy)
+priv struct DigState {
+    req: DigRequest,
+    phase: DigPhase,
+    tick: u32,
+    waited: u64,
+    observe: u64,
+    started_tick: u32,
+    block: interact.BlockKind,
+    state: u32,
+    predicted: u64,
+    starts: u64,
+    stop_tick: i32,
+    break_tick: i32,
+    broke: bool,
+    loaded: bool,
+    unmapped: bool,
+    refused: bool,
+    acks: u64,
+    last_ack: i32,
+    aborted: bool,
+    target_changed: bool,
+    started_ns: u64,
+    break_ns: u64,
+    session_ns: u64,
+}
+
+fn dig_state_new(req: DigRequest) -> DigState {
+    DigState {
+        req: req,
+        phase: DigPhase.Waiting,
+        tick: 0u32,
+        waited: 0u64,
+        observe: 0u64,
+        started_tick: 0u32,
+        block: interact.BlockKind.Air,
+        state: 0u32,
+        predicted: 0u64,
+        starts: 0u64,
+        stop_tick: -1i32,
+        break_tick: -1i32,
+        broke: false,
+        loaded: false,
+        unmapped: false,
+        refused: false,
+        acks: 0u64,
+        last_ack: -1i32,
+        aborted: false,
+        target_changed: false,
+        started_ns: 0u64,
+        break_ns: 0u64,
+        session_ns: 0u64,
+    }
+}
+
+fn dig_report(st: DigState) -> DigReport {
+    DigReport {
+        target_x: st.req.x,
+        target_y: st.req.y,
+        target_z: st.req.z,
+        face: st.req.face,
+        block: block_kind_name(st.block),
+        block_state: st.state,
+        predicted_ticks: st.predicted,
+        stop_after: match st.req.stop_after {
+            Option.Some(n) => n.to_i32(),
+            Option.None => -1i32,
+        },
+        abort_after: st.req.abort_after,
+        starts: st.starts,
+        stop_tick: st.stop_tick,
+        break_tick: st.break_tick,
+        broke: st.broke,
+        loaded: st.loaded,
+        unmapped: st.unmapped,
+        refused: st.refused,
+        acks: st.acks,
+        last_ack: st.last_ack,
+        aborted: st.aborted,
+        target_changed: st.target_changed,
+        break_after_ms: if st.break_ns > st.started_ns {
+            (st.break_ns - st.started_ns) / 1_000_000u64
+        } else {
+            0u64
+        },
+        elapsed_ms_at_break: if st.session_ns > st.started_ns {
+            (st.session_ns - st.started_ns) / 1_000_000u64
+        } else {
+            0u64
+        },
+    }
+}
+
+/// The mining view of the session's chunk store, for the interaction model.
+pub layer DigWorld(world: WorldSession, digs: DigBlocks): interact.World {
+    fn block_at(pos: interact.BlockPos) -> interact.BlockKind {
+        let wx = std.i32.to_i64(pos.x)
+        let wy = std.i32.to_i64(pos.y)
+        let wz = std.i32.to_i64(pos.z)
+        match WorldSession.block_at(world, wx, wy, wz) {
+            // A cell the session has no column for is read as stone: the dig
+            // path only asks about a target it already saw loaded, and a
+            // solid answer is the one that keeps `begin_destroy` from
+            // reporting "nothing to dig" for a cell it cannot see.
+            Option.Some(raw) => match DigBlocks.kind_of(digs, raw) {
+                Option.Some(kind) => kind,
+                None => interact.BlockKind.Stone,
+            },
+            None => interact.BlockKind.Stone,
+        }
+    }
+}
+
+/// The encoded body for one player action. The caller turns a refusal into the
+/// report's `refused` flag: a coordinate the wire cannot carry is a caller
+/// error, and swallowing it would leave the dig silently stalled.
+fn dig_packet(action: interact.PlayerAction) -> Result<Vec<u8>, mc_proto.PlayError> {
+    let pos = mc_proto.PlayBlockPos { x: action.pos.x, y: action.pos.y, z: action.pos.z }
+    let status = std.u8.to_u32(interact.ActionKind.id(action.action))
+    try {
+        Result.Ok { value: mc_proto.encode_play_block_dig(status, pos, interact.Face.index(action.face), action.sequence)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}
+
+fn release_use_packet(sequence: u32) -> Result<Vec<u8>, mc_proto.PlayError> {
+    let pos = mc_proto.PlayBlockPos { x: 0i32, y: 0i32, z: 0i32 }
+    let status = std.u8.to_u32(interact.ActionKind.id(interact.ActionKind.ReleaseUseItem))
+    try {
+        Result.Ok { value: mc_proto.encode_play_block_dig(status, pos, 1i8, sequence)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}
+
+fn use_item_packet(sequence: u32) -> Result<Vec<u8>, mc_proto.PlayError> {
+    try {
+        Result.Ok { value: mc_proto.encode_play_use_item(mc_proto.PlayHand.MainHand, sequence, 0.0f32, 0.0f32)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}
+
+/// Record what the server says a block now is, when it is the dig's target.
+///
+/// The server's own state for the target is the only proof anything happened
+/// there: a local prediction would just repeat the guess.
+fn dig_saw_block(mut st: DigState, edit: BlockEdit) {
+    let hit = edit.x == std.i32.to_i64(st.req.x)
+        && edit.y == std.i32.to_i64(st.req.y)
+        && edit.z == std.i32.to_i64(st.req.z)
+    if !hit {
+        return
+    }
+    // Air is the break, whatever updates came before it.
+    if edit.state == 0u32 && st.broke == false && st.starts > 0u64 {
+        st.broke = true
+        st.break_tick = (st.tick - st.started_tick).to_i32()
+        st.break_ns = st.session_ns
+    }
+    // Only a different state seen before the client stopped is a change under
+    // the dig: a server also resends the block it still has.
+    if st.phase == DigPhase.Digging && edit.state != st.state {
+        st.target_changed = true
+    }
+}
+
+fn dig_event(mut world: WorldSession, mut st: DigState, mut inter: interact.Interactions, event: mc_proto.PlayEvent) -> mc_proto.PlayApply {
+    match event {
+        mc_proto.PlayEvent.BlockChangedAck { sequence } => {
+            if interact.Interactions.acknowledge(mut inter, sequence) {
+                st.acks = st.acks + 1u64
+                st.last_ack = sequence.to_i32()
+            }
+        },
+        mc_proto.PlayEvent.BlockChange(change) => dig_saw_block(mut st, BlockEdit {
+            x: std.i32.to_i64(change.location.x),
+            y: std.i32.to_i64(change.location.y),
+            z: std.i32.to_i64(change.location.z),
+            state: change.kind,
+        }),
+        // Blocks of one section that change in the same tick arrive as one
+        // batch, so another player digging nearby decides which packet carries
+        // the target.
+        mc_proto.PlayEvent.MultiBlockChange(change) => {
+            for record in change.records {
+                dig_saw_block(mut st, section_edit(change.chunk, record))
+            }
+        },
+        _ => (),
+    }
+    WorldSession.apply_event(mut world, event)
+}
+
+fn dig_tick(mut world: WorldSession, digs: DigBlocks, mut inter: interact.Interactions, mut st: DigState) -> mc_proto.PlayReply needs { std.sys.Clock } {
+    st.tick = st.tick + 1u32
+    st.session_ns = std.sys.Clock.now()
+    match st.phase {
+        DigPhase.Waiting => {
+            let x = std.i32.to_i64(st.req.x)
+            let y = std.i32.to_i64(st.req.y)
+            let z = std.i32.to_i64(st.req.z)
+            let reachable = block_in_reach(world, st.req.x, st.req.y, st.req.z)
+            if !reachable {
+                st.waited = st.waited + 1u64
+                if st.waited > LIVE_LOAD_GRACE_TICKS {
+                    st.phase = DigPhase.Done
+                    return mc_proto.PlayReply.Done
+                }
+                return mc_proto.PlayReply.Ok
+            }
+            match WorldSession.block_at(world, x, y, z) {
+                Option.Some(raw) => {
+                    st.loaded = true
+                    st.state = raw
+                    let kind = DigBlocks.kind_of(digs, raw)
+                    if kind is .None {
+                        st.unmapped = true
+                        st.phase = DigPhase.Done
+                        return mc_proto.PlayReply.Done
+                    }
+                    let .Some(found) = kind else { return mc_proto.PlayReply.Done }
+                    st.block = found
+                    let props = interact.block_props(found)
+                    let effects = interact.Effects.steady()
+                    let ticks = interact.ticks_to_break(props, st.req.tool, effects)
+                    st.predicted = match ticks {
+                        Option.Some(n) => n,
+                        None => 0u64,
+                    }
+                    let pos = interact.BlockPos.new(st.req.x, st.req.y, st.req.z)
+                    let face = match interact.face_from_index(st.req.face) {
+                        Option.Some(f) => f,
+                        None => interact.Face.Up,
+                    }
+                    let started = provide { interact.World = DigWorld(world, digs) } {
+                        interact.Interactions.begin_destroy(mut inter, st.tick, pos, face)
+                    }
+                    match started {
+                        Option.Some(action) => {
+                            st.starts = st.starts + 1u64
+                            st.started_tick = st.tick
+                            st.started_ns = st.session_ns
+                            st.phase = DigPhase.Digging
+                            match dig_packet(action) {
+                                Result.Ok { value: body } => mc_proto.PlayReply.Send(body),
+                                Result.Err { .. } => {
+                                    st.refused = true
+                                    st.phase = DigPhase.Done
+                                    mc_proto.PlayReply.Done
+                                },
+                            }
+                        },
+                        None => {
+                            // Nothing to dig at the target: not solid, or a dig
+                            // is already running.
+                            st.phase = DigPhase.Done
+                            mc_proto.PlayReply.Done
+                        },
+                    }
+                },
+                None => {
+                    st.waited = st.waited + 1u64
+                    if st.waited > LIVE_LOAD_GRACE_TICKS {
+                        st.phase = DigPhase.Done
+                        return mc_proto.PlayReply.Done
+                    }
+                    mc_proto.PlayReply.Ok
+                },
+            }
+        },
+        DigPhase.Digging => {
+            let elapsed = st.tick - st.started_tick
+            // The server may have taken the target away already. There is
+            // nothing left to stop, so the dig ends on the tick it notices
+            // instead of running on to its own formula tick — or to the session
+            // deadline. A target that changed into something else is left to the
+            // interaction model below, which reports it as an abort.
+            if st.broke {
+                st.stop_tick = -1i32
+                st.phase = DigPhase.Done
+                return mc_proto.PlayReply.Done
+            }
+            if st.target_changed && st.req.stop_after is .Some(_) {
+                // The stop-after path never asks the interaction model for its
+                // opinion, so a changed target would otherwise keep the session
+                // ticking until the deadline.
+                st.stop_tick = -1i32
+                st.phase = DigPhase.Done
+                return mc_proto.PlayReply.Done
+            }
+            let abort_due = match st.req.abort_after {
+                Option.Some(n) => elapsed >= n,
+                Option.None => false,
+            }
+            if abort_due {
+                let aborted_action = interact.Interactions.abort_destroy(mut inter)
+                st.aborted = true
+                st.stop_tick = elapsed.to_i32()
+                st.phase = DigPhase.Observing
+                return match aborted_action {
+                    Option.Some(found) => match dig_packet(found) {
+                        Result.Ok { value: body } => mc_proto.PlayReply.Send(body),
+                        Result.Err { .. } => {
+                            st.refused = true
+                            st.phase = DigPhase.Done
+                            mc_proto.PlayReply.Done
+                        },
+                    },
+                    Option.None => mc_proto.PlayReply.Ok,
+                }
+            }
+            let due = match st.req.stop_after {
+                Option.Some(n) => elapsed >= n,
+                Option.None => false,
+            }
+            let action: Option<interact.PlayerAction> = if st.req.stop_after is .Some(_) {
+                if due {
+                    provide { interact.World = DigWorld(world, digs) } {
+                        interact.Interactions.stop_destroy(mut inter, st.tick)
+                    }
+                } else {
+                    Option.None
+                }
+            } else {
+                provide { interact.World = DigWorld(world, digs) } {
+                    interact.Interactions.continue_destroy(mut inter, st.tick, st.req.tool, interact.Effects.steady())
+                }
+            }
+            match action {
+                Option.Some(found) => {
+                    if found.action == interact.ActionKind.StopDestroy {
+                        st.stop_tick = elapsed.to_i32()
+                        st.phase = DigPhase.Observing
+                    } else if found.action == interact.ActionKind.AbortDestroy {
+                        // The interaction model gave up on the dig because the
+                        // block at the position is no longer the one it started
+                        // on. The ABORT still goes out — that is the packet a
+                        // real client sends — but the session records why and
+                        // ends here rather than sitting in Observing for a break
+                        // that cannot arrive.
+                        st.aborted = true
+                        st.target_changed = true
+                        st.stop_tick = elapsed.to_i32()
+                        st.phase = DigPhase.Done
+                    }
+                    match dig_packet(found) {
+                        Result.Ok { value: body } => mc_proto.PlayReply.Send(body),
+                        Result.Err { .. } => {
+                            st.refused = true
+                            st.phase = DigPhase.Done
+                            mc_proto.PlayReply.Done
+                        },
+                    }
+                },
+                None => mc_proto.PlayReply.Ok,
+            }
+        },
+        DigPhase.Observing => {
+            st.observe = st.observe + 1u64
+            if st.broke || st.observe > DIG_ACK_GRACE_TICKS {
+                st.phase = DigPhase.Done
+                return mc_proto.PlayReply.Done
+            }
+            mc_proto.PlayReply.Ok
+        },
+        DigPhase.Done => mc_proto.PlayReply.Done,
+    }
+}
+
+fn dig_input(mut world: WorldSession, digs: DigBlocks, mut inter: interact.Interactions, mut st: DigState, input: mc_proto.PlayInput) -> mc_proto.PlayReply needs { std.sys.Clock } {
+    match input {
+        .Event(event) => {
+            let applied = dig_event(mut world, mut st, mut inter, event)
+            if applied == mc_proto.PlayApply.BadChunk {
+                return mc_proto.PlayReply.BadChunk
+            }
+            mc_proto.PlayReply.Ok
+        },
+        .Tick => dig_tick(mut world, digs, mut inter, mut st),
+    }
+}
+
+/// What a live dig leaves behind.
+pub struct DigOutcome {
+    pub info: LiveInfo
+    pub report: DigReport
+}
+
+/// Drives one dig over an already connected link: the caller keeps the link.
+pub fn run_dig_on_link(
+    link: mc_proto.WireLink, host: str, port: u16, user: str,
+    heartbeat_ns: u64, deadline: Option<u64>, req: DigRequest
+) -> DigOutcome needs { mc_proto.Wire, std.tasks.Tasks, std.sys.Clock } fails { ConnectFailure } {
+    let world = WorldSession.new()
+    let digs = DigBlocks.new()
+    let inter = interact.Interactions.new()
+    let st = dig_state_new(req)
+    let answer: Result<mc_proto.SessionReport, ConnectFailure> = try {
+        let report = mc_proto.run_session_loop(
+            link, host, port, user, heartbeat_ns, deadline, Option.None, LIVE_TICK_NS,
+            { |input| dig_input(mut world, digs, mut inter, mut st, input) }
+        )?
+        Result.Ok { value: report }
+    } catch {
+        e => Result.Err { error: from_session_error(e) }
+    }
+    match answer {
+        Result.Ok { value: report } => {
+            if !reached_play(report) {
+                fail ConnectFailure.NoSession
+            }
+            DigOutcome { info: live_info(world, report), report: dig_report(st) }
+        },
+        Result.Err { error } => fail error,
+    }
+}
+
+/// Opens an offline-mode connection and digs one block.
+pub fn connect_dig_offline(
+    host: str, port: u16, user: str, duration_ms: u64, req: DigRequest
+) -> DigOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ConnectFailure } {
+    if !wire_block_fits(req.x, req.y, req.z) {
+        fail ConnectFailure.TargetOutsideWorld
+    }
+    provide { mc_proto.Wire = mc_proto.Wire.Tcp } {
+        let world = WorldSession.new()
+        let digs = DigBlocks.new()
+        let inter = interact.Interactions.new()
+        let st = dig_state_new(req)
+        let answer: Result<mc_proto.SessionReport, ConnectFailure> = try {
+            let deadline = session_deadline(duration_ms, std.sys.Clock.now())
+            let report = mc_proto.run_offline_loop(
+                host, port, user, HEARTBEAT_NS, deadline, Option.None, LIVE_TICK_NS,
+                { |input| dig_input(mut world, digs, mut inter, mut st, input) }
+            )?
+            Result.Ok { value: report }
+        } catch {
+            e => Result.Err { error: from_session_error(e) }
+        }
+        match answer {
+            Result.Ok { value: report } => {
+                if !reached_play(report) {
+                    fail ConnectFailure.NoSession
+                }
+                DigOutcome { info: live_info(world, report), report: dig_report(st) }
+            },
+            Result.Err { error } => fail error,
+        }
+    }
+}
+
+// ── combat ──────────────────────────────────────────────────────────────────
+
+/// One live attack run: which entity, with what, how many swings.
+@derive(Copy)
+pub struct AttackRequest {
+    /// The target entity id, or 0 to adopt the nearest entity that appears
+    /// within `near_radius` of `near`. A command line names a coordinate, not
+    /// an id: only the server knows which id it just spawned.
+    pub entity: u32
+    pub near_x: f64
+    pub near_y: f64
+    pub near_z: f64
+    pub near_radius: f64
+    /// The weapon the caller believes the bot holds, for the cooldown the
+    /// client paces its swings with.
+    pub weapon: combat.WeaponKind
+    pub swings: u32
+    /// Ticks between swings. 0 derives it from the weapon's attack speed.
+    pub interval_ticks: u32
+    /// Ticks of `use_item` after the last swing: 32 is a full meal or potion.
+    pub use_item_ticks: u32
+}
+
+@derive(Copy, Eq)
+priv enum AttackPhase {
+    Swinging
+    Using
+    Settling
+    Done
+}
+
+/// What one live attack run measured.
+pub struct AttackReport {
+    pub entity: u32
+    pub swings: u32
+    pub interval_ticks: u32
+    /// `combat.attack_delay_ms` for the requested weapon, in ms.
+    pub predicted_delay_ms: f64
+    /// The server's own generic.attack_speed for this player, base and after
+    /// modifiers. `has_attack_speed` is false when no attribute packet named it.
+    pub has_attack_speed: bool
+    pub attack_speed_base: f64
+    pub attack_speed_value: f64
+    /// `combat.attack_delay_ms` for the server's attack speed, in ms.
+    pub server_delay_ms: f64
+    pub damage_events: u64
+    pub damage_on_target: u64
+    /// True when the target id was adopted from a spawn packet rather than
+    /// named on the command line.
+    pub adopted: bool
+    /// Spawn packets the session saw while looking for the target.
+    pub spawns_seen: u64
+    /// Attribute packets seen, and how many of them named this player.
+    pub attribute_packets: u64
+    pub self_attribute_packets: u64
+    /// The entity id the server gave this player, 0 when login never said.
+    pub self_entity: i32
+    /// True when the target left the world mid-run: the swings that were left
+    /// had nothing to hit, so stopping early is the correct end, not a failure.
+    pub target_gone: bool
+    /// Ticks from a swing to the first damage event it caused, -1 when none.
+    pub damage_latency_min: i32
+    pub damage_latency_max: i32
+    pub knockbacks: u64
+    pub hurts: u64
+    pub self_hurts: u64
+    pub animations: u64
+    pub health_updates: u64
+    pub use_item_ticks: u32
+    pub released: bool
+    pub last_swing_tick: i32
+    pub last_damage_tick: i32
+}
+
+@derive(Copy)
+priv struct AttackState {
+    req: AttackRequest,
+    phase: AttackPhase,
+    tick: u32,
+    interval: u32,
+    swings: u32,
+    next_swing: u32,
+    last_swing_tick: i32,
+    damage_events: u64,
+    damage_on_target: u64,
+    latency_min: i32,
+    latency_max: i32,
+    knockbacks: u64,
+    hurts: u64,
+    self_hurts: u64,
+    animations: u64,
+    health_updates: u64,
+    has_attack_speed: bool,
+    attack_speed_base: f64,
+    attack_speed_value: f64,
+    adopted: bool,
+    spawns_seen: u64,
+    attribute_packets: u64,
+    self_attribute_packets: u64,
+    target_gone: bool,
+    use_started: u32,
+    released: bool,
+    settle: u64,
+    last_damage_tick: i32,
+}
+
+/// The ticks between two swings for a weapon: the vanilla cooldown
+/// (`1000 / attack_speed` ms) floored to whole ticks, never below one. Floored
+/// is right because the strength scale reaches 1.0 on the tick before the exact
+/// delay for every weapon the table holds.
+pub fn swing_interval_ticks(weapon: combat.WeaponKind) -> u32 {
+    let delay = combat.attack_delay_ms(combat.weapon_attack_speed(weapon))
+    let ticks = (delay / 50.0f64).floor().to_u64()
+    if ticks < 1u64 {
+        1u32
+    } else {
+        ticks.to_u32()
+    }
+}
+
+fn attack_state_new(req: AttackRequest) -> AttackState {
+    let interval = if req.interval_ticks == 0u32 { swing_interval_ticks(req.weapon) } else { req.interval_ticks }
+    AttackState {
+        req: req,
+        phase: AttackPhase.Swinging,
+        tick: 0u32,
+        interval: interval,
+        swings: 0u32,
+        next_swing: 1u32,
+        last_swing_tick: -1i32,
+        damage_events: 0u64,
+        damage_on_target: 0u64,
+        latency_min: -1i32,
+        latency_max: -1i32,
+        knockbacks: 0u64,
+        hurts: 0u64,
+        self_hurts: 0u64,
+        animations: 0u64,
+        health_updates: 0u64,
+        has_attack_speed: false,
+        attack_speed_base: 0.0f64,
+        attack_speed_value: 0.0f64,
+        adopted: false,
+        spawns_seen: 0u64,
+        attribute_packets: 0u64,
+        self_attribute_packets: 0u64,
+        target_gone: false,
+        use_started: 0u32,
+        released: false,
+        settle: 0u64,
+        last_damage_tick: -1i32,
+    }
+}
+
+/// Builds the report. The player's entity id is read from the session rather
+/// than latched out of an attribute packet: login is what names the player, and
+/// a run whose attribute packet never arrived still has to say which entity it
+/// was measuring.
+fn attack_report(world: WorldSession, st: AttackState) -> AttackReport {
+    let server_delay = if st.has_attack_speed && st.attack_speed_value > 0.0f64 {
+        combat.attack_delay_ms(st.attack_speed_value)
+    } else {
+        0.0f64
+    }
+    AttackReport {
+        entity: st.req.entity,
+        swings: st.swings,
+        interval_ticks: st.interval,
+        predicted_delay_ms: combat.attack_delay_ms(combat.weapon_attack_speed(st.req.weapon)),
+        has_attack_speed: st.has_attack_speed,
+        attack_speed_base: st.attack_speed_base,
+        attack_speed_value: st.attack_speed_value,
+        server_delay_ms: server_delay,
+        damage_events: st.damage_events,
+        damage_on_target: st.damage_on_target,
+        adopted: st.adopted,
+        spawns_seen: st.spawns_seen,
+        attribute_packets: st.attribute_packets,
+        self_attribute_packets: st.self_attribute_packets,
+        self_entity: WorldSession.self_entity(world),
+        target_gone: st.target_gone,
+        damage_latency_min: st.latency_min,
+        damage_latency_max: st.latency_max,
+        knockbacks: st.knockbacks,
+        hurts: st.hurts,
+        self_hurts: st.self_hurts,
+        animations: st.animations,
+        health_updates: st.health_updates,
+        use_item_ticks: st.req.use_item_ticks,
+        released: st.released,
+        last_swing_tick: st.last_swing_tick,
+        last_damage_tick: st.last_damage_tick,
+    }
+}
+
+fn note_damage(mut st: AttackState) {
+    st.damage_on_target = st.damage_on_target + 1u64
+    st.last_damage_tick = st.tick.to_i32()
+    if st.last_swing_tick >= 0i32 {
+        let latency = st.tick.to_i32() - st.last_swing_tick
+        if st.latency_min < 0i32 || latency < st.latency_min {
+            st.latency_min = latency
+        }
+        if latency > st.latency_max {
+            st.latency_max = latency
+        }
+        // One damage event per swing: clearing the swing tick keeps a sweep or
+        // a second hit from being counted against the same attack.
+        st.last_swing_tick = -1i32
+    }
+}
+
+/// False for the entity types a server disconnects a client for attacking:
+/// arrow, experience_orb, item, spectral_arrow and trident, by registry id.
+fn attackable(entity_type: u32) -> bool {
+    entity_type != 6u32 && entity_type != 49u32 && entity_type != 71u32 && entity_type != 123u32 && entity_type != 135u32
+}
+
+fn attack_event(mut world: WorldSession, mut st: AttackState, event: mc_proto.PlayEvent) -> mc_proto.PlayApply {
+    match event {
+        mc_proto.PlayEvent.EntityAttributes { entity_id, values } => {
+            st.attribute_packets = st.attribute_packets + 1u64
+            // Straight from the session: the player's id is what play login
+            // said, so this does not depend on an earlier attribute packet
+            // having been seen (or on which packet happened to arrive first).
+            let self_entity = WorldSession.self_entity(world)
+            if std.u32.to_i32(entity_id) == self_entity {
+                st.self_attribute_packets = st.self_attribute_packets + 1u64
+                for value in values {
+                    if value.key == mc_proto.PLAY_ATTRIBUTE_ATTACK_SPEED {
+                        st.has_attack_speed = true
+                        st.attack_speed_base = value.base
+                        st.attack_speed_value = value.value
+                    }
+                }
+            }
+            mc_proto.PlayApply.Ok
+        },
+        mc_proto.PlayEvent.DamageEvent { entity_id, .. } => {
+            st.damage_events = st.damage_events + 1u64
+            if entity_id == st.req.entity {
+                note_damage(mut st)
+            }
+            mc_proto.PlayApply.Ok
+        },
+        mc_proto.PlayEvent.EntityVelocity { entity_id, .. } => {
+            if entity_id == st.req.entity {
+                st.knockbacks = st.knockbacks + 1u64
+            }
+            mc_proto.PlayApply.Ok
+        },
+        mc_proto.PlayEvent.HurtAnimation { entity_id, .. } => {
+            st.hurts = st.hurts + 1u64
+            let self_entity = WorldSession.self_entity(world)
+            if std.u32.to_i32(entity_id) == self_entity && self_entity != 0i32 {
+                st.self_hurts = st.self_hurts + 1u64
+            }
+            mc_proto.PlayApply.Ok
+        },
+        mc_proto.PlayEvent.Animation(animation) => {
+            st.animations = st.animations + 1u64
+            let _ = animation
+            mc_proto.PlayApply.Ok
+        },
+        mc_proto.PlayEvent.SpawnEntity { entity_id, entity_type, x, y, z } => {
+            st.spawns_seen = st.spawns_seen + 1u64
+            if st.req.entity == 0u32 && !st.adopted && attackable(entity_type) {
+                let dx = x - st.req.near_x
+                let dy = y - st.req.near_y
+                let dz = z - st.req.near_z
+                let r = st.req.near_radius
+                if dx * dx + dy * dy + dz * dz <= r * r {
+                    st.req.entity = entity_id
+                    st.adopted = true
+                }
+            }
+            mc_proto.PlayApply.Ok
+        },
+        mc_proto.PlayEvent.EntityDestroy { entity_ids } => {
+            for id in entity_ids {
+                if id == st.req.entity {
+                    // The target died: nothing left to hit, so the run settles
+                    // with what it already measured.
+                    st.target_gone = true
+                    st.phase = AttackPhase.Settling
+                }
+            }
+            mc_proto.PlayApply.Ok
+        },
+        other => WorldSession.apply_event(mut world, other),
+    }
+}
+
+fn attack_tick(mut world: WorldSession, mut st: AttackState) -> mc_proto.PlayReply {
+    st.tick = st.tick + 1u32
+    match st.phase {
+        AttackPhase.Swinging => {
+            // A swing before the server has placed this player would land on a
+            // bot the server still thinks is at spawn, so the run waits for the
+            // first position packet.
+            if !WorldSession.has_position(world) {
+                return mc_proto.PlayReply.Ok
+            }
+            if st.req.entity == 0u32 && !st.adopted {
+                // Still waiting for a spawn packet to name the target. A run
+                // that never sees one ends here instead of swinging at id 0.
+                if st.tick > st.next_swing + ATTACK_TARGET_GRACE_TICKS {
+                    st.phase = AttackPhase.Done
+                    return mc_proto.PlayReply.Done
+                }
+                return mc_proto.PlayReply.Ok
+            }
+            if st.swings < st.req.swings && st.tick >= st.next_swing {
+                st.swings = st.swings + 1u32
+                st.last_swing_tick = st.tick.to_i32()
+                st.next_swing = st.tick + st.interval
+                return mc_proto.PlayReply.Send(mc_proto.encode_play_attack(st.req.entity))
+            }
+            if st.swings >= st.req.swings && st.tick >= st.next_swing {
+                if st.req.use_item_ticks == 0u32 {
+                    st.phase = AttackPhase.Settling
+                    return mc_proto.PlayReply.Ok
+                }
+                // The use starts here and sends its one `use_item` now. The
+                // vanilla client sends that packet once when the key goes down
+                // and nothing while it is held; re-sending it every tick is not
+                // what it does, and the release below is what ends the use.
+                st.phase = AttackPhase.Using
+                st.use_started = st.tick
+                match use_item_packet(st.tick) {
+                    Result.Ok { value: body } => return mc_proto.PlayReply.Send(body),
+                    Result.Err { .. } => return mc_proto.PlayReply.Ok,
+                }
+            }
+            mc_proto.PlayReply.Ok
+        },
+        AttackPhase.Using => {
+            // The use is held here and nothing is re-sent: the window ends on
+            // `use_started + use_item_ticks`, and the release is the only packet
+            // this phase produces.
+            if st.tick - st.use_started >= st.req.use_item_ticks {
+                st.released = true
+                st.phase = AttackPhase.Settling
+                match release_use_packet(st.tick) {
+                    Result.Ok { value: body } => return mc_proto.PlayReply.Send(body),
+                    Result.Err { .. } => return mc_proto.PlayReply.Ok,
+                }
+            }
+            mc_proto.PlayReply.Ok
+        },
+        AttackPhase.Settling => {
+            st.settle = st.settle + 1u64
+            if st.settle > ATTACK_SETTLE_TICKS {
+                st.phase = AttackPhase.Done
+                return mc_proto.PlayReply.Done
+            }
+            mc_proto.PlayReply.Ok
+        },
+        AttackPhase.Done => mc_proto.PlayReply.Done,
+    }
+}
+
+fn attack_input(mut world: WorldSession, mut st: AttackState, input: mc_proto.PlayInput) -> mc_proto.PlayReply {
+    match input {
+        .Event(event) => {
+            let applied = attack_event(mut world, mut st, event)
+            if applied == mc_proto.PlayApply.BadChunk {
+                return mc_proto.PlayReply.BadChunk
+            }
+            mc_proto.PlayReply.Ok
+        },
+        .Tick => attack_tick(mut world, mut st),
+    }
+}
+
+/// What a live attack run leaves behind.
+pub struct AttackOutcome {
+    pub info: LiveInfo
+    pub report: AttackReport
+}
+
+/// Drives one attack run over an already connected link.
+pub fn run_attack_on_link(
+    link: mc_proto.WireLink, host: str, port: u16, user: str,
+    heartbeat_ns: u64, deadline: Option<u64>, req: AttackRequest
+) -> AttackOutcome needs { mc_proto.Wire, std.tasks.Tasks, std.sys.Clock } fails { ConnectFailure } {
+    let world = WorldSession.new()
+    let st = attack_state_new(req)
+    let answer: Result<mc_proto.SessionReport, ConnectFailure> = try {
+        let report = mc_proto.run_session_loop(
+            link, host, port, user, heartbeat_ns, deadline, Option.None, LIVE_TICK_NS,
+            { |input| attack_input(mut world, mut st, input) }
+        )?
+        Result.Ok { value: report }
+    } catch {
+        e => Result.Err { error: from_session_error(e) }
+    }
+    match answer {
+        Result.Ok { value: report } => {
+            if !reached_play(report) {
+                fail ConnectFailure.NoSession
+            }
+            AttackOutcome { info: live_info(world, report), report: attack_report(world, st) }
+        },
+        Result.Err { error } => fail error,
+    }
+}
+
+/// Opens an offline-mode connection and attacks one entity.
+pub fn connect_attack_offline(
+    host: str, port: u16, user: str, duration_ms: u64, req: AttackRequest
+) -> AttackOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ConnectFailure } {
+    provide { mc_proto.Wire = mc_proto.Wire.Tcp } {
+        let world = WorldSession.new()
+        let st = attack_state_new(req)
+        let answer: Result<mc_proto.SessionReport, ConnectFailure> = try {
+            let deadline = session_deadline(duration_ms, std.sys.Clock.now())
+            let report = mc_proto.run_offline_loop(
+                host, port, user, HEARTBEAT_NS, deadline, Option.None, LIVE_TICK_NS,
+                { |input| attack_input(mut world, mut st, input) }
+            )?
+            Result.Ok { value: report }
+        } catch {
+            e => Result.Err { error: from_session_error(e) }
+        }
+        match answer {
+            Result.Ok { value: report } => {
+                if !reached_play(report) {
+                    fail ConnectFailure.NoSession
+                }
+                AttackOutcome { info: live_info(world, report), report: attack_report(world, st) }
+            },
+            Result.Err { error } => fail error,
+        }
+    }
+}
+
+// ── particles ───────────────────────────────────────────────────────────────
+
+/// The internal particle kind and data word one decoded `world_particles`
+/// burst maps to. A registry id with no modelled kind is still counted, as
+/// KIND_UNKNOWN: dropping it would make the capture rate look better than it
+/// is.
+@derive(Copy)
+priv struct ParticleSeed {
+    kind: u16
+    data: u32
+}
+
+fn particle_seed(p: mc_proto.PlayParticle) -> ParticleSeed {
+    match p {
+        mc_proto.PlayParticle.Flame => ParticleSeed { kind: particles.KIND_FLAME, data: 0u32 },
+        mc_proto.PlayParticle.SmallFlame => ParticleSeed { kind: particles.KIND_FLAME, data: 0u32 },
+        mc_proto.PlayParticle.Smoke => ParticleSeed { kind: particles.KIND_SMOKE, data: 0u32 },
+        mc_proto.PlayParticle.LargeSmoke => ParticleSeed { kind: particles.KIND_SMOKE, data: 0u32 },
+        mc_proto.PlayParticle.WhiteSmoke => ParticleSeed { kind: particles.KIND_SMOKE, data: 0u32 },
+        mc_proto.PlayParticle.Crit => ParticleSeed { kind: particles.KIND_CRIT, data: 0u32 },
+        mc_proto.PlayParticle.EnchantedHit => ParticleSeed { kind: particles.KIND_ENCHANTED_CRIT, data: 0u32 },
+        mc_proto.PlayParticle.Effect { color, .. } => ParticleSeed { kind: particles.KIND_EFFECT, data: std.i32.to_u32(color) },
+        mc_proto.PlayParticle.InstantEffect => ParticleSeed { kind: particles.KIND_EFFECT, data: 0u32 },
+        mc_proto.PlayParticle.Splash => ParticleSeed { kind: particles.KIND_WATER_SPLASH, data: 0u32 },
+        mc_proto.PlayParticle.Trail => ParticleSeed { kind: particles.KIND_TRAIL, data: 0u32 },
+        mc_proto.PlayParticle.Dust { color, .. } => ParticleSeed { kind: particles.KIND_REDSTONE, data: std.i32.to_u32(color) },
+        mc_proto.PlayParticle.DustColorTransition { from_color, .. } => ParticleSeed { kind: particles.KIND_REDSTONE, data: std.i32.to_u32(from_color) },
+        mc_proto.PlayParticle.CampfireCosySmoke => ParticleSeed { kind: particles.KIND_CAMPFIRE_SMOKE, data: 0u32 },
+        mc_proto.PlayParticle.CampfireSignalSmoke => ParticleSeed { kind: particles.KIND_CAMPFIRE_SMOKE, data: 0u32 },
+        mc_proto.PlayParticle.Soul => ParticleSeed { kind: particles.KIND_SOUL_SMOKE, data: 0u32 },
+        mc_proto.PlayParticle.SoulFireFlame => ParticleSeed { kind: particles.KIND_SOUL_SMOKE, data: 0u32 },
+        mc_proto.PlayParticle.Portal => ParticleSeed { kind: particles.KIND_PORTAL, data: 0u32 },
+        mc_proto.PlayParticle.ReversePortal => ParticleSeed { kind: particles.KIND_PORTAL, data: 0u32 },
+        mc_proto.PlayParticle.DrippingWater => ParticleSeed { kind: particles.KIND_DRIPPING_WATER, data: 0u32 },
+        mc_proto.PlayParticle.FallingWater => ParticleSeed { kind: particles.KIND_DRIPPING_WATER, data: 0u32 },
+        mc_proto.PlayParticle.DrippingLava => ParticleSeed { kind: particles.KIND_DRIPPING_LAVA, data: 0u32 },
+        mc_proto.PlayParticle.FallingLava => ParticleSeed { kind: particles.KIND_DRIPPING_LAVA, data: 0u32 },
+        mc_proto.PlayParticle.Heart => ParticleSeed { kind: particles.KIND_HEART, data: 0u32 },
+        mc_proto.PlayParticle.TotemOfUndying => ParticleSeed { kind: particles.KIND_TOTEM, data: 0u32 },
+        mc_proto.PlayParticle.Block(state) => ParticleSeed { kind: particles.KIND_BLOCK_DEBRIS, data: state },
+        mc_proto.PlayParticle.BlockMarker(state) => ParticleSeed { kind: particles.KIND_BLOCK_DEBRIS, data: state },
+        mc_proto.PlayParticle.FallingDust(state) => ParticleSeed { kind: particles.KIND_BLOCK_DEBRIS, data: state },
+        mc_proto.PlayParticle.BlockCrumble(state) => ParticleSeed { kind: particles.KIND_BLOCK_DEBRIS, data: state },
+        _ => ParticleSeed { kind: particles.KIND_UNKNOWN, data: 0u32 },
+    }
+}
+
+/// What one particle session measured.
+pub struct ParticleReport {
+    /// Decoded `world_particles` packets.
+    pub level_particles: u64
+    /// Decoded `world_event` packets.
+    pub world_events: u64
+    /// Decoded `entity_status` packets.
+    pub entity_status: u64
+    /// Decoded `animation` packets.
+    pub animations: u64
+    /// Particles pushed into the ring by the four server event sources.
+    /// Ambient synthesis is counted separately in `ambient`.
+    pub captured: u64
+    /// Ring entries the buffer had to drop (overwritten before expiring).
+    pub overwritten: u64
+    /// Clusters the last clustering pass found.
+    pub clusters: u64
+    /// The most clusters any pass found, and how many passes saw any particle
+    /// at all. A pass after the last particle expired finds nothing, so the
+    /// peak is what says whether clustering ever had work to do.
+    pub cluster_peak: u64
+    pub cluster_passes_with_particles: u64
+    pub cluster_passes: u64
+    pub cluster_total_us: u64
+    pub cluster_max_us: u64
+    pub cluster_median_us: u64
+    /// Particle count per modelled kind, indexed by kind id. Server-sourced
+    /// particles only.
+    pub kinds: Vec<u64>
+    /// Ambient particles the local synthesizer pushed.
+    pub ambient: u64
+    /// Ambient particle count per modelled kind, indexed by kind id.
+    pub ambient_kinds: Vec<u64>
+    /// Every world_event effect id seen, in arrival order.
+    pub world_event_ids: Vec<i32>
+    /// Every animation id seen, in arrival order.
+    pub animation_ids: Vec<u8>
+    /// Every entity_status id seen, in arrival order.
+    pub entity_event_ids: Vec<u8>
+}
+
+priv struct ParticleState {
+    tick: u32,
+    level_particles: u64,
+    world_events: u64,
+    entity_status: u64,
+    animations: u64,
+    captured: u64,
+    clusters: u64,
+    cluster_peak: u64,
+    cluster_passes_with_particles: u64,
+    cluster_passes: u64,
+    cluster_total_us: u64,
+    cluster_max_us: u64,
+    last_us: u64,
+    samples: u32,
+    world_event_ids: Vec<i32>,
+    animation_ids: Vec<u8>,
+    entity_event_ids: Vec<u8>,
+    kind_counts: Vec<u64>,
+    synth: particles.AmbientSynthesizer,
+    blocks: AmbientCache,
+}
+
+fn particle_state_new() -> ParticleState {
+    let kinds = Vec.with_capacity<u64>(PARTICLE_KIND_SLOTS)
+    let i = 0u64
+    while i < PARTICLE_KIND_SLOTS {
+        kinds.push(0u64)
+        i = i + 1u64
+    }
+    ParticleState {
+        tick: 0u32,
+        level_particles: 0u64,
+        world_events: 0u64,
+        entity_status: 0u64,
+        animations: 0u64,
+        captured: 0u64,
+        clusters: 0u64,
+        cluster_peak: 0u64,
+        cluster_passes_with_particles: 0u64,
+        cluster_passes: 0u64,
+        cluster_total_us: 0u64,
+        cluster_max_us: 0u64,
+        last_us: 0u64,
+        samples: 0u32,
+        world_event_ids: Vec.new<i32>(),
+        animation_ids: Vec.new<u8>(),
+        entity_event_ids: Vec.new<u8>(),
+        kind_counts: kinds,
+        synth: particles.AmbientSynthesizer.new(),
+        blocks: AmbientCache.new(),
+    }
+}
+
+/// Cap on the retained id lists: a run that captures thousands of events only
+/// needs the first few hundred to show what the server sent.
+pub const PARTICLE_ID_LOG_CAP: u64 = 256u64
+
+fn note_kind(mut st: ParticleState, kind: u16, added: u64) {
+    let slot = std.u16.to_u64(kind)
+    if slot < PARTICLE_KIND_SLOTS {
+        st.kind_counts[slot] = st.kind_counts[slot] + added
+    }
+}
+
+fn particle_event(
+    mut world: WorldSession, mut buf: particles.ParticleBuffer, mut st: ParticleState, event: mc_proto.PlayEvent
+) -> mc_proto.PlayApply {
+    match event {
+        mc_proto.PlayEvent.WorldParticles(burst) => {
+            let seed = particle_seed(burst.particle)
+            let ev = particles.LevelParticles {
+                kind: seed.kind,
+                long_distance: burst.long_distance,
+                always_show: burst.always_show,
+                x: burst.x,
+                y: burst.y,
+                z: burst.z,
+                offset_x: burst.offset_x,
+                offset_y: burst.offset_y,
+                offset_z: burst.offset_z,
+                velocity_offset: burst.velocity_offset,
+                amount: burst.amount,
+                data: seed.data,
+            }
+            let added = particles.apply_level_particles(mut buf, ev, st.tick)
+            st.level_particles = st.level_particles + 1u64
+            st.captured = st.captured + added
+            note_kind(mut st, seed.kind, added)
+            mc_proto.PlayApply.Ok
+        },
+        mc_proto.PlayEvent.WorldEvent(event) => {
+            let ev = particles.WorldEvent {
+                effect_id: event.effect_id,
+                x: event.location.x,
+                y: event.location.y,
+                z: event.location.z,
+                data: event.data,
+                global: event.global,
+            }
+            let added = particles.apply_world_event(mut buf, ev, st.tick)
+            st.world_events = st.world_events + 1u64
+            st.captured = st.captured + added
+            if st.world_event_ids.len() < PARTICLE_ID_LOG_CAP {
+                st.world_event_ids.push(event.effect_id)
+            }
+            // The effect id decides the kind, so the counts are derived from
+            // the same rule the expansion uses.
+            if particles.is_potion_splash(event.effect_id) {
+                note_kind(mut st, particles.KIND_EFFECT, added)
+            } else if event.effect_id == particles.WORLD_EVENT_BLOCK_BREAK {
+                note_kind(mut st, particles.KIND_BLOCK_DEBRIS, added)
+            }
+            mc_proto.PlayApply.Ok
+        },
+        mc_proto.PlayEvent.EntityStatus(status) => {
+            let anchor_x = WorldSession.pos_x(world).to_f32()
+            let anchor_y = WorldSession.pos_y(world).to_f32()
+            let anchor_z = WorldSession.pos_z(world).to_f32()
+            let id = status.entity_status
+            let ev = particles.EntityEvent {
+                entity_id: status.entity_id,
+                event_id: match id >= 0i8 {
+                    true => std.i8.to_u8(id),
+                    false => 0u8,
+                },
+            }
+            let added = particles.apply_entity_event(mut buf, ev, anchor_x, anchor_y, anchor_z, st.tick)
+            st.entity_status = st.entity_status + 1u64
+            st.captured = st.captured + added
+            if st.entity_event_ids.len() < PARTICLE_ID_LOG_CAP {
+                st.entity_event_ids.push(ev.event_id)
+            }
+            if ev.event_id == particles.ENTITY_EVENT_HEARTS {
+                note_kind(mut st, particles.KIND_HEART, added)
+            } else if ev.event_id == particles.ENTITY_EVENT_TOTEM {
+                note_kind(mut st, particles.KIND_TOTEM, added)
+            }
+            mc_proto.PlayApply.Ok
+        },
+        mc_proto.PlayEvent.Animation(animation) => {
+            let anchor_x = WorldSession.pos_x(world).to_f32()
+            let anchor_y = WorldSession.pos_y(world).to_f32()
+            let anchor_z = WorldSession.pos_z(world).to_f32()
+            let ev = particles.EntityAnimation {
+                entity_id: std.u32.to_i32(animation.entity_id),
+                animation: animation.animation,
+            }
+            let added = particles.apply_entity_animation(mut buf, ev, anchor_x, anchor_y, anchor_z, st.tick)
+            st.animations = st.animations + 1u64
+            st.captured = st.captured + added
+            if st.animation_ids.len() < PARTICLE_ID_LOG_CAP {
+                st.animation_ids.push(animation.animation)
+            }
+            if animation.animation == particles.ENTITY_ANIMATION_CRIT {
+                note_kind(mut st, particles.KIND_CRIT, added)
+            } else if animation.animation == particles.ENTITY_ANIMATION_ENCHANTED_CRIT {
+                note_kind(mut st, particles.KIND_ENCHANTED_CRIT, added)
+            }
+            mc_proto.PlayApply.Ok
+        },
+        other => WorldSession.apply_event(mut world, other),
+    }
+}
+
+/// Sorts the cluster timings so the median can be read off. The sample list is
+/// short (one entry per second of session), so an insertion sort is enough and
+/// keeps the session free of an allocation-heavy sort path.
+fn median_us(samples: Vec<u64>) -> u64 {
+    let n = samples.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let sorted = Vec.with_capacity<u64>(n)
+    for value in samples {
+        sorted.push(value)
+    }
+    let i = 1u64
+    while i < n {
+        let v = sorted[i]
+        let j = i
+        while j > 0u64 && sorted[j - 1u64] > v {
+            sorted[j] = sorted[j - 1u64]
+            j = j - 1u64
+        }
+        sorted[j] = v
+        i = i + 1u64
+    }
+    sorted[n / 2u64]
+}
+
+/// Emits this tick's ambient particles into the buffer the server's particles
+/// share, once the server has told us where the player is.
+fn ambient_tick(world: WorldSession, mut buf: particles.ParticleBuffer, mut st: ParticleState) {
+    if !WorldSession.has_position(world) {
+        return
+    }
+    let cx = WorldSession.pos_x(world)
+    let cy = WorldSession.pos_y(world)
+    let cz = WorldSession.pos_z(world)
+    AmbientCache.refresh(mut st.blocks, world, cx, cy, cz, particles.AmbientSynthesizer.radius(st.synth), st.tick)
+    provide { particles.WorldBlocks = AmbientWorldBlocks(st.blocks) } {
+        let _ = particles.AmbientSynthesizer.synthesize(mut st.synth, mut buf, cx, cy, cz, st.tick)
+    }
+}
+
+fn particle_tick(
+    mut world: WorldSession, mut buf: particles.ParticleBuffer, mut cl: particles.Clusterer, mut st: ParticleState
+) -> mc_proto.PlayReply needs { std.sys.Clock } {
+    st.tick = st.tick + 1u32
+    ambient_tick(world, mut buf, mut st)
+    if st.tick % PARTICLE_CLUSTER_PERIOD == 0u32 {
+        let started = std.sys.Clock.now()
+        let found = particles.cluster_tick(mut cl, buf, st.tick)
+        let spent_ns = std.sys.Clock.now() - started
+        let us = spent_ns / 1000u64
+        st.clusters = found
+        if found > st.cluster_peak {
+            st.cluster_peak = found
+        }
+        if found > 0u64 {
+            st.cluster_passes_with_particles = st.cluster_passes_with_particles + 1u64
+        }
+        st.cluster_passes = st.cluster_passes + 1u64
+        st.cluster_total_us = st.cluster_total_us + us
+        if us > st.cluster_max_us {
+            st.cluster_max_us = us
+        }
+        st.last_us = us
+        st.samples = st.samples + 1u32
+    }
+    let _ = world
+    mc_proto.PlayReply.Ok
+}
+
+fn particle_input(
+    mut world: WorldSession, mut buf: particles.ParticleBuffer, mut cl: particles.Clusterer,
+    mut st: ParticleState, mut samples: Vec<u64>, input: mc_proto.PlayInput
+) -> mc_proto.PlayReply needs { std.sys.Clock } {
+    match input {
+        .Event(event) => {
+            let applied = particle_event(mut world, mut buf, mut st, event)
+            if applied == mc_proto.PlayApply.BadChunk {
+                return mc_proto.PlayReply.BadChunk
+            }
+            mc_proto.PlayReply.Ok
+        },
+        .Tick => {
+            let before = st.cluster_passes
+            let reply = particle_tick(mut world, mut buf, mut cl, mut st)
+            if st.cluster_passes > before {
+                samples.push(st.last_us)
+            }
+            reply
+        },
+    }
+}
+
+/// What a particle session leaves behind.
+pub struct ParticleOutcome {
+    pub info: LiveInfo
+    pub report: ParticleReport
+}
+
+fn particle_report(move st: ParticleState, buf: particles.ParticleBuffer, samples: Vec<u64>) -> ParticleReport {
+    let ambient_kinds = Vec.with_capacity<u64>(PARTICLE_KIND_SLOTS)
+    let ak = 0u64
+    while ak < PARTICLE_KIND_SLOTS {
+        ambient_kinds.push(particles.AmbientSynthesizer.kind_emitted(st.synth, std.u64.to_u16(ak)))
+        ak = ak + 1u64
+    }
+    ParticleReport {
+        level_particles: st.level_particles,
+        world_events: st.world_events,
+        entity_status: st.entity_status,
+        animations: st.animations,
+        captured: st.captured,
+        overwritten: particles.ParticleBuffer.overwritten(buf),
+        clusters: st.clusters,
+        cluster_peak: st.cluster_peak,
+        cluster_passes_with_particles: st.cluster_passes_with_particles,
+        cluster_passes: st.cluster_passes,
+        cluster_total_us: st.cluster_total_us,
+        cluster_max_us: st.cluster_max_us,
+        cluster_median_us: median_us(samples),
+        kinds: st.kind_counts,
+        ambient: particles.AmbientSynthesizer.emitted(st.synth),
+        ambient_kinds: ambient_kinds,
+        world_event_ids: st.world_event_ids,
+        animation_ids: st.animation_ids,
+        entity_event_ids: st.entity_event_ids,
+    }
+}
+
+/// Drives one particle session over an already connected link.
+pub fn run_particles_on_link(
+    link: mc_proto.WireLink, host: str, port: u16, user: str,
+    heartbeat_ns: u64, deadline: Option<u64>
+) -> ParticleOutcome needs { mc_proto.Wire, std.tasks.Tasks, std.sys.Clock } fails { ConnectFailure } {
+    let world = WorldSession.new()
+    let buf = particles.ParticleBuffer.new()
+    let cl = particles.Clusterer.new()
+    let st = particle_state_new()
+    let samples = Vec.with_capacity<u64>(1024u64)
+    let answer: Result<mc_proto.SessionReport, ConnectFailure> = try {
+        let report = mc_proto.run_session_loop(
+            link, host, port, user, heartbeat_ns, deadline, Option.None, LIVE_TICK_NS,
+            { |input| particle_input(mut world, mut buf, mut cl, mut st, mut samples, input) }
+        )?
+        Result.Ok { value: report }
+    } catch {
+        e => Result.Err { error: from_session_error(e) }
+    }
+    match answer {
+        Result.Ok { value: report } => {
+            if !reached_play(report) {
+                fail ConnectFailure.NoSession
+            }
+            ParticleOutcome { info: live_info(world, report), report: particle_report(move st, buf, samples) }
+        },
+        Result.Err { error } => fail error,
+    }
+}
+
+/// Opens an offline-mode connection and records every particle the server
+/// sends for `duration_ms`.
+pub fn connect_particles_offline(
+    host: str, port: u16, user: str, duration_ms: u64
+) -> ParticleOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ConnectFailure } {
+    provide { mc_proto.Wire = mc_proto.Wire.Tcp } {
+        let world = WorldSession.new()
+        let buf = particles.ParticleBuffer.new()
+        let cl = particles.Clusterer.new()
+        let st = particle_state_new()
+        let samples = Vec.with_capacity<u64>(1024u64)
+        let answer: Result<mc_proto.SessionReport, ConnectFailure> = try {
+            let deadline = session_deadline(duration_ms, std.sys.Clock.now())
+            let report = mc_proto.run_offline_loop(
+                host, port, user, HEARTBEAT_NS, deadline, Option.None, LIVE_TICK_NS,
+                { |input| particle_input(mut world, mut buf, mut cl, mut st, mut samples, input) }
+            )?
+            Result.Ok { value: report }
+        } catch {
+            e => Result.Err { error: from_session_error(e) }
+        }
+        match answer {
+            Result.Ok { value: report } => {
+                if !reached_play(report) {
+                    fail ConnectFailure.NoSession
+                }
+                ParticleOutcome { info: live_info(world, report), report: particle_report(move st, buf, samples) }
+            },
+            Result.Err { error } => fail error,
+        }
+    }
+}
+
+// ── name lookups the command line shares ────────────────────────────────────
+//
+// The CLI takes item names as a user types them (`iron_pickaxe`), so the
+// mapping from a name to the mining/combat model lives here next to the models
+// instead of in the command table. A name that is not in the tables comes back
+// as None and the command refuses it with the names it does accept.
+
+fn tier_of(prefix: str) -> Option<interact.Tier> {
+    if prefix == "wooden" {
+        Option.Some(interact.Tier.Wood)
+    } else if prefix == "golden" {
+        Option.Some(interact.Tier.Gold)
+    } else if prefix == "stone" {
+        Option.Some(interact.Tier.Stone)
+    } else if prefix == "iron" {
+        Option.Some(interact.Tier.Iron)
+    } else if prefix == "diamond" {
+        Option.Some(interact.Tier.Diamond)
+    } else if prefix == "netherite" {
+        Option.Some(interact.Tier.Netherite)
+    } else {
+        Option.None
+    }
+}
+
+fn tool_of(kind: interact.ToolKind, tier: interact.Tier) -> interact.Tool {
+    match kind {
+        interact.ToolKind.Pickaxe => interact.Tool.pickaxe(tier),
+        interact.ToolKind.Axe => interact.Tool.axe(tier),
+        interact.ToolKind.Shovel => interact.Tool.shovel(tier),
+        interact.ToolKind.Sword => interact.Tool.sword(tier),
+        interact.ToolKind.Hoe => interact.Tool.hoe(tier),
+        _ => interact.Tool.hand(),
+    }
+}
+
+/// The mining tool a `--tool` name stands for, with an Efficiency level.
+/// Accepted names: `hand`, `shears`, and `<tier>_<pickaxe|axe|shovel|hoe|sword>`
+/// for the six vanilla tiers.
+pub fn dig_tool(name: str, efficiency: u8) -> Option<interact.Tool> {
+    if name == "hand" {
+        return Option.Some(interact.Tool.with_efficiency(interact.Tool.hand(), efficiency))
+    }
+    if name == "shears" {
+        return Option.Some(interact.Tool.with_efficiency(interact.Tool.shears(), efficiency))
+    }
+    let parts = std.text.split(name, "_")
+    if parts.len() != 2u64 {
+        return Option.None
+    }
+    let tier = tier_of(parts[0])
+    let .Some(found) = tier else { return Option.None }
+    let suffix = parts[1]
+    let kind = if suffix == "pickaxe" {
+        interact.ToolKind.Pickaxe
+    } else if suffix == "axe" {
+        interact.ToolKind.Axe
+    } else if suffix == "shovel" {
+        interact.ToolKind.Shovel
+    } else if suffix == "hoe" {
+        interact.ToolKind.Hoe
+    } else if suffix == "sword" {
+        interact.ToolKind.Sword
+    } else {
+        return Option.None
+    }
+    Option.Some(interact.Tool.with_efficiency(tool_of(kind, found), efficiency))
+}
+
+/// The weapon a `--weapon` name stands for. The attack-speed table separates
+/// the axes by material (0.8 for wood and stone, 0.9 for iron, 1.0 above), so
+/// the name has to name the material too.
+pub fn attack_weapon(name: str) -> Option<combat.WeaponKind> {
+    if name == "hand" {
+        Option.Some(combat.WeaponKind.Hand)
+    } else if name == "sword" {
+        Option.Some(combat.WeaponKind.Sword)
+    } else if name == "trident" {
+        Option.Some(combat.WeaponKind.Trident)
+    } else if name == "wooden_axe" {
+        Option.Some(combat.WeaponKind.AxeWooden)
+    } else if name == "stone_axe" {
+        Option.Some(combat.WeaponKind.AxeStone)
+    } else if name == "iron_axe" {
+        Option.Some(combat.WeaponKind.AxeIron)
+    } else if name == "golden_axe" {
+        Option.Some(combat.WeaponKind.AxeGolden)
+    } else if name == "diamond_axe" || name == "netherite_axe" {
+        Option.Some(combat.WeaponKind.AxeDiamond)
+    } else if name == "pickaxe" || name == "wooden_pickaxe" || name == "stone_pickaxe"
+        || name == "iron_pickaxe" || name == "golden_pickaxe" || name == "diamond_pickaxe"
+        || name == "netherite_pickaxe" {
+        Option.Some(combat.WeaponKind.Pickaxe)
+    } else if name == "shovel" || name == "wooden_shovel" || name == "stone_shovel"
+        || name == "iron_shovel" || name == "golden_shovel" || name == "diamond_shovel"
+        || name == "netherite_shovel" {
+        Option.Some(combat.WeaponKind.Shovel)
+    } else {
+        Option.None
+    }
+}

@@ -21,6 +21,21 @@ pub struct PlayCloseWindow {
     pub window_id: u32
 }
 
+/// `open_window` (play, clientbound): a container opened. The title is decoded
+/// so the packet is checked to its end, and dropped.
+@derive(Copy, Eq)
+pub struct PlayOpenWindow {
+    pub window_id: u32
+    pub menu: u32
+}
+
+/// `set_player_inventory` (play, clientbound): one slot of the player's own
+/// inventory, outside any window. Slot 0..8 is the hotbar and 9..35 the rest.
+pub struct PlaySetPlayerInventory {
+    pub slot: u32
+    pub item: Slot
+}
+
 /// `acknowledge_player_digging` (play, clientbound): the server acknowledged
 /// a block-break sequence the client sent.
 pub struct PlayAckPlayerDigging {
@@ -92,6 +107,29 @@ pub fn get_play_close_window(input: [u8], at: u64) -> (PlayCloseWindow, u64) fai
 pub fn put_play_close_window(mut out: Vec<u8>, value: PlayCloseWindow) -> u64 {
     let start = out.len()
     put_var_u32(mut out, value.window_id)
+    out.len() - start
+}
+
+/// Reads an `open_window`.
+pub fn get_play_open_window(input: [u8], at: u64) -> (PlayOpenWindow, u64) fails { PlayError } {
+    let (window_id, p1) = play_get_var_u32(input, at)?
+    let (menu, p2) = play_get_var_u32(input, p1)?
+    let (_title, p3) = play_get_nbt(input, p2)?
+    (PlayOpenWindow { window_id: window_id, menu: menu }, p3)
+}
+
+/// Reads a `set_player_inventory`.
+pub fn get_play_set_player_inventory(input: [u8], at: u64) -> (PlaySetPlayerInventory, u64) fails { PlayError } {
+    let (slot, p1) = play_get_var_u32(input, at)?
+    let (item, p2) = play_get_slot(input, p1)?
+    (PlaySetPlayerInventory { slot: slot, item: item }, p2)
+}
+
+/// Appends a `set_player_inventory`.
+pub fn put_play_set_player_inventory(mut out: Vec<u8>, value: PlaySetPlayerInventory) -> u64 fails { PlayError } {
+    let start = out.len()
+    put_var_u32(mut out, value.slot)
+    let _ = play_put_slot(mut out, value.item)?
     out.len() - start
 }
 

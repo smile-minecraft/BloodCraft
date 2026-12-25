@@ -1,0 +1,703 @@
+namespace mc_core
+
+// The actions an outside caller can order, one tick at a time.
+//
+// Each is a short plan over the rig's orders: check what can be known before
+// anything is sent, act, then wait for the server's own packets to say what
+// came of it. An action that cannot be confirmed ends with a reason, never with
+// a success.
+
+/// Ticks the search for a way may take, over the whole walk: twenty seconds. A
+/// goal some fifty blocks off across hills needs more than the five seconds
+/// after which a body that stands still counts as stuck.
+const PONDER_TICKS: u32 = 400u32
+/// Ticks a finished walk is watched for a server that puts the body back.
+const SETTLE_TICKS: u32 = 5u32
+/// Ticks an interaction gets to show an effect besides the first answer.
+const EFFECT_TICKS: u32 = 10u32
+/// Ticks a used item gets to show an effect: eating takes 32.
+const USE_TICKS: u32 = 40u32
+/// Tries one refused click gets.
+const CLICK_TRIES: u32 = 3u32
+/// How far a crafting table is looked for, in blocks.
+const TABLE_REACH: i32 = 4i32
+
+fn lost(code: str, message: str) -> Turn {
+    Turn.Lost { code: code.clone(), message: message.clone() }
+}
+
+fn lost_to(fault: Fault, message: str) -> Turn {
+    lost(fault.label(), message)
+}
+
+/// The table index a name has, with or without its namespace.
+fn Names.item(n: Names, name: str) -> Option<u32> {
+    let bare = std.text.strip_prefix(name, "minecraft:") ?? name.clone()
+    for i in 0u64..n.items.len() {
+        if n.items[i] == bare {
+            return Option.Some(i.to_u32())
+        }
+    }
+    Option.None
+}
+
+fn Names.item_name(n: Names, id: u32) -> str {
+    let i = std.u32.to_u64(id)
+    if i < n.items.len() { n.items[i].clone() } else { "unknown:$id" }
+}
+
+fn Names.entity_name(n: Names, id: u32) -> str {
+    let i = std.u32.to_u64(id)
+    if i < n.entities.len() { n.entities[i].clone() } else { "unknown:$id" }
+}
+
+/// The block a state belongs to. The generated ranges are in ascending order.
+fn Names.block_name(n: Names, state: u32) -> str {
+    let lo = 0u64
+    let hi = mc_proto.BLOCK_STATE_RANGES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let range = mc_proto.BLOCK_STATE_RANGES[mid]
+        if state < std.u16.to_u32(range.min_state) {
+            hi = mid
+        } else if state > std.u16.to_u32(range.max_state) {
+            lo = mid + 1u64
+        } else {
+            return n.blocks[std.u16.to_u64(range.block)].clone()
+        }
+    }
+    "unknown:$state"
+}
+
+/// Where to click a block: the wished face when it can be seen, else the
+/// nearest one that can. A block without a body, such as a flower, has no face
+/// a ray could stop at, so its middle is clicked when nothing stands before it.
+fn spot_on(r: Rig, at: interact.BlockPos, face: interact.Face) -> Option<interact.RayHit> {
+    let eye = Rig.eye(r)
+    if aim_at_face(r.world, r.cls, eye, at, face) is .Some(hit) {
+        return Option.Some(hit)
+    }
+    if block_solid(r.world, r.cls, at.x, at.y, at.z) {
+        return aim_at(r.world, r.cls, eye, at)
+    }
+    let middle = block_middle(at)
+    let d = middle.sub(eye)
+    if d.x * d.x + d.y * d.y + d.z * d.z > interact.REACH_SURVIVAL * interact.REACH_SURVIVAL {
+        return Option.None
+    }
+    let clear = provide { interact.World = SessionSight(r.world, r.cls) } {
+        interact.raycast(eye, middle) is .None
+    }
+    if clear { Option.Some(interact.RayHit { pos: at, face: interact.Face.Up, point: middle }) } else { Option.None }
+}
+
+fn block_middle(at: interact.BlockPos) -> interact.Vec3 {
+    interact.Vec3.new(std.i32.to_f64(at.x) + 0.5, std.i32.to_f64(at.y) + 0.5, std.i32.to_f64(at.z) + 0.5)
+}
+
+/// Why a block cannot be clicked from here.
+fn no_spot(r: Rig, at: interact.BlockPos) -> Turn {
+    if block_in_reach(r.world, at.x, at.y, at.z) {
+        lost_to(Fault.LineBlocked, "something stands between the bot and ${cell_text(at)}")
+    } else {
+        lost("out_of_reach", "${cell_text(at)} is further away than the bot's reach of ${interact.REACH_SURVIVAL} blocks; move closer first")
+    }
+}
+
+fn not_loaded(at: interact.BlockPos) -> Turn {
+    lost("target_not_loaded", "the server has not sent the chunk at ${cell_text(at)}")
+}
+
+/// The selected hotbar slot clamped to a valid `0..8` index.
+fn Pilot.held_slot(p: Pilot) -> inventory.HotbarSlot {
+    inventory.hotbar_slot(p.held ?? 0u64) ?? inventory.HotbarSlot(0u64)
+}
+
+fn Pilot.held_index(p: Pilot) -> u64 {
+    let raw = p.held ?? 0u64
+    if raw < inventory.HOTBAR_SLOTS { raw } else { 0u64 }
+}
+
+/// What the main hand holds, by what the server listed and the slot this bot
+/// chose.
+fn Pilot.in_hand(p: Pilot) -> inventory.Item {
+    p.rig.bag.own.slots[inventory.index_of(inventory.hotbar_window_slot(inventory.WindowKind.Inventory, Pilot.held_slot(p)))]
+}
+
+fn remember(mut p: Pilot) {
+    p.errand.stock = p.rig.bag.own.slots.clone()
+    p.errand.health = p.rig.health
+    p.errand.food = p.food
+    p.errand.waited = 0u32
+}
+
+/// What the player's own slots gained and lost since `remember`, or None when
+/// nothing did.
+fn stock_change(p: Pilot) -> Option<std.json.Value> {
+    let ids: Vec<u32> = []
+    for i in OWN_FIRST..OWN_END {
+        for item in [p.errand.stock[i], p.rig.bag.own.slots[i]] {
+            if !inventory.is_empty(item) && !ids.contains(item.id) {
+                ids.push(item.id)
+            }
+        }
+    }
+    let changes: Vec<std.json.Value> = []
+    for id in ids {
+        let before = 0i64
+        for i in OWN_FIRST..OWN_END {
+            let held = p.errand.stock[i]
+            if held.id == id {
+                before = before + std.u32.to_i64(held.count)
+            }
+        }
+        let change = std.u32.to_i64(Bag.count(p.rig.bag, id)) - before
+        if change != 0i64 {
+            let o = std.json.object()
+            o.push("item", js(Names.item_name(p.names, id)))
+            o.push("change", std.json.Value.from_i64(change))
+            changes.push(o.finish())
+        }
+    }
+    if changes.len() == 0u64 { Option.None } else { Option.Some(jlist(move changes)) }
+}
+
+/// Advances the current action by one tick. The rig is idle when this runs, so
+/// every answer it gave since the last tick is in its verdict.
+fn errand_turn(mut p: Pilot) -> Turn {
+    let last = p.rig.verdict
+    p.rig.verdict = Verdict.Fresh
+    if p.errand.stage == 0u32 {
+        match prepare(mut p, last) {
+            Option.Some(step) => return move step,
+            Option.None => {
+                p.errand.stage = 1u32
+                p.errand.tries = 0u32
+            },
+        }
+        last = Verdict.Fresh
+    }
+    match p.errand.job {
+        .Move(goal) => move_turn(mut p, goal, last),
+        .Dig { at, face } => dig_turn(mut p, at, face, last),
+        .Place { at, face } => place_turn(mut p, at, face, last),
+        .Touch(at) => touch_turn(mut p, at),
+        .Greet(entity) => greet_turn(mut p, entity),
+        .Craft { product, count, table } => craft_turn(mut p, product, count, table, last),
+        .Hit(entity) => hit_turn(mut p, entity, last),
+        .Use { release } => use_turn(mut p, release),
+    }
+}
+
+/// Frees the hands and puts the wished item into them. None once that is done.
+fn prepare(mut p: Pilot, last: Verdict) -> Option<Turn> {
+    if p.rig.bag.unreadable is .Some(component) {
+        let blind = match p.errand.job {
+            .Move(_) => false,
+            .Dig { .. } => p.errand.item.is_some(),
+            _ => true,
+        }
+        if blind {
+            return Option.Some(lost_to(Fault.WindowUnreadable, "the server described an item with component $component, which this client cannot read, so what the bot carries is unknown"))
+        }
+    }
+    if p.rig.bag.open_id != 0u32 {
+        Rig.begin(mut p.rig, Order.Close)
+        return Option.Some(Turn.Going)
+    }
+    let wish = p.errand.item
+    let .Some(item) = wish else { return Option.None }
+    if Bag.hotbar_of(p.rig.bag, item) is .Some(slot) {
+        let index = inventory.index_of(inventory.WindowSlot(slot))
+        if p.held != Option.Some(index) && Pilot.in_hand(p).id != item {
+            p.out.push(mc_proto.encode_play_held_item_slot(index.to_i16()))
+            p.held = Option.Some(index)
+        }
+        return Option.None
+    }
+    if last is .Failed(fault) {
+        p.errand.tries = p.errand.tries + 1u32
+        if p.errand.tries >= CLICK_TRIES {
+            return Option.Some(lost_to(fault, "the server refused to move ${Names.item_name(p.names, item)} into the hotbar"))
+        }
+    }
+    if player_slot_of(p.rig.bag.own, item) is .Some(slot) {
+        let key = Pilot.held_slot(p)
+        Rig.begin(mut p.rig, Order.Click(SlotClick { slot: slot, how: inventory.Click.Number(key) }))
+        return Option.Some(Turn.Going)
+    }
+    Option.Some(lost_to(Fault.MissingItem, "the bot does not carry ${Names.item_name(p.names, item)}"))
+}
+
+// ── walking ─────────────────────────────────────────────────────────────────
+
+fn move_turn(mut p: Pilot, goal: interact.BlockPos, last: Verdict) -> Turn {
+    if p.errand.stage == 1u32 {
+        if state_at(p.rig.world, goal) is .None {
+            return not_loaded(goal)
+        }
+        p.errand.stage = 2u32
+        p.errand.pulls = WorldSession.pulls(p.rig.world)
+        Rig.begin(mut p.rig, Order.WalkTo(goal))
+        p.rig.act.ponder = PONDER_TICKS
+        return Turn.Going
+    }
+    if last == Verdict.Failed(Fault.WalkTimeout) && p.rig.walk.has_search {
+        return lost("route_not_found", "no way to ${cell_text(goal)} turned up in the time a search may take; walk to somewhere nearer first")
+    }
+    if last is .Failed(fault) {
+        return lost_to(fault, if fault == Fault.Unreachable {
+            "there is no way to ${cell_text(goal)}, or no room to stand there"
+        } else {
+            "the bot stopped getting closer to ${cell_text(goal)}"
+        })
+    }
+    // The server only speaks up when it disagrees with a position, so arriving
+    // counts once it has had the time to.
+    p.errand.waited = p.errand.waited + 1u32
+    if p.errand.waited < SETTLE_TICKS {
+        return Turn.Going
+    }
+    let feet = Rig.feet(p.rig)
+    let off = feet.sub(interact.Vec3.new(std.i32.to_f64(goal.x) + 0.5, std.i32.to_f64(goal.y), std.i32.to_f64(goal.z) + 0.5))
+    if off.x * off.x + off.y * off.y + off.z * off.z > 1.5 {
+        return lost("pulled_back", "the server moved the bot away again after it reached ${cell_text(goal)}")
+    }
+    let o = std.json.object()
+    o.push("arrived", jb(true))
+    o.push("position", jpoint(feet))
+    o.push("ticks", jn(std.u32.to_u64(p.rig.tick - p.errand.born)))
+    o.push("server_corrections", jn(WorldSession.pulls(p.rig.world) - p.errand.pulls))
+    Turn.Won(o.finish())
+}
+
+// ── blocks ──────────────────────────────────────────────────────────────────
+
+/// The tool an item is to the mining formula; anything that is no tool digs
+/// like a bare hand.
+fn tool_in_hand(p: Pilot) -> interact.Tool {
+    let held = Pilot.in_hand(p)
+    if inventory.is_empty(held) {
+        return interact.Tool.hand()
+    }
+    dig_tool(Names.item_name(p.names, held.id), 0u8) ?? interact.Tool.hand()
+}
+
+fn dig_turn(mut p: Pilot, at: interact.BlockPos, face: interact.Face, last: Verdict) -> Turn {
+    if p.errand.stage == 1u32 {
+        let loaded = state_at(p.rig.world, at)
+        let .Some(state) = loaded else { return not_loaded(at) }
+        let kind = DigBlocks.kind_of(p.rig.digs, state)
+        let .Some(block) = kind else {
+            return lost("unknown_hardness", "how long ${Names.block_name(p.names, state)} takes to break is not known to this client, so it does not dig it")
+        }
+        if block == interact.BlockKind.Air {
+            return lost("nothing_to_dig", "there is only air at ${cell_text(at)}")
+        }
+        let tool = tool_in_hand(p)
+        let need = interact.ticks_to_break(interact.block_props(block), tool, interact.Effects.steady())
+        let .Some(ticks) = need else {
+            return lost("unbreakable", "${Names.block_name(p.names, state)} cannot be broken")
+        }
+        if ticks + 100u64 > std.u32.to_u64(ACTION_TICKS) {
+            return lost("takes_too_long", "${Names.block_name(p.names, state)} takes $ticks ticks to break with what the bot holds")
+        }
+        let aimed = spot_on(p.rig, at, face)
+        if aimed is .None {
+            return no_spot(p.rig, at)
+        }
+        p.errand.stage = 2u32
+        p.errand.cell_before = state
+        Rig.begin(mut p.rig, Order.Dig(at))
+        p.rig.act.aimed = aimed
+        p.rig.act.dig.req.tool = tool
+        return Turn.Going
+    }
+    let name = Names.block_name(p.names, p.errand.cell_before)
+    if last is .Failed(fault) {
+        return lost_to(fault, if fault == Fault.TargetChanged {
+            "$name at ${cell_text(at)} changed before the bot was done with it"
+        } else {
+            "the server left $name at ${cell_text(at)} standing"
+        })
+    }
+    let o = std.json.object()
+    o.push("broken", js(name))
+    o.push("position", jcell(at))
+    o.push("held", js(item_label(p, Pilot.in_hand(p))))
+    o.push("ticks", jn(std.u32.to_u64(p.rig.tick - p.errand.born)))
+    Turn.Won(o.finish())
+}
+
+fn item_label(p: Pilot, item: inventory.Item) -> str {
+    if inventory.is_empty(item) { "empty" } else { Names.item_name(p.names, item.id) }
+}
+
+/// Whether the body reaches into a cell.
+fn body_in(r: Rig, cell: interact.BlockPos) -> bool {
+    let feet = Rig.feet(r)
+    let half = physics.PLAYER_WIDTH / 2.0
+    let x = std.i32.to_f64(cell.x)
+    let y = std.i32.to_f64(cell.y)
+    let z = std.i32.to_f64(cell.z)
+    feet.x + half > x && feet.x - half < x + 1.0 && feet.z + half > z && feet.z - half < z + 1.0
+        && feet.y < y + 1.0 && feet.y + 1.8 > y
+}
+
+fn place_turn(mut p: Pilot, at: interact.BlockPos, face: interact.Face, last: Verdict) -> Turn {
+    let cell = at.offset(face)
+    if p.errand.stage == 1u32 {
+        let held = Pilot.in_hand(p)
+        if inventory.is_empty(held) {
+            return lost_to(Fault.MissingItem, "the bot holds nothing to place")
+        }
+        if state_at(p.rig.world, at) is .None || state_at(p.rig.world, cell) is .None {
+            return not_loaded(at)
+        }
+        if !block_solid(p.rig.world, p.rig.cls, at.x, at.y, at.z) {
+            return lost("nothing_to_place_against", "there is no solid block at ${cell_text(at)}; name the block to place against, not the empty cell")
+        }
+        if block_solid(p.rig.world, p.rig.cls, cell.x, cell.y, cell.z) {
+            return lost("cell_occupied", "a block already stands at ${cell_text(cell)}")
+        }
+        let shape = block_states(Names.item_name(p.names, held.id))
+        let blocking = if shape is .Some(range) { physics.has_collision(BlockClass.state_of(p.rig.cls, range.min)) } else { false }
+        if blocking && body_in(p.rig, cell) {
+            return lost("body_in_the_way", "the bot itself stands in ${cell_text(cell)}")
+        }
+        let spot = aim_at_face(p.rig.world, p.rig.cls, Rig.eye(p.rig), at, face)
+        if spot is .None {
+            return no_spot(p.rig, at)
+        }
+        p.errand.stage = 2u32
+        p.errand.cell_before = state_at(p.rig.world, cell) ?? 0u32
+        p.errand.held_before = held.id
+        Rig.begin(mut p.rig, Order.Place {
+            ground: at, hotbar: Pilot.held_slot(p), want: shape ?? StateRange { min: 1u32, max: 0u32 },
+        })
+        p.rig.act.aimed = spot
+        return Turn.Going
+    }
+    // Some items stand under another name: a torch on a wall, seeds in the
+    // ground. Any block that was not there before is the server's yes.
+    let now = p.rig.act.seen ?? p.errand.cell_before
+    if last == Verdict.Done || now != p.errand.cell_before && now != 0u32 {
+        let o = std.json.object()
+        o.push("placed", js(Names.block_name(p.names, now)))
+        o.push("position", jcell(cell))
+        return Turn.Won(o.finish())
+    }
+    if p.rig.bag.open_id != 0u32 {
+        return lost("opened_a_container", "the block at ${cell_text(at)} opened instead of being built on")
+    }
+    let fault = if last is .Failed(why) { why } else { Fault.PlaceRefused }
+    lost_to(fault, "the server did not put ${Names.item_name(p.names, p.errand.held_before)} at ${cell_text(cell)}")
+}
+
+// ── interacting ─────────────────────────────────────────────────────────────
+
+/// What came of a right click, or a loss once the server had its time.
+fn effect_turn(mut p: Pilot, on_block: bool) -> Turn {
+    p.errand.waited = p.errand.waited + 1u32
+    let o = std.json.object()
+    if p.rig.bag.open_id != 0u32 {
+        // Its contents arrive in their own packet.
+        if p.rig.bag.open_slots == 0u64 && p.errand.waited <= ANSWER_TICKS {
+            return Turn.Going
+        }
+        o.push("effect", js("window_opened"))
+        o.push("window", window_view(p))
+        return Turn.Won(o.finish())
+    }
+    if on_block {
+        for (cell, before, name) in [(p.errand.cell, p.errand.cell_before, "block_changed"), (p.errand.side, p.errand.side_before, "block_placed")] {
+            let now = state_at(p.rig.world, cell) ?? before
+            if now != before {
+                o.push("effect", js(name))
+                o.push("position", jcell(cell))
+                o.push("before", js(Names.block_name(p.names, before)))
+                o.push("after", js(Names.block_name(p.names, now)))
+                // The same block in another state is a door or a lever.
+                o.push("state_before", jn(std.u32.to_u64(before)))
+                o.push("state_after", jn(std.u32.to_u64(now)))
+                return Turn.Won(o.finish())
+            }
+        }
+    }
+    if p.errand.waited >= EFFECT_TICKS {
+        if stock_change(p) is .Some(changes) {
+            o.push("effect", js("inventory_changed"))
+            o.push("changes", changes)
+            return Turn.Won(o.finish())
+        }
+    }
+    if p.errand.waited > ANSWER_TICKS {
+        return lost("no_visible_effect", "the click was sent, but no window opened, no block changed and the inventory stayed the same")
+    }
+    Turn.Going
+}
+
+fn touch_turn(mut p: Pilot, at: interact.BlockPos) -> Turn {
+    if p.errand.stage == 2u32 {
+        return effect_turn(mut p, true)
+    }
+    let loaded = state_at(p.rig.world, at)
+    let .Some(state) = loaded else { return not_loaded(at) }
+    if state == 0u32 {
+        return lost("nothing_there", "there is only air at ${cell_text(at)}")
+    }
+    let aimed = spot_on(p.rig, at, interact.Face.Up)
+    let .Some(hit) = aimed else { return no_spot(p.rig, at) }
+    remember(mut p)
+    p.errand.cell = at
+    p.errand.cell_before = state
+    p.errand.side = at.offset(hit.face)
+    p.errand.side_before = state_at(p.rig.world, p.errand.side) ?? 0u32
+    if !use_on(mut p.rig, hit, mut p.out) {
+        return lost_to(Fault.LineBlocked, "the click on ${cell_text(at)} does not fit a packet")
+    }
+    p.errand.stage = 2u32
+    Turn.Going
+}
+
+/// The entity a caller named, if it is around and is not the bot.
+fn quarry(p: Pilot, entity: u32) -> Option<Mob> {
+    if entity == std.i32.to_u32(WorldSession.self_entity(p.rig.world)) {
+        return Option.None
+    }
+    Mobs.get(p.rig.mobs, entity)
+}
+
+fn no_entity(entity: u32) -> Turn {
+    lost("unknown_entity", "the bot sees no other entity with id $entity")
+}
+
+fn greet_turn(mut p: Pilot, entity: u32) -> Turn {
+    if p.errand.stage == 2u32 {
+        return effect_turn(mut p, false)
+    }
+    let found = quarry(p, entity)
+    let .Some(mob) = found else { return no_entity(entity) }
+    if mob_distance(Rig.eye(p.rig), mob) > ATTACK_REACH {
+        return lost("out_of_reach", "entity $entity is further away than $ATTACK_REACH blocks; move closer first")
+    }
+    if !mob_in_sight(p.rig, mob) {
+        return lost_to(Fault.LineBlocked, "something stands between the bot and entity $entity")
+    }
+    let middle = mob_centre(mob)
+    let packet: Result<Vec<u8>, mc_proto.PlayError> = try {
+        // The point clicked, from the entity's own position.
+        Result.Ok { value: mc_proto.encode_play_use_entity(entity, mc_proto.PlayHand.MainHand,
+            mc_proto.PlayVec3 { x: middle.x - mob.x, y: middle.y - mob.y, z: middle.z - mob.z }, false)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    if packet is .Ok { value: body } {
+        remember(mut p)
+        p.out.push(look_body(p.rig, middle))
+        p.out.push(body)
+        p.out.push(mc_proto.encode_play_arm_swing(mc_proto.PlayHand.MainHand))
+        p.errand.stage = 2u32
+        return Turn.Going
+    }
+    lost("unknown_entity", "entity $entity does not fit a packet")
+}
+
+fn hit_turn(mut p: Pilot, entity: u32, last: Verdict) -> Turn {
+    if p.errand.stage == 1u32 {
+        let found = quarry(p, entity)
+        let .Some(mob) = found else { return no_entity(entity) }
+        if !attackable(mob.kind) {
+            return lost("not_attackable", "${Names.entity_name(p.names, mob.kind)} cannot be attacked")
+        }
+        p.errand.held_before = mob.kind
+        p.errand.stage = 2u32
+        Rig.begin(mut p.rig, Order.Hunt(entity))
+        return Turn.Going
+    }
+    let kind = Names.entity_name(p.names, p.errand.held_before)
+    if last is .Failed(fault) {
+        return lost_to(fault, match fault {
+            .TargetGone => "$kind $entity left the bot's view",
+            .NoDamage => "the server confirmed no damage on $kind $entity",
+            _ => "the bot found no way to $kind $entity",
+        })
+    }
+    let o = std.json.object()
+    o.push("damaged", jb(true))
+    o.push("entity_id", jn(std.u32.to_u64(entity)))
+    o.push("type", js(kind))
+    o.push("held", js(item_label(p, Pilot.in_hand(p))))
+    o.push("still_in_view", jb(Mobs.get(p.rig.mobs, entity).is_some()))
+    Turn.Won(o.finish())
+}
+
+/// Presses or lets go of the use button. The server acknowledges a press; for a
+/// release it has no answer, so only what changed afterwards can be told.
+fn use_turn(mut p: Pilot, release: bool) -> Turn {
+    if p.errand.stage == 1u32 {
+        let held = Pilot.in_hand(p)
+        if inventory.is_empty(held) {
+            return lost_to(Fault.MissingItem, "the bot holds nothing to use")
+        }
+        remember(mut p)
+        p.errand.held_before = held.id
+        let (yaw, pitch) = p.look ?? (0.0f32, 0.0f32)
+        let packet = if release {
+            release_use_packet(0u32)
+        } else {
+            p.errand.sequence = interact.Interactions.take_sequence(mut p.rig.hands)
+            use_packet(p.errand.sequence, yaw, pitch)
+        }
+        if packet is .Ok { value: body } {
+            p.out.push(body)
+            p.errand.stage = 2u32
+            return Turn.Going
+        }
+        return lost("no_answer", "the request does not fit a packet")
+    }
+    p.errand.waited = p.errand.waited + 1u32
+    let acked = !release && interact.Interactions.last_acked(p.rig.hands) >= p.errand.sequence.to_i32()
+    let changes = stock_change(p)
+    let fed = p.food != p.errand.food || p.rig.health != p.errand.health
+    let limit = if release { EFFECT_TICKS } else { USE_TICKS }
+    if p.errand.waited < limit && !((acked || release) && (changes.is_some() || fed)) {
+        return Turn.Going
+    }
+    if !release && !acked {
+        return lost("no_answer", "the server did not acknowledge the use of ${Names.item_name(p.names, p.errand.held_before)}")
+    }
+    let o = std.json.object()
+    o.push("item", js(Names.item_name(p.names, p.errand.held_before)))
+    o.push("sent", jb(true))
+    o.push("confirmed", jb(acked || changes.is_some()))
+    o.push("inventory_changes", if changes is .Some(list) { list.clone() } else { jlist(Vec.new<std.json.Value>()) })
+    o.push("health", jhealth(p.rig.health))
+    o.push("food", jfood(p.food))
+    Turn.Won(o.finish())
+}
+
+fn use_packet(sequence: u32, yaw: f32, pitch: f32) -> Result<Vec<u8>, mc_proto.PlayError> {
+    try {
+        Result.Ok { value: mc_proto.encode_play_use_item(mc_proto.PlayHand.MainHand, sequence, yaw, pitch)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}
+
+// ── crafting ────────────────────────────────────────────────────────────────
+
+const CRAFT_START: u32 = 1u32
+const CRAFT_OPENING: u32 = 2u32
+const CRAFT_CLICKING: u32 = 3u32
+
+/// The nearest crafting table the bot can click from where it stands.
+fn table_near(r: Rig) -> Option<(interact.BlockPos, interact.RayHit)> {
+    let known = block_states("crafting_table")
+    let .Some(tables) = known else { return Option.None }
+    let own = Rig.eye(r).floor()
+    let cells: Vec<interact.BlockPos> = []
+    for dx in 0i32 - TABLE_REACH - 1i32..TABLE_REACH + 2i32 {
+        for dy in 0i32 - TABLE_REACH - 1i32..TABLE_REACH + 2i32 {
+            for dz in 0i32 - TABLE_REACH - 1i32..TABLE_REACH + 2i32 {
+                let cell = interact.BlockPos.new(own.x + dx, own.y + dy, own.z + dz)
+                if state_at(r.world, cell) is .Some(state) {
+                    if tables.holds(state) {
+                        cells.push(cell)
+                    }
+                }
+            }
+        }
+    }
+    sort_by_distance(mut cells, Rig.feet(r))
+    for cell in cells {
+        if spot_on(r, cell, interact.Face.Up) is .Some(hit) {
+            return Option.Some((cell, hit))
+        }
+    }
+    Option.None
+}
+
+fn has_recipe(product: u32) -> bool {
+    for row in mc_proto.CRAFTING_RECIPES {
+        if std.u16.to_u32(row.result) == product {
+            return true
+        }
+    }
+    false
+}
+
+fn craft_turn(mut p: Pilot, product: u32, count: u32, table: bool, last: Verdict) -> Turn {
+    let name = Names.item_name(p.names, product)
+    if p.errand.stage == CRAFT_START {
+        let carried: Vec<u32> = []
+        for i in OWN_FIRST..OWN_END {
+            let held = p.rig.bag.own.slots[i]
+            if !inventory.is_empty(held) && !carried.contains(held.id) {
+                carried.push(held.id)
+            }
+        }
+        let found = recipe_for(product, carried)
+        let .Some(recipe) = found else {
+            return if has_recipe(product) {
+                lost_to(Fault.MissingItem, "the bot does not carry the ingredients of any recipe for $name")
+            } else {
+                lost_to(Fault.NoRecipe, "no crafting recipe makes $name")
+            }
+        }
+        p.errand.recipe = Option.Some(recipe)
+        p.errand.held_before = Bag.count(p.rig.bag, product)
+        if table || recipe.width > 2u64 || recipe.height > 2u64 {
+            let near = table_near(p.rig)
+            let .Some((cell, hit)) = near else {
+                return lost("crafting_table_needed", "$name needs a crafting table within reach, and the bot sees none")
+            }
+            p.errand.stage = CRAFT_OPENING
+            Rig.begin(mut p.rig, Order.Open { at: cell, slots: TABLE_WINDOW_SLOTS })
+            p.rig.act.aimed = Option.Some(hit)
+            return Turn.Going
+        }
+        p.errand.stage = CRAFT_CLICKING
+    } else if last is .Failed(fault) {
+        p.errand.tries = p.errand.tries + 1u32
+        if p.errand.stage == CRAFT_OPENING || fault == Fault.WindowClosed || p.errand.tries >= CLICK_TRIES {
+            return lost_to(fault, "crafting $name stopped: ${fault.label()}")
+        }
+    }
+    p.errand.stage = CRAFT_CLICKING
+    let chosen = p.errand.recipe
+    let .Some(recipe) = chosen else { return lost_to(Fault.NoRecipe, "no crafting recipe makes $name") }
+    let window = Bag.active(p.rig.bag)
+    if recipe.width > inventory.grid_width(window.kind) || recipe.height > inventory.grid_width(window.kind) {
+        return lost_to(Fault.WindowClosed, "the crafting table closed while the bot was crafting $name")
+    }
+    match craft_move(window, recipe, p.errand.held_before + count) {
+        CraftMove.Click(click) => {
+            p.errand.waited = 0u32
+            Rig.begin(mut p.rig, Order.Click(click))
+            Turn.Going
+        },
+        CraftMove.AwaitResult => {
+            p.errand.waited = p.errand.waited + 1u32
+            if p.errand.waited > ANSWER_TICKS {
+                lost_to(Fault.ResultNotOffered, "the server offered no $name for the laid out recipe")
+            } else {
+                Turn.Going
+            }
+        },
+        CraftMove.Done => {
+            let held = Bag.count(p.rig.bag, product)
+            if p.rig.bag.open_id != 0u32 {
+                p.out.push(mc_proto.encode_play_close_window(p.rig.bag.open_id))
+                Bag.closed(mut p.rig.bag)
+            }
+            let o = std.json.object()
+            o.push("item", js(name))
+            o.push("crafted", jn(std.u32.to_u64(held - p.errand.held_before)))
+            o.push("held", jn(std.u32.to_u64(held)))
+            Turn.Won(o.finish())
+        },
+        CraftMove.Missing(id) => lost_to(Fault.MissingItem, "the bot carries too little ${Names.item_name(p.names, id)} for $count more $name"),
+        CraftMove.NoRoom => lost_to(Fault.InventoryFull, "the inventory has no room for the stack on the cursor"),
+    }
+}

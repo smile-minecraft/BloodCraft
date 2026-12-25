@@ -1,0 +1,356 @@
+namespace mc_cli
+
+// The daemon's pure parts: the wire format, the bot roster, and the paths it
+// refuses. The socket, the bot threads and the signals are exercised by
+// tests/cli/test_daemon_instances.py, which drives the real binary.
+
+/// The error word and the command a line is refused with, or "ok".
+fn refusal_of(line: str) -> (str, str, str) {
+    try {
+        let _ = decode_request(line)?
+        ("ok", "", "")
+    } catch {
+        BadRequest { command, error, message } => (error.clone(), command.clone(), message.clone())
+    }
+}
+
+test "the four commands decode to typed requests" {
+    assert decode_request("{\"command\":\"list\"}")? is .List
+    assert decode_request(" { \"command\" : \"shutdown\" } ")? is .Shutdown
+    assert decode_request("{\"id\":4,\"command\":\"stop\"}")? is .Stop(4u64)
+    match decode_request("{\"command\":\"spawn\",\"host\":\"127.0.0.1\",\"port\":4000,\"user\":\"alice\"}")? {
+        .Spawn { host, port, user } => {
+            assert host == "127.0.0.1"
+            assert port == 4000u16
+            assert user == "alice"
+        },
+        _ => assert false,
+    }
+}
+
+test "escapes are decoded instead of copied" {
+    assert decode_request("{\"comm\\u0061nd\":\"li\\u0073t\"}")? is .List
+    match decode_request("{\"command\":\"spawn\",\"host\":\"127.0.0.1\",\"port\":4000,\"user\":\"a\\\"b\\u0063\"}")? {
+        .Spawn { user, .. } => assert user == "a\"bc",
+        _ => assert false,
+    }
+}
+
+test "a member inside a string or a nested object is not the request's own" {
+    let (nested, _, _) = refusal_of("{\"x\":{\"command\":\"shutdown\"}}")
+    assert nested == ERROR_BAD_REQUEST
+    let (quoted, _, _) = refusal_of("{\"x\":\"\\\"command\\\":\\\"shutdown\\\"\"}")
+    assert quoted == ERROR_BAD_REQUEST
+}
+
+test "a line that is not JSON is bad_json" {
+    for line in ["", "   ", "hello", "{\"command\":\"list\"", "{nope}", "{\"command\":\"list\"} trailing", "{\"command\":\"list\",}"] {
+        let (error, _, _) = refusal_of(line)
+        assert error == ERROR_BAD_JSON
+    }
+    let invalid_utf8: std.Vec<u8> = [123u8, 34u8, 255u8, 34u8, 58u8, 49u8, 125u8]
+    let error = try {
+        let _ = decode_request(invalid_utf8)?
+        "ok"
+    } catch {
+        BadRequest { error, .. } => error.clone()
+    }
+    assert error == ERROR_BAD_JSON
+}
+
+test "JSON that is not a request is bad_request" {
+    for line in ["[]", "7", "null", "\"list\"", "{}", "{\"command\":7}", "{\"command\":null}"] {
+        let (error, _, _) = refusal_of(line)
+        assert error == ERROR_BAD_REQUEST
+    }
+}
+
+test "an unknown command is named back" {
+    let (error, command, message) = refusal_of("{\"command\":\"frobnicate\"}")
+    assert error == ERROR_UNKNOWN_COMMAND
+    assert command == "frobnicate"
+    assert message.contains("frobnicate")
+}
+
+/// Refused as a spawn whose message names the member at fault.
+fn assert_spawn_refused(members: str, names: str) needs { std.test.Asserts } {
+    let (error, command, message) = refusal_of("{\"command\":\"spawn\",${members}}")
+    assert error == ERROR_BAD_REQUEST
+    assert command == "spawn"
+    assert message.contains(names)
+}
+
+test "a spawn that leaves a member out or gets it wrong says which" {
+    assert_spawn_refused("\"port\":4000,\"user\":\"a\"", "host")
+    assert_spawn_refused("\"host\":\"127.0.0.1\",\"user\":\"a\"", "port")
+    assert_spawn_refused("\"host\":\"127.0.0.1\",\"port\":4000", "user")
+    assert_spawn_refused("\"host\":4,\"port\":4000,\"user\":\"a\"", "host")
+    assert_spawn_refused("\"host\":\"example.com\",\"port\":4000,\"user\":\"a\"", "host")
+    for port in ["0", "65536", "-1", "4000.5", "\"4000\"", "null", "99999999999999999999999"] {
+        assert_spawn_refused("\"host\":\"127.0.0.1\",\"port\":${port},\"user\":\"a\"", "port")
+    }
+    for user in ["", "a b", "seventeen_letters", "\\u00e9", "a\\n"] {
+        assert_spawn_refused("\"host\":\"127.0.0.1\",\"port\":4000,\"user\":\"${user}\"", "user")
+    }
+    assert_spawn_refused("\"host\":\"127.0.0.1\",\"port\":4000,\"user\":\"a\",\"prot\":1", "prot")
+}
+
+test "a stop without a usable id is refused" {
+    for line in ["{\"command\":\"stop\"}", "{\"command\":\"stop\",\"id\":\"1\"}", "{\"command\":\"stop\",\"id\":-1}", "{\"command\":\"stop\",\"id\":1.5}"] {
+        let (error, command, message) = refusal_of(line)
+        assert error == ERROR_BAD_REQUEST
+        assert command == "stop"
+        assert message.contains("id")
+    }
+}
+
+test "a member no command knows is refused on every command" {
+    for (command, members) in [("list", ""), ("stop", ",\"id\":1"), ("shutdown", "")] {
+        let (error, named, message) = refusal_of("{\"command\":\"${command}\"${members},\"extra\":1}")
+        assert error == ERROR_BAD_REQUEST
+        assert named == command
+        assert message.contains("extra")
+    }
+}
+
+fn ended(id: u64) -> SessionReport {
+    SessionReport { id: id, status: BOT_ENDED.clone(), reason: REASON_ENDED.clone() }
+}
+
+test "a roster holds no more bots than its capacity and never reuses an id" {
+    let roster = Roster.of(2u64)
+    assert roster.admit("127.0.0.1", 4000u16, "a") is .Some(1u64)
+    assert roster.admit("127.0.0.1", 4000u16, "b") is .Some(2u64)
+    assert roster.admit("127.0.0.1", 4000u16, "c") is .None
+    assert roster.count() == 2u64
+    roster.finish(ended(1u64))
+    assert roster.count() == 1u64
+    assert roster.admit("127.0.0.1", 4000u16, "c") is .Some(3u64)
+}
+
+test "a finished bot stays listed with its fate, after the running ones" {
+    let roster = Roster.of(2u64)
+    let _ = roster.admit("127.0.0.1", 4000u16, "a")
+    let _ = roster.admit("127.0.0.1", 4000u16, "b")
+    roster.stopping(1u64)
+    let stopping = roster.views()
+    assert stopping[0u64].status == BOT_STOPPING && stopping[0u64].active
+    assert stopping[1u64].status == BOT_RUNNING
+    roster.finish(SessionReport { id: 1u64, status: BOT_STOPPED.clone(), reason: REASON_STOP.clone() })
+    let views = roster.views()
+    assert views.len() == 2u64
+    assert views[0u64].user == "b" && views[0u64].active
+    assert views[1u64].user == "a" && !views[1u64].active
+    assert views[1u64].status == BOT_STOPPED
+    assert views[1u64].reason == REASON_STOP
+    // A second report about the same bot changes nothing.
+    roster.finish(ended(1u64))
+    assert roster.views().len() == 2u64
+    assert roster.count() == 1u64
+}
+
+test "a roster that starts and stops bots forever does not grow" {
+    let roster = Roster.of(1u64)
+    let rounds = FINISHED_KEPT * 4u64
+    for _ in 0u64..rounds {
+        let id = roster.admit("127.0.0.1", 4000u16, "a") ?? 0u64
+        roster.finish(ended(id))
+    }
+    let views = roster.views()
+    assert views.len() == FINISHED_KEPT
+    assert views[0u64].id == rounds - FINISHED_KEPT + 1u64
+    assert views[FINISHED_KEPT - 1u64].id == rounds
+    assert roster.count() == 0u64
+}
+
+/// What an inbox gives up, line by line, until it holds no whole line.
+fn lines_of(mut inbox: std.bytes.Bytes) -> std.Vec<str> {
+    let lines: std.Vec<str> = []
+    loop {
+        match take_line(mut inbox) {
+            .Line { bytes } => lines.push(std.text.from_utf8(bytes) ?? "?"),
+            .Partial => return lines,
+            .TooLong => {
+                lines.push("too long")
+                return lines
+            },
+        }
+    }
+}
+
+test "lines are taken whole however the bytes arrive" {
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_str("{\"a\"")
+    assert lines_of(mut inbox).len() == 0u64
+    inbox.push_str(":1}\n{\"b\":2}\n{")
+    let lines = lines_of(mut inbox)
+    assert lines.len() == 2u64
+    assert lines[0u64] == "{\"a\":1}" && lines[1u64] == "{\"b\":2}"
+    assert inbox.len() == 1u64
+}
+
+test "a line past the limit is too long whether or not it ends" {
+    for ending in ["", "\n"] {
+        let inbox = std.bytes.Bytes.new()
+        for _ in 0u64..CONTROL_MAX_LINE {
+            inbox.push_byte(97u8)
+        }
+        inbox.push_str(ending)
+        let longest = lines_of(mut inbox)
+        assert longest.len() == (if ending == "" { 0u64 } else { 1u64 })
+        inbox.clear()
+        for _ in 0u64..=CONTROL_MAX_LINE {
+            inbox.push_byte(97u8)
+        }
+        inbox.push_str(ending)
+        assert lines_of(mut inbox)[0u64] == "too long"
+    }
+}
+
+/// The error word a path is refused with, or "ok".
+fn open_error(path: str) -> str needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    try {
+        ControlSocket.close(move ControlSocket.open(path)?)
+        "ok"
+    } catch {
+        SocketRefused { error, .. } => error.clone()
+    }
+}
+
+test "a path that is not a socket is left alone" {
+    provide { std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/run")?
+        std.sys.Fs.write("/run/notes", b"keep me")?
+        assert open_error("/run/notes") == "path_exists"
+        assert std.sys.Fs.read_text("/run/notes")? == "keep me"
+    }
+}
+
+test "a socket path no address can hold is refused before anything is touched" {
+    provide { std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let long = "/run/"
+        while long.len() <= std.os.UNIX_PATH_MAX {
+            long.push("x")
+        }
+        assert open_error(long) == "path_too_long"
+    }
+}
+
+test "the default socket is in the user's own home" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/a")
+        assert default_socket_path() is .Some(path) && path == "/home/a/.bloodcraft/daemon.sock"
+        std.sys.Env.Test.set("HOME", "")
+        assert default_socket_path() is .None
+    }
+}
+
+test "daemon defaults to one bot on the user's own socket" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/a")
+        let bare: std.Vec<str> = []
+        match plan_daemon(bare) {
+            .Ok(plan) => {
+                assert plan.socket == "/home/a/.bloodcraft/daemon.sock"
+                assert plan.own_dir
+                assert plan.max_bots == 1u64
+                assert !plan.json
+            },
+            .Err(_) => assert false,
+        }
+        let full: std.Vec<str> = ["--socket", "/run/x.sock", "--max-bots", "60", "--json"]
+        match plan_daemon(full) {
+            .Ok(plan) => {
+                assert plan.socket == "/run/x.sock"
+                assert !plan.own_dir
+                assert plan.max_bots == 60u64
+                assert plan.json
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+/// The exit code and the text a command line ends with before serving.
+fn refused_plan(args: std.Vec<str>) -> (u8, str) needs { std.sys.Env } {
+    match plan_daemon(args) {
+        .Ok(_) => (EXIT_OK, ""),
+        .Err(outcome) => (outcome.code, outcome.text.clone()),
+    }
+}
+
+test "daemon refuses a command line it cannot serve" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/a")
+        for bots in ["0", "61", "-1", "two"] {
+            let args: std.Vec<str> = ["--json", "--max-bots", bots.clone()]
+            let (code, text) = refused_plan(args)
+            assert code == EXIT_USAGE
+            let refusal = std.json.decode<Refusal>(text)?
+            assert refusal.command == "daemon"
+            assert refusal.exit_code == EXIT_USAGE
+            assert refusal.message.contains("max-bots")
+        }
+        let empty: std.Vec<str> = ["--socket", ""]
+        let (code, text) = refused_plan(empty)
+        assert code == EXIT_USAGE
+        assert text.contains("--socket")
+        std.sys.Env.Test.unset("HOME")
+        let homeless: std.Vec<str> = []
+        let (code, text) = refused_plan(homeless)
+        assert code == EXIT_USAGE
+        assert text.contains("HOME")
+    }
+}
+
+test "daemon keeps the render plugin path in its plan" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/a")
+        let args: std.Vec<str> = ["--socket", "/run/x.sock", "--max-bots", "3", "--render-plugin", "/opt/libbloodcraft_render.so", "--json"]
+        match plan_daemon(args) {
+            .Ok(plan) => {
+                assert plan.socket == "/run/x.sock"
+                assert !plan.own_dir
+                assert plan.max_bots == 3u64
+                assert plan.plugin == "/opt/libbloodcraft_render.so"
+                assert plan.json
+            },
+            .Err(_) => assert false,
+        }
+        // No --render-plugin: the plan carries an empty path.
+        let bare: std.Vec<str> = []
+        match plan_daemon(bare) {
+            .Ok(plan) => assert plan.plugin == "",
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "daemon refuses a render plugin path that is not one" {
+    // The real loader answers through the FFI service, so the probe runs
+    // against a path that is definitely no plugin file: the daemon must
+    // answer refused, with the path and an honest reason in the message.
+    provide { mc_render.RenderPlugin } {
+        match plugin_state("/nonexistent/libbloodcraft_render.so") {
+            .Refused { message } => {
+                assert message.contains("--render-plugin /nonexistent/libbloodcraft_render.so")
+                assert message.contains("plugin")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "daemon reports an unset plugin as not configured" {
+    provide { mc_render.RenderPlugin } {
+        assert plugin_state("") is .NotConfigured
+        // A valid plugin is exercised end-to-end by tests/render against the
+        // built plugin (a make target, not a checked-in file); here the
+        // honest states are unset and refused-for-a-bad-path.
+        match plugin_state("/nonexistent/libbloodcraft_render.so") {
+            .Refused { .. } => (),
+            _ => assert false,
+        }
+    }
+}
+

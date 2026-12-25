@@ -1,0 +1,178 @@
+namespace mc_proto
+
+// Chat bodies are laid out by hand from the pinned 26.1 table, as in
+// state_events_tests.
+
+fn chat_text(text: str) -> Nbt {
+    Nbt.Text(text.clone())
+}
+
+fn chat_entry(name: str, move value: Nbt) -> NbtEntry {
+    NbtEntry { name: name.clone(), value: value }
+}
+
+fn chat_bytes(value: Nbt) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let written = put_nbt(mut out, value) ?? 0u64
+    assert written > 0u64
+    out
+}
+
+fn system_body(value: Nbt, action_bar: bool) -> Vec<u8> {
+    let body = chat_bytes(value)
+    put_bool(mut body, action_bar)
+    body
+}
+
+fn chat_of(id: u16, fields: Vec<u8>) -> ChatMessage {
+    let event = event_of(id, fields)
+    assert event is .Chat(_)
+    if event is .Chat(message) { message.clone() } else { ChatMessage { kind: ChatKind.System, text: "", sender: Option.None, sender_id: Option.None, truncated: false } }
+}
+
+/// A player message. `middle` is everything between the salt and the chat type.
+fn player_body(text: str, middle: [u8], name: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_var_u32(mut out, 7u32)
+    for i in 0u8..16u8 {
+        out.push(i)
+    }
+    put_var_u32(mut out, 0u32)
+    put_bool(mut out, false)
+    put_string(mut out, text)
+    put_i64(mut out, 1i64)
+    put_i64(mut out, 2i64)
+    out.push_bytes(middle)
+    put_var_u32(mut out, 1u32)
+    out.push_bytes(chat_bytes(chat_text(name)))
+    put_bool(mut out, false)
+    out
+}
+
+test "a system message is worded from its components and names no sender" {
+    let content = Nbt.Compound([
+        chat_entry("color", chat_text("red")),
+        chat_entry("extra", Nbt.List(NbtList { elem_tag: NBT_COMPOUND, items: [
+            Nbt.Compound([chat_entry("text", chat_text(" there"))]),
+            Nbt.Compound([chat_entry("", chat_text("!"))]),
+        ] })),
+        chat_entry("text", chat_text("hello")),
+    ])
+    let said = chat_of(PACKET_PLAY_TO_CLIENT_SYSTEM_CHAT_ID, system_body(content, false))
+    assert said.kind == ChatKind.System
+    assert said.text == "hello there!"
+    assert said.sender.is_none()
+    assert said.sender_id.is_none()
+    assert !said.truncated
+    assert chat_of(PACKET_PLAY_TO_CLIENT_SYSTEM_CHAT_ID, system_body(chat_text("x"), true)).kind == ChatKind.ActionBar
+}
+
+test "a translated message keeps its key and its arguments" {
+    let content = Nbt.Compound([
+        chat_entry("translate", chat_text("commands.time.set")),
+        chat_entry("with", Nbt.List(NbtList { elem_tag: NBT_INT, items: [Nbt.Int(1000i32), Nbt.Int(-2i32)] })),
+    ])
+    assert chat_of(PACKET_PLAY_TO_CLIENT_SYSTEM_CHAT_ID, system_body(content, false)).text == "commands.time.set[1000, -2]"
+}
+
+test "a player message carries the server's name and id for its sender" {
+    // No previous message, no decorated text, no filter.
+    let said = chat_of(PACKET_PLAY_TO_CLIENT_PLAYER_CHAT_ID, player_body("hi", [0u8, 0u8, 0u8], "Alice"))
+    assert said.kind == ChatKind.Player
+    assert said.text == "hi"
+    assert said.sender is .Some("Alice")
+    assert said.sender_id is .Some("000102030405060708090a0b0c0d0e0f")
+    // A cached previous message, a decorated text and a partial filter of one word.
+    let middle = Vec.new<u8>()
+    middle.push_bytes([1u8, 5u8, 1u8])
+    middle.push_bytes(chat_bytes(chat_text("decorated")))
+    middle.push_bytes([2u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+    assert chat_of(PACKET_PLAY_TO_CLIENT_PLAYER_CHAT_ID, player_body("typed", middle, "Bob")).text == "typed"
+    assert chat_of(PACKET_PLAY_TO_CLIENT_PLAYER_CHAT_ID, player_body("", middle, "Bob")).text == "decorated"
+    // The server gave no name: the sender is unknown, not empty.
+    assert chat_of(PACKET_PLAY_TO_CLIENT_PLAYER_CHAT_ID, player_body("hi", [0u8, 0u8, 0u8], "")).sender.is_none()
+}
+
+test "a disguised message with an inline chat type decodes" {
+    let out = chat_bytes(chat_text("beep"))
+    out.push(0u8)
+    for _ in 0..2 {
+        put_string(mut out, "chat.type.text")
+        out.push_bytes([2u8, 0u8, 2u8])
+        out.push_bytes(chat_bytes(Nbt.Compound(Vec.new<NbtEntry>())))
+    }
+    out.push_bytes(chat_bytes(chat_text("Console")))
+    put_bool(mut out, true)
+    out.push_bytes(chat_bytes(chat_text("Target")))
+    let said = chat_of(PACKET_PLAY_TO_CLIENT_PROFILELESS_CHAT_ID, out)
+    assert said.kind == ChatKind.Disguised
+    assert said.text == "beep"
+    assert said.sender is .Some("Console")
+    assert said.sender_id.is_none()
+}
+
+test "text past the limit is cut and says so" {
+    let long = std.text.repeat("\u{e9}", 600u64)
+    let said = chat_of(PACKET_PLAY_TO_CLIENT_SYSTEM_CHAT_ID, system_body(chat_text(long), false))
+    assert said.truncated
+    // Characters are counted, not bytes: each of these takes two.
+    assert said.text.len() == CHAT_MAX_CHARS * 2u64
+    let named = chat_of(PACKET_PLAY_TO_CLIENT_PLAYER_CHAT_ID, player_body("hi", [0u8, 0u8, 0u8], long))
+    assert named.truncated
+    assert named.text == "hi"
+    let exact = std.text.repeat("a", CHAT_MAX_CHARS)
+    assert !chat_of(PACKET_PLAY_TO_CLIENT_SYSTEM_CHAT_ID, system_body(chat_text(exact), false)).truncated
+}
+
+fn nested(depth: u64) -> Nbt {
+    let value = Nbt.Compound([chat_entry("text", chat_text("deep"))])
+    for _ in 0u64..depth {
+        value = Nbt.Compound([
+            chat_entry("text", chat_text("a")),
+            chat_entry("extra", Nbt.List(NbtList { elem_tag: NBT_COMPOUND, items: [move value] })),
+        ])
+    }
+    value
+}
+
+test "deep nesting is cut, and nesting past the codec's own limit is skipped" {
+    let said = chat_of(PACKET_PLAY_TO_CLIENT_SYSTEM_CHAT_ID, system_body(nested(100u64), false))
+    assert said.truncated
+    assert said.text.starts_with("aaa")
+    assert !said.text.contains("deep")
+    assert chat_of(PACKET_PLAY_TO_CLIENT_SYSTEM_CHAT_ID, system_body(nested(2u64), false)).text == "aadeep"
+    let abyss = Vec.new<u8>()
+    // A list of one list of one list ...
+    for _ in 0..2000 {
+        abyss.push_bytes([NBT_LIST, 0u8, 0u8, 0u8, 1u8])
+    }
+    assert event_of(PACKET_PLAY_TO_CLIENT_SYSTEM_CHAT_ID, abyss) is .ChatUnreadable
+}
+
+test "a message of too many parts is cut" {
+    let items = Vec.new<Nbt>()
+    for _ in 0..400 {
+        items.push(chat_text("."))
+    }
+    let said = chat_of(PACKET_PLAY_TO_CLIENT_SYSTEM_CHAT_ID, system_body(Nbt.List(NbtList { elem_tag: NBT_STRING, items: items }), false))
+    assert said.truncated
+    assert said.text.len() == CHAT_MAX_PARTS - 1u64
+}
+
+test "chat that does not decode is skipped instead of ending the session" {
+    let cut = player_body("hi", [0u8, 0u8, 0u8], "Alice")
+    for keep in [0u64, 5u64, 19u64, 30u64, cut.len() - 1u64] {
+        assert event_of(PACKET_PLAY_TO_CLIENT_PLAYER_CHAT_ID, cut.slice(0u64, keep)) is .ChatUnreadable
+    }
+    let trailing = system_body(chat_text("x"), false)
+    trailing.push(0u8)
+    assert event_of(PACKET_PLAY_TO_CLIENT_SYSTEM_CHAT_ID, trailing) is .ChatUnreadable
+    // A count nobody would send must not be believed.
+    let forged = player_body("hi", [255u8, 255u8, 255u8, 255u8, 7u8], "Alice")
+    assert event_of(PACKET_PLAY_TO_CLIENT_PLAYER_CHAT_ID, forged) is .ChatUnreadable
+    let huge = Vec.new<u8>()
+    for _ in 0u64..CHAT_MAX_BYTES + 1u64 {
+        huge.push(0u8)
+    }
+    assert event_of(PACKET_PLAY_TO_CLIENT_SYSTEM_CHAT_ID, huge) is .ChatUnreadable
+}

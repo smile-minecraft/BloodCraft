@@ -1,0 +1,516 @@
+namespace mc_cli
+
+// ── control loop ────────────────────────────────────────────────────────────
+// One thread owns the socket, the clients and the roster. Bots run on worker
+// threads and reach it only through the report channel, so nothing here takes a
+// lock and nothing a bot does can hold a client up.
+
+/// The most bots --max-bots may ask for. Each one holds a thread and a socket
+/// for as long as it runs; this many have been run side by side.
+pub const MAX_DAEMON_BOTS: u64 = 60u64
+
+/// The longest the loop sleeps: how late a bot that ended by itself or a
+/// client past its deadline may be noticed. Clients and signals wake it.
+const LOOP_TICK_NS: u64 = 100_000_000u64
+
+/// How long `stop` waits for the bot to be gone before it answers that the bot
+/// is still stopping. A session notices within milliseconds.
+const STOP_WAIT_NS: u64 = 250_000_000u64
+
+/// Readiness tokens. A client's is its descriptor plus [[TOKEN_CLIENTS]].
+const TOKEN_LISTENER: u64 = 0u64
+const TOKEN_SIGNALS: u64 = 1u64
+const TOKEN_CLIENTS: u64 = 2u64
+
+/// The status words of the daemon's own output lines; a failure prints the
+/// `failed` every command shares.
+pub const STATUS_READY: str = "ready"
+pub const STATUS_STOPPED: str = "stopped"
+
+/// What the daemon prints with --json: one line once it listens, one when it
+/// ends. `stopped` is how many running bots the shutdown ended. `render_plugin`
+/// is the Tier 2 word for --render-plugin: "not_configured" when no path was
+/// given, "loaded" when the plugin the operator named is loaded in this
+/// process (with the device it would render through, empty without one).
+@derive(std.Json)
+pub struct DaemonEvent {
+    pub ok: bool,
+    pub command: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub error: str,
+    pub message: str,
+    pub socket: str,
+    pub max_bots: u64,
+    pub stopped: u64,
+    pub render_plugin: str,
+    pub render_device: str,
+}
+
+/// The two channels between the control loop and the bot workers.
+struct Lines {
+    seats: std.sync.Channel<std.sync.Shared<Seat>>,
+    reports: std.sync.Channel<SessionReport>,
+}
+
+/// The bots, as the control loop holds them: what is known about each, and the
+/// seat of every one that is running, which is what stops it.
+linear struct Bots {
+    roster: Roster,
+    seats: std.Vec<std.sync.Shared<Seat>>,
+}
+
+/// Serves the control socket until a client or a signal ends the daemon.
+/// `own_dir` asks for the socket's directory to be made first. `plugin` is
+/// the --render-plugin path, "" when none was given: the plugin is loaded and
+/// verified before the socket exists, so a path that is missing or speaks the
+/// wrong ABI starts nothing, and a valid one is reported in the ready event.
+pub fn serve_daemon(path: str, own_dir: bool, max_bots: u64, plugin: str, json: bool) -> Outcome
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Signals, std.tasks.Tasks, mc_render.RenderPlugin,
+    } {
+    let event = DaemonEvent.new(path, max_bots)
+    // The plugin is the first thing the daemon touches: a refusal answers
+    // before any file exists, and a load leaves the plugin in this process,
+    // where the renders this daemon serves find it.
+    match plugin_state(plugin) {
+        .Refused { message } => {
+            event.fail_with("render_plugin", message)
+            return Outcome { code: event.exit_code, text: event_line(event, json) }
+        },
+        .Loaded { device } => {
+            event.render_plugin = DAEMON_PLUGIN_LOADED
+            event.render_device = device
+        },
+        .NotConfigured => (),
+    }
+    try {
+        // Signals are held before the socket exists: from the first moment
+        // there is a file to clean up, ending the daemon cleans it up.
+        let watcher = std.sys.Signals.open([.Int, .Term])?
+        defer close_watcher(move watcher)
+        if own_dir {
+            let _ = make_socket_dir(path)?
+        }
+        let socket = ControlSocket.open(path)?
+        defer ControlSocket.close(move socket)
+        std.sys.Stdio.write_out(event_line(event, json))?
+        event.stopped = control_loop(socket, watcher, max_bots)?
+        event.status = STATUS_STOPPED
+    } catch {
+        SocketRefused { error, message } => event.fail_with(error, message),
+        std.sys.IoError { kind, .. } => event.fail_with("io", "the daemon cannot run: ${io_reason(kind)}")
+    }
+    Outcome { code: event.exit_code, text: event_line(event, json) }
+}
+
+/// The status words of --render-plugin as the daemon reports them: the
+/// plugin-word of the ready event, or the one-line refusal that starts
+/// nothing. A plugin without a Vulkan device is still loaded - its caps were
+/// verified through the ABI - and the daemon says so with an empty device,
+/// exactly the state render-selftest would fall back from.
+pub const DAEMON_PLUGIN_LOADED: str = "loaded"
+
+/// What a --render-plugin attempt left behind for the daemon.
+enum DaemonPluginState {
+    /// No --render-plugin was given.
+    NotConfigured,
+    /// The plugin loaded; the device it would render through, "" without one.
+    Loaded { device: str },
+    /// The plugin refused; the one-line reason the daemon answers with.
+    Refused { message: str },
+}
+
+/// Loads the --render-plugin path once, before the socket exists, and answers
+/// what the daemon should do with it. [[DaemonPluginState.Refused]] carries
+/// the honest reason (missing file, wrong ABI, ...) in the daemon's own words.
+fn plugin_state(plugin: str) -> DaemonPluginState needs { mc_render.RenderPlugin } {
+    if plugin == "" {
+        return DaemonPluginState.NotConfigured
+    }
+    let (code, device) = mc_render.probe_render_plugin(plugin)
+    if code == mc_render.RENDER_OK || code == mc_render.RENDER_NO_VULKAN_DEVICE {
+        return DaemonPluginState.Loaded { device: device }
+    }
+    DaemonPluginState.Refused {
+        message: "--render-plugin ${plugin}: ${plugin_reason(code)}",
+    }
+}
+
+/// What the daemon prints once it listens.
+fn DaemonEvent.new(socket: str, max_bots: u64) -> DaemonEvent {
+    DaemonEvent {
+        ok: true,
+        command: "daemon",
+        status: STATUS_READY,
+        exit_code: EXIT_OK,
+        error: "",
+        message: "",
+        socket: socket.clone(),
+        max_bots: max_bots,
+        stopped: 0u64,
+        render_plugin: PLUGIN_NOT_CONFIGURED,
+        render_device: "",
+    }
+}
+
+fn DaemonEvent.fail_with(mut event: DaemonEvent, error: str, message: str) {
+    event.ok = false
+    event.status = STATUS_FAILED
+    event.exit_code = EXIT_FAILED
+    event.error = error.clone()
+    event.message = message.clone()
+}
+
+/// One output line of the daemon, as JSON or as text.
+fn event_line(event: DaemonEvent, json: bool) -> str {
+    if json {
+        let text = std.json.encode(event)
+        return "${text}\n"
+    }
+    if !event.ok {
+        return "daemon: ${event.status} socket=${event.socket} error=${event.error}: ${event.message}\n"
+    }
+    // The Tier 2 words ride in the line only when a plugin was asked for,
+    // so the line a daemon without one prints stays the pre-Tier 2 one.
+    let tier2 = if event.render_plugin == PLUGIN_NOT_CONFIGURED {
+        ""
+    } else {
+        " plugin=${event.render_plugin} device=${event.render_device}"
+    }
+    "daemon: ${event.status} socket=${event.socket} max-bots=${event.max_bots} stopped=${event.stopped}${tier2}\n"
+}
+
+fn close_watcher(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    std.sys.Signals.close(move watcher) ?? ()
+}
+
+/// Answers clients and follows bots until something ends the daemon, then ends
+/// every bot and waits for it. Answers how many bots that were.
+fn control_loop(socket: ControlSocket, watcher: std.sys.SignalWatcher, max_bots: u64) -> u64
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    std.sys.Poll.register(mut poller, socket.fd.borrow().raw_fd(), std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
+        std.sys.Poll.register(mut poller, fd.raw_fd(), std.sys.Token { raw: TOKEN_SIGNALS }, std.sys.Interest.of(.Readable))?
+    }
+    let events: std.Vec<std.sys.PollEvent> = std.Vec.with_capacity(std.sys.POLL_BATCH)
+    let clients: std.Vec<Client> = []
+    let lines = Lines { seats: std.sync.Channel.new(0u64), reports: std.sync.Channel.new(0u64) }
+    let bots = Bots { roster: Roster.of(max_bots), seats: std.Vec.new_linear<std.sync.Shared<Seat>>() }
+    let ended = 0u64
+    // A failed wait leaves the daemon deaf. It is kept until the workers are
+    // joined: leaving the scope before that would wait for them forever.
+    let failure: std.Option<std.sys.IoError> = .None
+    scope {
+        let workers: std.Vec<std.tasks.Task<(), std.tasks.NoError>> = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let running = true
+        while running {
+            try {
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(LOOP_TICK_NS))?
+                if std.sys.Signals.try_recv(watcher)?.is_some() {
+                    running = false
+                }
+            } catch {
+                e => {
+                    failure = .Some(e)
+                    running = false
+                }
+            }
+            bots.collect(lines)
+            for event in events {
+                if event.token.raw == TOKEN_LISTENER {
+                    accept_clients(socket.fd, mut poller, mut clients, bots.roster)
+                } else if event.readable && event.token.raw >= TOKEN_CLIENTS {
+                    for client in mut clients {
+                        if client_token(client) == event.token.raw {
+                            client.read()
+                        }
+                    }
+                }
+            }
+            for client in mut clients {
+                if running && serve_client(mut client, mut bots, lines) {
+                    running = false
+                }
+            }
+            if running {
+                settle_clients(mut poller, mut clients, bots.roster)
+                // One worker per running bot. They outlive their bots and take
+                // the next one, so there are never more than --max-bots.
+                while workers.len_linear() < bots.roster.count() {
+                    workers.push_linear(fork { bot_worker(lines.seats, lines.reports) })
+                }
+            }
+        }
+        ended = bots.roster.count()
+        for seat in bots.seats {
+            Seat.request_stop(seat)
+        }
+        std.sync.Channel.close(lines.seats)
+        std.Vec.drain_with(move workers) { move worker => std.tasks.Task.join_ok(move worker) }
+    }
+    // Replies go out last, so a client told "N bots stopped" can rely on it.
+    for client in move clients {
+        client.flush(std.sys.Clock.now())
+        Client.close(move client)
+    }
+    let Bots { seats, .. } = move bots
+    std.Vec.drain_with(move seats) { move seat => Seat.release(move seat) }
+    let Lines { seats, reports } = move lines
+    std.sync.Channel.close_drain(move seats) { move seat => Seat.release(move seat) }
+    std.sync.Channel.release(move reports)
+    if failure is .Some(e) {
+        fail e.clone()
+    }
+    ended
+}
+
+fn client_token(client: Client) -> u64 {
+    client.fd.to_u64() + TOKEN_CLIENTS
+}
+
+/// Takes every connection that is waiting. One from another user is dropped,
+/// and one past [[CONTROL_MAX_CLIENTS]] is told so.
+fn accept_clients(listener: std.os.Fd, mut poller: std.sys.Poller, mut clients: std.Vec<Client>, roster: Roster)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let accepted: std.Option<std.os.Fd> = try {
+            .Some(std.sys.Unix.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(fd) = move accepted else { return }
+        let usable = same_user(fd) && (try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        })
+        if !usable {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let now = std.sys.Clock.now()
+        let client = Client.of(move fd, now)
+        if clients.len() >= CONTROL_MAX_CLIENTS {
+            client.answer(error_reply(roster, "", ERROR_BUSY, "${CONTROL_MAX_CLIENTS} control clients are connected already"), now)
+            client.flush(now)
+            Client.close(move client)
+            continue
+        }
+        let watched: bool = try {
+            std.sys.Poll.register(mut poller, client.fd, std.sys.Token { raw: client_token(client) }, client.interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if watched { clients.push(move client) } else { Client.close(move client) }
+    }
+}
+
+/// Answers every whole request the client has sent so far. Answers true when
+/// one of them ends the daemon.
+fn serve_client(mut client: Client, mut bots: Bots, lines: Lines) -> bool
+    needs { std.sys.Net, std.sys.Clock } {
+    let shutdown = false
+    // Replies the client takes at once make room for more, so this goes round
+    // until the client has nothing whole left or stops reading.
+    loop {
+        while !shutdown && !client.done && client.outbox.len() < OUTBOX_LIMIT {
+            let now = std.sys.Clock.now()
+            match take_line(mut client.inbox) {
+                .Partial => break,
+                .TooLong => {
+                    client.inbox.clear()
+                    client.leaving = true
+                    client.answer(error_reply(bots.roster, "", ERROR_LINE_TOO_LONG, "a request line may hold ${CONTROL_MAX_LINE} bytes"), now)
+                },
+                .Line { bytes } => {
+                    let (reply, ends) = answer_line(bytes, mut bots, lines)
+                    client.answer(reply, now)
+                    shutdown = ends
+                },
+            }
+        }
+        if shutdown {
+            return true
+        }
+        let before = client.outbox.len()
+        client.flush(std.sys.Clock.now())
+        if client.done || before < OUTBOX_LIMIT || client.outbox.len() >= OUTBOX_LIMIT {
+            return false
+        }
+    }
+}
+
+/// Runs one request line. Answers its reply, and whether it ends the daemon.
+fn answer_line(line: [u8], mut bots: Bots, lines: Lines) -> (Reply, bool) {
+    // A bot that ended by itself since the last round is over before the
+    // request is looked at.
+    bots.collect(lines)
+    let request = try {
+        decode_request(line)?
+    } catch {
+        BadRequest { command, error, message } => return (error_reply(bots.roster, command, error, message), false)
+    }
+    match request {
+        .List => {
+            let reply = ok_reply(bots.roster, "list", "${bots.roster.count()} of ${bots.roster.capacity} bots")
+            reply.bots = bots.roster.views()
+            (reply, false)
+        },
+        .Spawn { host, port, user } => (bots.spawn(host, port, user, lines), false),
+        .Stop { id } => (bots.stop(id, lines), false),
+        .Shutdown => {
+            let count = bots.roster.count()
+            let reply = ok_reply(bots.roster, "shutdown", "${count} bots stopped")
+            reply.stopped = count
+            reply.count = 0u64
+            (reply, true)
+        },
+    }
+}
+
+/// Files the reports that arrived and drops the seats of the bots they end.
+fn Bots.collect(mut bots: Bots, lines: Lines) {
+    while lines.reports.try_recv() is .Ok(report) {
+        bots.finish(report)
+    }
+}
+
+fn Bots.finish(mut bots: Bots, report: SessionReport) {
+    bots.roster.finish(report)
+    let at = bots.seat_of(report.id)
+    if at is .Some(i) && bots.seats.try_remove(i) is .Some(seat) {
+        Seat.release(move seat)
+    }
+}
+
+/// Where the seat of a running bot is.
+fn Bots.seat_of(bots: Bots, id: u64) -> std.Option<u64> {
+    bots.seats.find_index { seat => (std.sync.Shared.with(seat) { s => s.id }) == id }
+}
+
+/// Starts one bot, or answers why not. `ok` says the bot has its slot and its
+/// thread, not that the server let it in: `list` tells how that went.
+fn Bots.spawn(mut bots: Bots, host: str, port: u16, user: str, lines: Lines) -> Reply {
+    let Option.Some(id) = bots.roster.admit(host, port, user) else {
+        return error_reply(bots.roster, "spawn", ERROR_CAPACITY, "max bots reached: ${bots.roster.capacity}")
+    }
+    let seat = std.sync.Shared.new(Seat {
+        id: id,
+        host: host.clone(),
+        port: port,
+        user: user.clone(),
+        shm: Option.None,
+        stop: std.sync.Atomic.new(false),
+    })
+    // Unbounded and open for as long as the loop runs: never refused.
+    match lines.seats.try_send(seat.share()) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => Seat.release(move item),
+        .Err(.Closed { item }) => Seat.release(move item),
+    }
+    bots.seats.push_linear(move seat)
+    let reply = ok_reply(bots.roster, "spawn", "bot ${id} started")
+    reply.id = id
+    reply
+}
+
+/// Stops one bot and waits for it to be gone, so its slot is free when the
+/// reply arrives.
+fn Bots.stop(mut bots: Bots, id: u64, lines: Lines) -> Reply {
+    let at = bots.seat_of(id)
+    let .Some(i) = at else {
+        let missing = error_reply(bots.roster, "stop", ERROR_NOT_FOUND, "no bot with id ${id} is running")
+        missing.id = id
+        return missing
+    }
+    bots.roster.stopping(id)
+    Seat.request_stop(bots.seats[i])
+    let gone = false
+    while !gone {
+        match lines.reports.recv_timeout(STOP_WAIT_NS) {
+            .Ok(report) => {
+                bots.finish(report)
+                gone = report.id == id
+            },
+            .Err(_) => break,
+        }
+    }
+    let reply = ok_reply(bots.roster, "stop", if gone { "bot ${id} stopped" } else { "bot ${id} is still stopping" })
+    reply.id = id
+    reply.stopped = if gone { 1u64 } else { 0u64 }
+    reply
+}
+
+/// Lets the overdue clients go, tells the poller what to watch the others for,
+/// and closes the ones that are done. The poller forgets a descriptor before it
+/// is closed, because the next connection may well get the same number.
+fn settle_clients(mut poller: std.sys.Poller, mut clients: std.Vec<Client>, roster: Roster)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for client in mut clients {
+        if !client.done && now >= client.deadline_ns {
+            if client.outbox.len() == 0u64 {
+                client.answer(error_reply(roster, "", ERROR_TIMEOUT, "no whole request line arrived in ${CLIENT_IDLE_NS / 1_000_000_000u64} s"), now)
+                client.flush(now)
+            }
+            client.done = true
+        }
+        if !client.done {
+            let wanted = client.wanted_interest()
+            if wanted != client.interest {
+                let moved: bool = try {
+                    std.sys.Poll.modify(mut poller, client.fd, std.sys.Token { raw: client_token(client) }, wanted)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if moved { client.interest = wanted } else { client.done = true }
+            }
+        }
+    }
+    let at = 0u64
+    while at < clients.len() {
+        if clients[at].done && clients.try_remove(at) is .Some(client) {
+            std.sys.Poll.deregister(mut poller, client.fd) ?? ()
+            Client.close(move client)
+        } else {
+            at = at + 1u64
+        }
+    }
+}
+
+/// A reply every field of which says "nothing happened".
+fn blank_reply(roster: Roster, command: str) -> Reply {
+    Reply {
+        ok: false,
+        command: command.clone(),
+        error: "",
+        message: "",
+        id: 0u64,
+        stopped: 0u64,
+        capacity: roster.capacity,
+        count: roster.count(),
+        bots: [],
+    }
+}
+
+fn ok_reply(roster: Roster, command: str, message: str) -> Reply {
+    let reply = blank_reply(roster, command)
+    reply.ok = true
+    reply.message = message.clone()
+    reply
+}
+
+fn error_reply(roster: Roster, command: str, error: str, message: str) -> Reply {
+    let reply = blank_reply(roster, command)
+    reply.error = error.clone()
+    reply.message = message.clone()
+    reply
+}

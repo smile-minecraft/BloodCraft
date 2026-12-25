@@ -1,0 +1,289 @@
+namespace mc_proto
+
+// Chat, as the server words it.
+//
+// Three packets carry it and every byte of them is somebody else's input: the
+// size of the packet, the depth and the number of its text components and the
+// length of the text that comes out are all bounded here. A message that does
+// not decode is skipped and counted by the layer above, never a reason to drop
+// the connection: the frame around it was sound.
+
+/// The largest chat packet that is decoded at all.
+pub const CHAT_MAX_BYTES: u64 = 65_536u64
+/// The most characters of one message, or of one sender's name, that are kept.
+pub const CHAT_MAX_CHARS: u64 = 512u64
+/// How deep into nested text components the text is collected, and how many
+/// components one message may spend.
+pub const CHAT_MAX_DEPTH: u64 = 16u64
+pub const CHAT_MAX_PARTS: u64 = 256u64
+/// Previous-message entries a player message may list. The game keeps 20.
+const CHAT_MAX_PREVIOUS: u64 = 128u64
+/// Words of a filter mask: more than a longest message needs.
+const CHAT_MAX_MASK_WORDS: u64 = 1024u64
+/// Parameters an inline chat type may name.
+const CHAT_MAX_PARAMETERS: u64 = 64u64
+const CHAT_SIGNATURE_BYTES: u64 = 256u64
+const CHAT_UUID_BYTES: u64 = 16u64
+
+/// Which packet a message came in, and so who can have written it.
+@derive(Copy, Eq)
+pub enum ChatKind {
+    /// The server itself: join messages, command output, plugins.
+    System
+    /// The server, on the line above the hotbar.
+    ActionBar
+    /// A player's message under the player's own id.
+    Player
+    /// A message the server attributes to a name without an account behind it.
+    Disguised
+}
+
+/// One chat message. All of its text is untrusted.
+pub struct ChatMessage {
+    pub kind: ChatKind
+    pub text: str
+    /// The name the server gave the sender. None for a system message.
+    pub sender: Option<str>
+    /// The sender's id as 32 hex digits. Only a player message has one.
+    pub sender_id: Option<str>
+    /// True when a limit cut the text or the name short.
+    pub truncated: bool
+}
+
+/// The text collected from one component tree so far.
+priv struct ChatText {
+    out: str
+    chars: u64
+    parts: u64
+    cut: bool
+}
+
+fn chat_text_new() -> ChatText {
+    ChatText { out: "", chars: 0u64, parts: 0u64, cut: false }
+}
+
+fn chat_append(mut t: ChatText, text: str) {
+    for scalar in std.text.chars(text) {
+        if t.chars >= CHAT_MAX_CHARS {
+            t.cut = true
+            return
+        }
+        std.text.push_scalar(mut t.out, scalar)
+        t.chars = t.chars + 1u64
+    }
+}
+
+/// Collects the readable text of a component. A translated message has no text
+/// of its own, only a key and arguments; the key stands in for the sentence, so
+/// nothing is worded here that the server did not send.
+fn chat_collect(mut t: ChatText, value: Nbt, depth: u64) {
+    if depth > CHAT_MAX_DEPTH || t.parts >= CHAT_MAX_PARTS {
+        t.cut = true
+        return
+    }
+    t.parts = t.parts + 1u64
+    match value {
+        Nbt.Text(text) => chat_append(mut t, text),
+        Nbt.List(list) => {
+            for item in list.items {
+                chat_collect(mut t, item, depth + 1u64)
+            }
+        },
+        Nbt.Compound(entries) => {
+            for entry in entries {
+                // A list of mixed components wraps the plain ones under "".
+                if entry.name == "text" || entry.name == "translate" || entry.name == "keybind" || entry.name == "" {
+                    chat_collect(mut t, entry.value, depth + 1u64)
+                }
+            }
+            for entry in entries {
+                if entry.name == "with" {
+                    chat_arguments(mut t, entry.value, depth + 1u64)
+                }
+            }
+            for entry in entries {
+                if entry.name == "extra" {
+                    chat_collect(mut t, entry.value, depth + 1u64)
+                }
+            }
+        },
+        // A number stands for itself only as an argument; elsewhere it is style.
+        _ => (),
+    }
+}
+
+/// The arguments of a translated message, in brackets behind its key.
+fn chat_arguments(mut t: ChatText, value: Nbt, depth: u64) {
+    if value is .List(list) {
+        chat_append(mut t, "[")
+        let first = true
+        for item in list.items {
+            if !first {
+                chat_append(mut t, ", ")
+            }
+            first = false
+            match item {
+                Nbt.Int(n) => chat_append(mut t, "$n"),
+                Nbt.Long(n) => chat_append(mut t, "$n"),
+                _ => chat_collect(mut t, item, depth + 1u64),
+            }
+            if t.cut {
+                return
+            }
+        }
+        chat_append(mut t, "]")
+    }
+}
+
+/// The text of a component and whether a limit cut it.
+fn chat_flatten(value: Nbt) -> (str, bool) {
+    let t = chat_text_new()
+    chat_collect(mut t, value, 0u64)
+    (t.out, t.cut)
+}
+
+fn chat_clip(text: str) -> (str, bool) {
+    let t = chat_text_new()
+    chat_append(mut t, text)
+    (t.out, t.cut)
+}
+
+/// Steps over a count-prefixed list of `each` bytes per entry.
+fn chat_skip(body: [u8], at: u64, count: u64, each: u64) -> u64 fails { PlayError } {
+    let next = at + count * each
+    if next > body.len() {
+        fail PlayError.Codec(Error.Truncated { at: at, need: count * each, avail: body.len() - at })
+    }
+    next
+}
+
+/// Steps over an optional 256-byte signature.
+fn chat_skip_signature(body: [u8], at: u64) -> u64 fails { PlayError } {
+    let (signed, next) = play_get_bool(body, at)?
+    if signed { chat_skip(body, next, 1u64, CHAT_SIGNATURE_BYTES)? } else { next }
+}
+
+/// Steps over one decoration of an inline chat type.
+fn chat_skip_decoration(body: [u8], at: u64) -> u64 fails { PlayError } {
+    let (_key, p1) = play_get_string(body, at)?
+    let (count, p2) = play_count(body, p1, CHAT_MAX_PARAMETERS)?
+    let pos = p2
+    for _ in 0u64..count {
+        let (_parameter, next) = play_get_var_u32(body, pos)?
+        pos = next
+    }
+    let (_style, p3) = play_get_nbt(body, pos)?
+    p3
+}
+
+/// Steps over the chat type: a registry reference, or 0 and the type itself.
+fn chat_skip_type(body: [u8], at: u64) -> u64 fails { PlayError } {
+    let (id, next) = play_get_var_u32(body, at)?
+    if id != 0u32 {
+        return next
+    }
+    let after = chat_skip_decoration(body, next)?
+    chat_skip_decoration(body, after)?
+}
+
+/// Reads an optional component that is announced by a boolean.
+fn chat_optional(body: [u8], at: u64) -> (Option<Nbt>, u64) fails { PlayError } {
+    let (present, next) = play_get_bool(body, at)?
+    if !present {
+        return (Option.None, next)
+    }
+    let (value, end) = play_get_nbt(body, next)?
+    (Option.Some(value), end)
+}
+
+fn read_system_chat(body: [u8], at: u64) -> (ChatMessage, u64) fails { PlayError } {
+    let (chat, next) = get_play_system_chat(body, at)?
+    let (text, cut) = chat_flatten(chat.content)
+    (ChatMessage {
+        kind: if chat.is_action_bar { ChatKind.ActionBar } else { ChatKind.System },
+        text: text, sender: Option.None, sender_id: Option.None, truncated: cut,
+    }, next)
+}
+
+fn read_disguised_chat(body: [u8], at: u64) -> (ChatMessage, u64) fails { PlayError } {
+    let (message, p1) = play_get_nbt(body, at)?
+    let p2 = chat_skip_type(body, p1)?
+    let (name, p3) = play_get_nbt(body, p2)?
+    let (_target, p4) = chat_optional(body, p3)?
+    let (text, cut) = chat_flatten(message)
+    let (sender, name_cut) = chat_flatten(name)
+    (ChatMessage {
+        kind: ChatKind.Disguised, text: text,
+        sender: if sender == "" { Option.None } else { Option.Some(sender) },
+        sender_id: Option.None, truncated: cut || name_cut,
+    }, p4)
+}
+
+fn read_player_chat(body: [u8], at: u64) -> (ChatMessage, u64) fails { PlayError } {
+    let (_global_index, p1) = play_get_var_u32(body, at)?
+    let p2 = chat_skip(body, p1, 1u64, CHAT_UUID_BYTES)?
+    let sender_id = std.text.to_hex(body[p1..p2].to_vec())
+    let (_index, p3) = play_get_var_u32(body, p2)?
+    let p4 = chat_skip_signature(body, p3)?
+    let (plain, p5) = play_get_string(body, p4)?
+    // The timestamp and the salt.
+    let p6 = chat_skip(body, p5, 2u64, 8u64)?
+    let (previous, p7) = play_count(body, p6, CHAT_MAX_PREVIOUS)?
+    let pos = p7
+    for _ in 0u64..previous {
+        let (id, next) = play_get_var_u32(body, pos)?
+        pos = if id == 0u32 { chat_skip(body, next, 1u64, CHAT_SIGNATURE_BYTES)? } else { next }
+    }
+    let (decorated, p8) = chat_optional(body, pos)?
+    let (filter, p9) = play_get_var_u32(body, p8)?
+    let p10 = if filter == 2u32 {
+        let (words, next) = play_count(body, p9, CHAT_MAX_MASK_WORDS)?
+        chat_skip(body, next, words, 8u64)?
+    } else {
+        p9
+    }
+    let p11 = chat_skip_type(body, p10)?
+    let (name, p12) = play_get_nbt(body, p11)?
+    let (_target, p13) = chat_optional(body, p12)?
+    // What the player typed, or the server's rendering of it when the server
+    // sent nothing else.
+    let (typed, typed_cut) = chat_clip(plain)
+    let (text, cut) = if typed == "" && decorated is .Some(shown) { chat_flatten(shown) } else { (typed, typed_cut) }
+    let (sender, name_cut) = chat_flatten(name)
+    (ChatMessage {
+        kind: ChatKind.Player, text: text,
+        sender: if sender == "" { Option.None } else { Option.Some(sender) },
+        sender_id: Option.Some(sender_id), truncated: cut || name_cut,
+    }, p13)
+}
+
+/// The chat event a packet carries: the message, or the note that one could not
+/// be read. None for a packet that is no chat.
+fn chat_event(p: PacketView) -> Option<PlayEvent> {
+    let system = p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_SYSTEM_CHAT_ID)
+    let player = p.id == std.u16.to_u32(PACKET_PLAY_TO_CLIENT_PLAYER_CHAT_ID)
+    if !system && !player && p.id != std.u16.to_u32(PACKET_PLAY_TO_CLIENT_PROFILELESS_CHAT_ID) {
+        return Option.None
+    }
+    let body: [u8] = p.body.view_of()
+    if body.len() > CHAT_MAX_BYTES {
+        return Option.Some(PlayEvent.ChatUnreadable)
+    }
+    let read: Result<(ChatMessage, u64), PlayError> = try {
+        Result.Ok { value: if system {
+            read_system_chat(body, p.fields_at)?
+        } else if player {
+            read_player_chat(body, p.fields_at)?
+        } else {
+            read_disguised_chat(body, p.fields_at)?
+        } }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match move read {
+        Result.Ok { value: (message, next) } => {
+            Option.Some(if next == body.len() { PlayEvent.Chat(message) } else { PlayEvent.ChatUnreadable })
+        },
+        Result.Err { .. } => Option.Some(PlayEvent.ChatUnreadable),
+    }
+}

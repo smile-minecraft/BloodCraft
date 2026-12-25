@@ -677,3 +677,528 @@ test "a map chunk reaches the hook and a refused chunk stops the session" {
         release_memory(move keep)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Action packets: the mining, combat and particle paths of a live session.
+//
+// Every serverbound byte below is hand-computed from the pinned 26.1 protocol
+// table (tools/codegen/spec/26.1/protocol.json), not copied from the encoder:
+// VarInt = 7-bit little-endian groups, position = one i64 packing x in 26 bits,
+// z in 26 bits and y in 12 bits, i8/f32/i16 big-endian.
+// ---------------------------------------------------------------------------
+
+/// One `block_dig` body, with the encoder's refusal turned into a failed test
+/// instead of an empty body that would compare as a mismatch somewhere else.
+fn encode_block_dig(status: u32, x: i32, y: i32, z: i32, face: i8, sequence: u32) -> Vec<u8> {
+    let encoded: Result<Vec<u8>, PlayError> = try {
+        Result.Ok { value: mc_proto.encode_play_block_dig(status, PlayBlockPos { x: x, y: y, z: z }, face, sequence)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match encoded {
+        Result.Ok { value } => value,
+        Result.Err { .. } => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+fn encode_use_item(sequence: u32) -> Vec<u8> {
+    let encoded: Result<Vec<u8>, PlayError> = try {
+        Result.Ok { value: mc_proto.encode_play_use_item(PlayHand.MainHand, sequence, 0.0f32, 0.0f32)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match encoded {
+        Result.Ok { value } => value,
+        Result.Err { .. } => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+fn encode_use_entity(target: u32) -> Vec<u8> {
+    let encoded: Result<Vec<u8>, PlayError> = try {
+        Result.Ok { value: mc_proto.encode_play_use_entity(target, PlayHand.MainHand, PlayVec3 { x: 0.0, y: 0.0, z: 0.0 }, false)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match encoded {
+        Result.Ok { value } => value,
+        Result.Err { .. } => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+test "block_dig encodes start, stop and abort with the sequence the server acks" {
+    // start_destroy (status 0) at (1, 64, 2), face 1 (up), sequence 0:
+    // body = id 41, status 0, position, face 1, sequence 0 -> 12 bytes.
+    let start = encode_block_dig(0u32, 1i32, 64i32, 2i32, 1i8, 0u32)
+    // The encoders return packet bodies; the frame length is the session's job.
+    expect_bytes(start.slice(0u64, start.len()),
+        [41u8, 0u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 32u8, 64u8, 1u8, 0u8])
+    // stop_destroy (status 2), same block, sequence 1.
+    let stop = encode_block_dig(2u32, 1i32, 64i32, 2i32, 1i8, 1u32)
+    expect_bytes(stop.slice(0u64, stop.len()),
+        [41u8, 2u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 32u8, 64u8, 1u8, 1u8])
+    // A coordinate the 12-bit y cannot carry is refused by the encoder rather
+    // than silently truncated onto another block.
+    let refused: Result<Vec<u8>, PlayError> = try {
+        Result.Ok { value: mc_proto.encode_play_block_dig(0u32, PlayBlockPos { x: 1i32, y: 5000i32, z: 2i32 }, 1i8, 0u32)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match refused {
+        Result.Ok { .. } => assert false,
+        Result.Err { .. } => (),
+    }
+}
+
+test "the action packets the live session sends have exact bodies" {
+    // arm_animation (63), hand 0
+    expect_bytes(mc_proto.encode_play_arm_swing(PlayHand.MainHand), [63u8, 0u8])
+    // attack (1), entity 5
+    expect_bytes(mc_proto.encode_play_attack(5u32), [1u8, 5u8])
+    // held_item_slot (53), slot 3 as an i16
+    expect_bytes(mc_proto.encode_play_held_item_slot(3i16), [53u8, 0u8, 3u8])
+    // use_item (67): hand 0, sequence 0, rotation (0, 0) as two f32
+    let use_item = encode_use_item(0u32)
+    expect_bytes(use_item.slice(0u64, use_item.len()),
+        [67u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    // use_entity (26): target 5, hand 0, lpVec3 zero (one 0 byte), sneaking false
+    let use_entity = encode_use_entity(5u32)
+    expect_bytes(use_entity.slice(0u64, use_entity.len()), [26u8, 5u8, 0u8, 0u8, 0u8])
+}
+
+/// Frames for the action and particle decoders. The wire shape of each packet
+/// has its own golden test in `play_clientbound_tests.blood`; what this test
+/// asserts is the *decoded* fields, so the frames are built with the codec's own
+/// putters instead of repeating those bytes here.
+fn action_frame(body: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let _ = put_frame(mut out, body)
+    out
+}
+
+fn action_frames() -> Vec<Vec<u8>> {
+    let frames = Vec.new<Vec<u8>>()
+
+    let ack = Vec.new<u8>()
+    let _ = put_var_u32(mut ack, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ACKNOWLEDGE_PLAYER_DIGGING_ID))
+    let _ = put_play_ack_player_digging(mut ack, PlayAckPlayerDigging { sequence_id: 7u32 })
+    frames.push(action_frame(ack.slice(0u64, ack.len())))
+
+    let damage = Vec.new<u8>()
+    let _ = put_var_u32(mut damage, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_DAMAGE_EVENT_ID))
+    let _ = put_var_u32(mut damage, 5u32)
+    let _ = put_var_u32(mut damage, 1u32)
+    let _ = put_var_u32(mut damage, 2u32)
+    let _ = put_var_u32(mut damage, 3u32)
+    let _ = put_bool(mut damage, false)
+    frames.push(action_frame(damage.slice(0u64, damage.len())))
+
+    let velocity = Vec.new<u8>()
+    let _ = put_var_u32(mut velocity, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ENTITY_VELOCITY_ID))
+    let _ = put_var_u32(mut velocity, 5u32)
+    let _ = put_play_lp_vec3(mut velocity, PlayVec3 { x: 0.0, y: 0.0, z: 0.0 }) ?? 0u64
+    frames.push(action_frame(velocity.slice(0u64, velocity.len())))
+
+    let hurt = Vec.new<u8>()
+    let _ = put_var_u32(mut hurt, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_HURT_ANIMATION_ID))
+    let _ = put_var_u32(mut hurt, 5u32)
+    let _ = put_f32(mut hurt, 0.0f32)
+    frames.push(action_frame(hurt.slice(0u64, hurt.len())))
+
+    let animation = Vec.new<u8>()
+    let _ = put_var_u32(mut animation, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_BLOCK_BREAK_ANIMATION_ID))
+    let _ = put_var_u32(mut animation, 5u32)
+    let _ = put_play_block_pos(mut animation, PlayBlockPos { x: 1i32, y: 64i32, z: 2i32 }) ?? 0u64
+    let _ = put_i8(mut animation, -1i8)
+    frames.push(action_frame(animation.slice(0u64, animation.len())))
+
+    let swing = Vec.new<u8>()
+    let _ = put_var_u32(mut swing, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ANIMATION_ID))
+    let _ = put_play_animation(mut swing, PlayAnimation { entity_id: 5u32, animation: 4u8 })
+    frames.push(action_frame(swing.slice(0u64, swing.len())))
+
+    let status = Vec.new<u8>()
+    let _ = put_var_u32(mut status, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ENTITY_STATUS_ID))
+    let _ = put_play_entity_status(mut status, PlayEntityStatus { entity_id: 7i32, entity_status: 18i8 })
+    frames.push(action_frame(status.slice(0u64, status.len())))
+
+    let destroy = Vec.new<u8>()
+    let _ = put_var_u32(mut destroy, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ENTITY_DESTROY_ID))
+    let ids = Vec.new<u32>()
+    ids.push(5u32)
+    ids.push(7u32)
+    let _ = put_play_entity_destroy(mut destroy, PlayEntityDestroy { entity_ids: ids }) ?? 0u64
+    frames.push(action_frame(destroy.slice(0u64, destroy.len())))
+
+    let spawn = Vec.new<u8>()
+    let _ = put_var_u32(mut spawn, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_SPAWN_ENTITY_ID))
+    let _ = put_play_spawn_entity(mut spawn, PlaySpawnEntity {
+        entity_id: 9u32,
+        object_uuid: PlayUuid { msb: 1u64, lsb: 2u64 },
+        entity_type: 0u32,
+        x: 1.0,
+        y: 64.0,
+        z: 2.0,
+        velocity: PlayVec3 { x: 0.0, y: 0.0, z: 0.0 },
+        pitch: 0i8,
+        yaw: 0i8,
+        head_pitch: 0i8,
+        object_data: 0u32,
+    }) ?? 0u64
+    frames.push(action_frame(spawn.slice(0u64, spawn.len())))
+
+    let burst = Vec.new<u8>()
+    let _ = put_var_u32(mut burst, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_WORLD_PARTICLES_ID))
+    let _ = put_play_world_particles(mut burst, PlayWorldParticles {
+        long_distance: false,
+        always_show: true,
+        x: 1.5,
+        y: 64.5,
+        z: 2.5,
+        offset_x: 0.5f32,
+        offset_y: 0.5f32,
+        offset_z: 0.5f32,
+        velocity_offset: 0.0f32,
+        amount: 3i32,
+        particle: PlayParticle.Flame,
+    }) ?? 0u64
+    frames.push(action_frame(burst.slice(0u64, burst.len())))
+
+    let event = Vec.new<u8>()
+    let _ = put_var_u32(mut event, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_WORLD_EVENT_ID))
+    let _ = put_play_world_event(mut event, PlayWorldEvent {
+        effect_id: 2002i32,
+        location: PlayBlockPos { x: 1i32, y: 64i32, z: 2i32 },
+        data: -13083194i32,
+        global: true,
+    }) ?? 0u64
+    frames.push(action_frame(event.slice(0u64, event.len())))
+
+    let attributes = Vec.new<u8>()
+    let _ = put_var_u32(mut attributes, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ENTITY_UPDATE_ATTRIBUTES_ID))
+    let _ = put_var_u32(mut attributes, 1u32)
+    let _ = put_var_u32(mut attributes, 1u32)
+    let _ = put_var_u32(mut attributes, PLAY_ATTRIBUTE_ATTACK_SPEED)
+    let _ = put_f64(mut attributes, 4.0f64)
+    let _ = put_var_u32(mut attributes, 1u32)
+    let _ = put_string(mut attributes, "")
+    let _ = put_f64(mut attributes, -2.4f64)
+    let _ = put_i8(mut attributes, 0i8)
+    frames.push(action_frame(attributes.slice(0u64, attributes.len())))
+    frames
+}
+
+test "the decoded action and particle frames carry what the server sent" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks, Wire = Wire.Memory } {
+        let (client, server, keep) = memory_pair()
+        queue_main_flow(server)
+        let frames = action_frames()
+        let f = 0u64
+        while f < frames.len() {
+            let frame = frames[f]
+            expect_sent(Wire.send(server, frame.slice(0u64, frame.len())))
+            f = f + 1u64
+        }
+        // Every observation is recorded into plain integers and checked after
+        // the session: an assert inside the hook would capture the test's
+        // assertion service into the session's worker.
+        let log = Vec.new<i64>()
+        // queue_main_flow queues 16 frames and this test answers 12 more.
+        let report = run_hook_or_panic(client, "localhost", 25565u16, "Player", 5_000_000_000u64,
+            Option.None, Option.Some(28u64), { |event| match event {
+                .BlockChangedAck { sequence } => {
+                    log.push(1i64)
+                    log.push(std.u32.to_i64(sequence))
+                    PlayApply.Ok
+                },
+                .DamageEvent { entity_id, source_type, source_cause, source_direct } => {
+                    log.push(2i64)
+                    log.push(std.u32.to_i64(entity_id))
+                    log.push(std.u32.to_i64(source_type))
+                    log.push(std.u32.to_i64(source_cause))
+                    log.push(std.u32.to_i64(source_direct))
+                    PlayApply.Ok
+                },
+                .EntityVelocity { entity_id, x, y, z } => {
+                    log.push(3i64)
+                    log.push(std.u32.to_i64(entity_id))
+                    log.push(if x == 0.0 && y == 0.0 && z == 0.0 { 1i64 } else { 0i64 })
+                    PlayApply.Ok
+                },
+                .HurtAnimation { entity_id, yaw } => {
+                    log.push(4i64)
+                    log.push(std.u32.to_i64(entity_id))
+                    log.push(if yaw == 0.0f32 { 1i64 } else { 0i64 })
+                    PlayApply.Ok
+                },
+                .BlockBreakAnimation { entity_id, x, y, z, stage } => {
+                    log.push(5i64)
+                    log.push(std.u32.to_i64(entity_id))
+                    log.push(std.i32.to_i64(x))
+                    log.push(std.i32.to_i64(y))
+                    log.push(std.i32.to_i64(z))
+                    log.push(std.i8.to_i64(stage))
+                    PlayApply.Ok
+                },
+                .Animation(animation) => {
+                    log.push(6i64)
+                    log.push(std.u32.to_i64(animation.entity_id))
+                    log.push(std.u8.to_i64(animation.animation))
+                    PlayApply.Ok
+                },
+                .EntityStatus(status) => {
+                    log.push(7i64)
+                    log.push(std.i32.to_i64(status.entity_id))
+                    log.push(std.i8.to_i64(status.entity_status))
+                    PlayApply.Ok
+                },
+                .EntityDestroy { entity_ids } => {
+                    log.push(8i64)
+                    log.push(std.u64.to_i64(entity_ids.len()))
+                    for id in entity_ids {
+                        log.push(std.u32.to_i64(id))
+                    }
+                    PlayApply.Ok
+                },
+                .SpawnEntity { entity_id, x, y, z, .. } => {
+                    log.push(9i64)
+                    log.push(std.u32.to_i64(entity_id))
+                    log.push(if x == 1.0 && y == 64.0 && z == 2.0 { 1i64 } else { 0i64 })
+                    PlayApply.Ok
+                },
+                .WorldParticles(burst) => {
+                    log.push(10i64)
+                    log.push(std.i32.to_i64(burst.amount))
+                    log.push(if burst.always_show { 1i64 } else { 0i64 })
+                    log.push(if burst.long_distance { 1i64 } else { 0i64 })
+                    log.push(if burst.x == 1.5 && burst.y == 64.5 && burst.z == 2.5 { 1i64 } else { 0i64 })
+                    PlayApply.Ok
+                },
+                .WorldEvent(event) => {
+                    log.push(11i64)
+                    log.push(std.i32.to_i64(event.effect_id))
+                    log.push(std.i32.to_i64(event.location.x))
+                    log.push(std.i32.to_i64(event.location.y))
+                    log.push(std.i32.to_i64(event.location.z))
+                    log.push(std.i32.to_i64(event.data))
+                    log.push(if event.global { 1i64 } else { 0i64 })
+                    PlayApply.Ok
+                },
+                .EntityAttributes { entity_id, values } => {
+                    log.push(12i64)
+                    log.push(std.u32.to_i64(entity_id))
+                    log.push(std.u64.to_i64(values.len()))
+                    if values.len() == 1u64 {
+                        let value = values[0u64]
+                        log.push(std.u32.to_i64(value.key))
+                        log.push(if value.base == 4.0f64 { 1i64 } else { 0i64 })
+                        // 4.0 + (-2.4) = 1.6, the sword's attack speed.
+                        let diff = std.f64.abs(value.value - 1.6f64)
+                        log.push(if diff < 1.0e-9 { 1i64 } else { 0i64 })
+                    }
+                    PlayApply.Ok
+                },
+                _ => PlayApply.Ok,
+            }})
+        assert report.final_phase == Phase.Play
+        let want: Vec<i64> = [
+            1i64, 7i64,
+            2i64, 5i64, 1i64, 2i64, 3i64,
+            3i64, 5i64, 1i64,
+            4i64, 5i64, 1i64,
+            5i64, 5i64, 1i64, 64i64, 2i64, -1i64,
+            6i64, 5i64, 4i64,
+            7i64, 7i64, 18i64,
+            8i64, 2i64, 5i64, 7i64,
+            9i64, 9i64, 1i64,
+            10i64, 3i64, 1i64, 0i64, 1i64,
+            11i64, 2002i64, 1i64, 64i64, 2i64, -13083194i64, 1i64,
+            12i64, 1i64, 1i64, 4i64, 1i64, 1i64,
+        ]
+        assert log.len() == want.len()
+        let i = 0u64
+        while i < want.len() {
+            assert log[i] == want[i]
+            i = i + 1u64
+        }
+        Wire.close(move client)
+        Wire.close(move server)
+        release_memory(move keep)
+    }
+}
+
+/// One `entity_update_attributes` property with the modifiers given, in the
+/// order they are written.
+fn attribute_frame(key: u32, base: f64, modifiers: Vec<(f64, i8)>) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = put_var_u32(mut body, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_ENTITY_UPDATE_ATTRIBUTES_ID))
+    let _ = put_var_u32(mut body, 1u32)
+    let _ = put_var_u32(mut body, 1u32)
+    let _ = put_var_u32(mut body, key)
+    let _ = put_f64(mut body, base)
+    let _ = put_var_u32(mut body, std.u64.to_u32(modifiers.len()))
+    for (amount, operation) in modifiers {
+        let _ = put_string(mut body, "")
+        let _ = put_f64(mut body, amount)
+        let _ = put_i8(mut body, operation)
+    }
+    action_frame(body.slice(0u64, body.len()))
+}
+
+/// Reads the single attribute value back out of one frame.
+fn decode_attribute(frame: Vec<u8>) -> PlayAttributeValue {
+    let total = Vec.new<u8>()
+    total.push_bytes(frame.slice(0u64, frame.len()))
+    let (body, _next) = get_frame(total.slice(0u64, total.len()), 0u64, 2_000_000u64) ?? (Vec.new<u8>(), 0u64)
+    let view = packet_view(move body) ?? PacketView { id: 0u32, body: Vec.new<u8>(), fields_at: 0u64 }
+    let fields = view.body.slice(0u64, view.body.len())
+    let (entity_id, values, _pos) = get_play_entity_update_attributes(fields, view.fields_at) ?? (0u32, Vec.new<PlayAttributeValue>(), 0u64)
+    let _ = entity_id
+    values[0u64]
+}
+
+test "attribute modifiers are applied by operation, not in the order they arrive" {
+    // Vanilla `AttributeInstance.calculateValue`: every addition is summed
+    // first, the base-scaled multipliers apply to that sum, and the total
+    // multipliers multiply the result. The packet order must not matter, so
+    // these three frames differ only in the order of the same three modifiers.
+    //
+    // base 4.0, +(-2.4) addition, +0.5 multiply_base, +0.25 multiply_total:
+    //   sum   = 4.0 - 2.4 = 1.6
+    //   after multiply_base: 1.6 + 1.6*0.5 = 2.4
+    //   after multiply_total: 2.4 * 1.25 = 3.0
+    let sorted = attribute_frame(PLAY_ATTRIBUTE_ATTACK_SPEED, 4.0f64,
+        [(-2.4f64, 0i8), (0.5f64, 1i8), (0.25f64, 2i8)])
+    let shuffled = attribute_frame(PLAY_ATTRIBUTE_ATTACK_SPEED, 4.0f64,
+        [(0.25f64, 2i8), (-2.4f64, 0i8), (0.5f64, 1i8)])
+    let reversed = attribute_frame(PLAY_ATTRIBUTE_ATTACK_SPEED, 4.0f64,
+        [(0.5f64, 1i8), (0.25f64, 2i8), (-2.4f64, 0i8)])
+
+    let a = decode_attribute(sorted)
+    let b = decode_attribute(shuffled)
+    let c = decode_attribute(reversed)
+    let expected = 3.0f64
+    assert std.f64.abs(a.value - expected) < 1.0e-9
+    assert std.f64.abs(b.value - expected) < 1.0e-9
+    assert std.f64.abs(c.value - expected) < 1.0e-9
+    // The base is reported untouched, so a caller can see what the modifiers
+    // started from.
+    assert a.base == 4.0f64
+    assert a.key == PLAY_ATTRIBUTE_ATTACK_SPEED
+}
+
+test "two additions are summed before the base-scaled multiplier sees them" {
+    // base 2.0, +1 and +1 additions, then multiply_base 0.5:
+    //   sum = 4.0, then 4.0 + 4.0*0.5 = 6.0. Scaling the untouched base would
+    //   give 5.0, and applying the modifiers in packet order would give 5.5.
+    let frame = attribute_frame(PLAY_ATTRIBUTE_ATTACK_DAMAGE, 2.0f64,
+        [(1.0f64, 0i8), (0.5f64, 1i8), (1.0f64, 0i8)])
+    let value = decode_attribute(frame)
+    assert std.f64.abs(value.value - 6.0f64) < 1.0e-9
+}
+
+test "a weapon-only addition still lands on the base" {
+    // The real packet for a held sword: base 4.0 and one -2.4 addition.
+    let frame = attribute_frame(PLAY_ATTRIBUTE_ATTACK_SPEED, 4.0f64, [(-2.4f64, 0i8)])
+    let value = decode_attribute(frame)
+    assert std.f64.abs(value.value - 1.6f64) < 1.0e-9
+}
+
+test "rx_buffer advances cursor in place and compacts only at threshold" {
+    let rx = rx_new()
+    let cap0 = rx.buf.cap()
+    assert cap0 >= RX_INIT_CAP
+
+    // Below RX_COMPACT_MIN_USED: cursor advances without shifting the prefix.
+    for _ in 0u64..100u64 {
+        rx.buf.push_byte(7u8)
+    }
+    rx.used = 80u64
+    rx_compact(mut rx)
+    assert rx.used == 80u64
+    assert rx.buf.len() == 100u64
+
+    // Consuming everything clears in O(1) while retaining buffer capacity.
+    rx.used = 100u64
+    rx_compact(mut rx)
+    assert rx.used == 0u64
+    assert rx.buf.len() == 0u64
+    assert rx.buf.cap() == cap0
+
+    // When a small suffix follows a large consumed prefix, compact shifts only
+    // the remaining bytes to index 0; when the suffix is larger than the
+    // consumed prefix, compact leaves it untouched.
+    for i in 0u64..RX_COMPACT_MIN_USED {
+        rx.buf.push_byte((i & 0xFFu64).to_u8())
+    }
+    rx.buf.push_bytes([11u8, 22u8, 33u8])
+    rx.used = RX_COMPACT_MIN_USED
+    rx_compact(mut rx)
+    assert rx.used == 0u64
+    assert rx.buf.len() == 3u64
+    expect_bytes(rx_unread(rx), [11u8, 22u8, 33u8])
+
+    for _ in 0u64..(RX_COMPACT_MIN_USED * 2u64) {
+        rx.buf.push_byte(99u8)
+    }
+    rx.used = RX_COMPACT_MIN_USED
+    let len_before = rx.buf.len()
+    rx_compact(mut rx)
+    assert rx.used == RX_COMPACT_MIN_USED
+    assert rx.buf.len() == len_before
+}
+
+fn keep_alive_burst(count: u64) -> Vec<u8> {
+    let ka_body = Vec.new<u8>()
+    let _ = put_var_u32(mut ka_body, std.u16.to_u32(PACKET_PLAY_TO_CLIENT_KEEP_ALIVE_ID))
+    let _ = put_i64(mut ka_body, 77i64)
+    let one = action_frame(ka_body.slice(0u64, ka_body.len()))
+    let burst = Vec.with_capacity<u8>(one.len() * count)
+    let i = 0u64
+    while i < count {
+        burst.push_bytes(one.view_of())
+        i = i + 1u64
+    }
+    burst
+}
+
+fn run_keep_alive_burst(count: u64) -> SessionReport needs { Wire, std.tasks.Tasks, std.sys.Clock } {
+    let (client, server, keep) = memory_pair()
+    queue_main_flow(server)
+    // Deliver across multiple chunks so the receive cursor drains queued
+    // frames in place and exercises compaction across chunk boundaries.
+    let burst = keep_alive_burst(count)
+    let chunk_size = 4096u64
+    let at = 0u64
+    while at < burst.len() {
+        let next = at + chunk_size
+        let end = if next > burst.len() { burst.len() } else { next }
+        expect_sent(Wire.send(server, burst.view_of()[at..end]))
+        at = end
+    }
+    // queue_main_flow sends 16 frames before the burst.
+    let report = run_or_panic(client, "localhost", 25565u16, "Player", 5_000_000_000u64,
+        Option.None, Option.Some(16u64 + count))
+    Wire.close(move client)
+    Wire.close(move server)
+    release_memory(move keep)
+    report
+}
+
+test "a large keep-alive backlog drains accurately across compaction boundaries" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks, Wire = Wire.Memory } {
+        let count = 900u64
+        let report = run_keep_alive_burst(count)
+        assert report.final_phase == Phase.Play
+        assert report.keep_alives_answered == 2u64 + count
+        assert report.frames_received == 16u64 + count
+    }
+}

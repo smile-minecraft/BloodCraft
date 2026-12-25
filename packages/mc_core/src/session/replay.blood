@@ -1,0 +1,148 @@
+namespace mc_core
+
+// Driving one recorded session again, from a trace instead of a socket.
+//
+// The replay feeds the recorded frames into the same session loop the live run
+// used, through an in-memory transport: the loop's framing, its inflate, its
+// dispatch into the plan, the physics and the particles are the same code. Only
+// what is on the other side of the transport differs, and that is the whole
+// point — a replay that took a different path through the core would verify
+// nothing.
+//
+// Ticks come from `std.tasks.Tasks.Deterministic` and a virtual clock, so a
+// minute of play replays in well under a second.
+
+/// How the replay ended. Zero is success.
+pub const REPLAY_OK: u8 = 0u8
+/// A tick's state hash disagreed with the recording.
+pub const REPLAY_HASH_MISMATCH: u8 = 1u8
+/// The replay consumed fewer frames than the recording holds: it stopped
+/// before the recording did.
+pub const REPLAY_FRAMES_SHORT: u8 = 2u8
+/// The replay reached a different number of ticks than the recording holds.
+pub const REPLAY_HASHES_SHORT: u8 = 3u8
+/// The session failed on a frame the recording said would be accepted.
+pub const REPLAY_SESSION_FAILED: u8 = 4u8
+/// The transport the recording names is not one a replay can drive.
+pub const REPLAY_BAD_WIRE: u8 = 5u8
+/// A frame taken out of the recording was rejected by the codec, so the frame
+/// was damaged: the live run would never have received it.
+pub const REPLAY_BAD_FRAME: u8 = 6u8
+
+/// The result of one replay.
+pub struct ReplayOutcome {
+    pub code: u8
+    /// Ticks the replay got through before it stopped.
+    pub ticks: u32
+    /// The first tick whose hash disagreed, or the tick count when none did.
+    pub first_diff_tick: u32
+    /// The parts of that tick that disagreed, as a `PART_*` code.
+    pub first_diff_part: u8
+    /// What the recording hashed that tick to.
+    pub recorded_hash: u64
+    /// What the replay hashed it to.
+    pub replayed_hash: u64
+    /// Ticks and frames the replay consumed, for the report.
+    pub frames: u64
+}
+
+/// One replay's whole result: how far it got, and what disagreed if anything did.
+pub struct ReplayReport {
+    pub outcome: ReplayOutcome
+    /// The session's own counters, for the report.
+    pub frames_received: u64,
+    /// Bytes the client wrote during the replay.
+    pub bytes_sent: u64,
+    /// Ticks the recording held.
+    pub ticks_recorded: u64,
+    /// Frames the recording held.
+    pub frames_recorded: u64,
+    /// Frames the replay got through.
+    pub ticks_run: u64,
+}
+
+pub fn replay_outcome(code: u8, ticks: u32, first_diff_tick: u32, first_diff_part: u8, recorded_hash: u64, replayed_hash: u64, frames: u64) -> ReplayOutcome {
+    ReplayOutcome {
+        code: code,
+        ticks: ticks,
+        first_diff_tick: first_diff_tick,
+        first_diff_part: first_diff_part,
+        recorded_hash: recorded_hash,
+        replayed_hash: replayed_hash,
+        frames: frames,
+    }
+}
+
+/// The hashes a replay of this recording must reproduce, in tick order.
+pub fn replay_expected_hashes(body: TraceBody) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(body.ticks.len())
+    for tick in body.ticks {
+        out.push(tick.hash)
+    }
+    out
+}
+
+/// How many frames the recording holds.
+pub fn replay_frame_count(body: TraceBody) -> u64 {
+    body.frames.len()
+}
+
+/// The code a finished replay reports.
+///
+/// `REPLAY_OK` is the only verdict that needs everything to have gone right at
+/// once: no tick disagreed, every recorded tick was reproduced and every
+/// recorded frame consumed, and the session itself ended on its own terms. A
+/// session that broke on a frame the codec refused is a damaged recording
+/// (`bad_frame`); one that broke any other way is a replay that did not run.
+/// Each way of coming up short has its own code, so a caller can tell an edited
+/// recording from a damaged one and from a run that simply stopped early.
+pub fn replay_code(
+    mismatched: bool,
+    complete: bool,
+    bad_frame: bool,
+    broke: bool,
+    ticks_recorded: u64,
+    ticks_run: u64,
+    frames_recorded: u64,
+    frames_out: u64,
+) -> u8 {
+    if mismatched {
+        return REPLAY_HASH_MISMATCH
+    }
+    if bad_frame {
+        return REPLAY_BAD_FRAME
+    }
+    if broke {
+        return REPLAY_SESSION_FAILED
+    }
+    if !complete || ticks_run != ticks_recorded {
+        return REPLAY_HASHES_SHORT
+    }
+    if frames_out != frames_recorded {
+        return REPLAY_FRAMES_SHORT
+    }
+    REPLAY_OK
+}
+
+/// The verb a replay's refusal names, for the CLI's line.
+pub fn replay_problem(code: u8, first_diff_tick: u32, part: u8) -> str {
+    if code == REPLAY_HASH_MISMATCH {
+        return "tick ${first_diff_tick} differs in ${hash_part_name(part)}"
+    }
+    if code == REPLAY_FRAMES_SHORT {
+        return "the replay stopped before the recording's last frame"
+    }
+    if code == REPLAY_HASHES_SHORT {
+        return "the replay reached a different number of ticks than the recording holds"
+    }
+    if code == REPLAY_SESSION_FAILED {
+        return "the session failed on a recorded frame"
+    }
+    if code == REPLAY_BAD_WIRE {
+        return "the recording names a transport this build does not replay"
+    }
+    if code == REPLAY_BAD_FRAME {
+        return "a recorded frame did not decode: the recording's bytes are damaged"
+    }
+    ""
+}

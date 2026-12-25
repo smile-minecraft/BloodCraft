@@ -8,6 +8,10 @@ const SSE_LOOPBACK_BITS: u32 = 0x7f00_0001u32
 const SSE_MAX_HEADER_BYTES: u64 = 16384u64
 const SSE_READ_CHUNK: u64 = 4096u64
 const SSE_IO_TIMEOUT_MS: u64 = 1000u64
+/// Total time one HTTP response or SSE event may take to leave its socket.
+const SSE_SEND_TIMEOUT_MS: u64 = 1000u64
+/// Reads a liveness probe may spend on bytes a stream's client was not asked for.
+const SSE_PROBE_READS: u64 = 16u64
 const SSE_SESSION_BYTES: u64 = 16u64
 
 /// The address the SSE transport binds: loopback only unless a caller dials
@@ -17,15 +21,33 @@ pub fn sse_bind_addr(port: u16) -> std.sys.SocketAddr {
     std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SSE_LOOPBACK_BITS), port)
 }
 
-/// One blocking HTTP server exposing MCP over the SSE transport. It accepts
-/// one SSE stream and answers POST messages on separate connections while the
-/// stream stays open; a new stream replaces the previous one.
+/// Accept failures in a row after which the listener counts as broken.
+const SSE_ACCEPT_TRIES: u64 = 100u64
+
+/// One HTTP server exposing MCP over the SSE transport. One thread takes every
+/// request; tool calls run on workers, which send their answers over the
+/// stream. There is at most one SSE stream: it is the client, and when it is
+/// gone every bot goes with it.
 pub struct SseServer {
     priv listener: i32
-    priv session: i32
-    priv session_id: str
     priv port: u16
     priv config: TransportConfig
+}
+
+/// The open SSE stream, shared by the loop and its workers. Only the loop opens
+/// and closes it.
+priv struct Stream {
+    /// -1 while there is none.
+    fd: i32
+    id: str
+    /// A write failed, so the client is as good as gone.
+    dead: bool
+}
+
+/// What the request handlers work with.
+struct SseLine {
+    stream: std.sync.Shared<std.sync.Mutex<Stream>>
+    crew: Crew
 }
 
 /// One HTTP request read from a connection.
@@ -56,8 +78,6 @@ pub fn SseServer.open(port: u16, config: TransportConfig) -> SseServer needs { s
     match port_result {
         .Ok(bound) => SseServer {
             listener: raw,
-            session: -1i32,
-            session_id: "",
             port: bound,
             config,
         },
@@ -73,38 +93,149 @@ pub fn SseServer.local_port(s: SseServer) -> u16 {
     s.port
 }
 
-/// Closes the listener and any open SSE stream.
+/// Closes the listener.
 pub fn SseServer.close(move s: SseServer) needs { std.sys.Net } {
-    if s.session >= 0i32 {
-        close_fd(s.session)
-    }
     close_fd(s.listener)
 }
 
-/// Serves until the listener fails; the CLI entry point for `mcbot mcp --transport sse`.
-pub fn SseServer.serve(mut s: SseServer) needs { BotBackend, std.sys.Net, std.sys.Poll, std.sys.Random } {
-    loop {
-        if !s.accept_one() {
-            break
+/// Serves until SIGINT or SIGTERM and then answers 0, or 2 when the listener
+/// fails; the CLI entry point for `bloodcraft mcp --transport sse`. Either way every
+/// bot is let go first.
+pub fn SseServer.serve(s: SseServer) -> u8 needs {
+        BotBackend, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+    } {
+    // Before any thread starts, so that every thread leaves the signals to it.
+    let opened: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([.Int, .Term])?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(watcher) = move opened else { return 2u8 }
+    defer close_watcher(move watcher)
+    // A connection that is gone again before it is taken must not hold the loop.
+    if !make_nonblocking(s.listener) {
+        return 2u8
+    }
+    let line = SseLine { stream: std.sync.Shared.new_mutex(Stream { fd: -1i32, id: "", dead: false }), crew: Crew.new() }
+    let code = 0u8
+    let config = s.config
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let failures = 0u64
+        while !told_to_end(watcher) {
+            if wait_ready(s.listener, false, LOOP_WAIT_MS * 1_000_000u64) {
+                if s.accept_one(line) {
+                    failures = 0u64
+                } else {
+                    failures = failures + 1u64
+                    if failures >= SSE_ACCEPT_TRIES {
+                        code = 2u8
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(10i64))
+                }
+            }
+            // One worker for each call under way. They stay for the next.
+            while workers.len_linear() < line.crew.count() {
+                workers.push_linear(fork { sse_worker(line.crew.jobs, line.crew.open, line.stream, config) })
+            }
+            if stream_lost(line.stream) {
+                close_stream(line.stream)
+                line.crew.settle()
+            }
+        }
+        close_stream(line.stream)
+        std.sync.Channel.close(line.crew.jobs)
+        line.crew.settle()
+        Vec.drain_with(move workers) { move worker => std.tasks.Task.join_ok(move worker) }
+    }
+    let SseLine { stream, crew } = move line
+    std.sync.Shared.release_mutex(move stream)
+    crew.release()
+    code
+}
+
+/// Answers tool calls until the loop is over. An answer goes to the stream its
+/// request came for; once that one is gone nobody is left to read it.
+priv fn sse_worker(
+    jobs: std.sync.Channel<Job>, open: std.sync.Shared<std.sync.Atomic<u64>>,
+    stream: std.sync.Shared<std.sync.Mutex<Stream>>, config: TransportConfig,
+) needs { BotBackend, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while await_job(jobs) is .Some(job) {
+        if handle_incoming(job.incoming, config) is .Some(response) {
+            let _ = send_event(stream, job.session, response.view_of())
+        }
+        job_done(open)
+    }
+}
+
+/// Sends one message event over the stream with this session id. Answers false
+/// when that stream is gone or does not take it in time.
+priv fn send_event(stream: std.sync.Shared<std.sync.Mutex<Stream>>, session: str, payload: [u8]) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let event = std.bytes.Bytes.with_capacity(payload.len() + 32u64)
+    event.push_str("event: message\ndata: ")
+    event.push_bytes(payload)
+    event.push_str("\n\n")
+    std.sync.Shared.with_mutex(stream) { mut st =>
+        if st.fd < 0i32 || st.dead || st.id != session {
+            false
+        } else if net_send(st.fd, event.view_of()) {
+            true
+        } else {
+            // Half an event may be out: this stream is of no use any more.
+            st.dead = true
+            false
         }
     }
 }
 
+/// Whether there was a client and it is gone.
+priv fn stream_lost(stream: std.sync.Shared<std.sync.Mutex<Stream>>) -> bool needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.with_mutex(stream) { st => st.fd >= 0i32 && (st.dead || !stream_alive(st.fd)) }
+}
+
+priv fn close_stream(stream: std.sync.Shared<std.sync.Mutex<Stream>>) needs { std.sys.Net } {
+    std.sync.Shared.with_mutex(stream) { mut st =>
+        if st.fd >= 0i32 {
+            close_fd(st.fd)
+        }
+        st.fd = -1i32
+        st.id = ""
+        st.dead = false
+    }
+}
+
+/// The id of the open stream, or an empty string.
+priv fn stream_id(stream: std.sync.Shared<std.sync.Mutex<Stream>>) -> str {
+    std.sync.Shared.with_mutex(stream) { st => if st.fd < 0i32 || st.dead { "" } else { st.id.clone() } }
+}
+
 /// Accepts and handles one connection. Returns false when accepting fails.
-pub fn SseServer.accept_one(mut s: SseServer) -> bool needs { BotBackend, std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn SseServer.accept_one(s: SseServer, line: SseLine) -> bool
+    needs { BotBackend, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let l = std.os.from_raw(s.listener)
+    let gone = false
     let next: Option<std.os.Fd> = try {
         .Some(std.sys.Net.accept(l)?)
     } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => {
+            gone = true
+            .None
+        }
         std.sys.IoError { .. } => .None,
     }
     let _ = std.os.into_raw(move l)
     match next {
-        .None => false,
+        .None => gone,
         .Some(client) => {
             let cfd = std.os.into_raw(move client)
-            let keep = handle_connection(mut s, cfd)
-            if !keep {
+            if make_nonblocking(cfd) {
+                let keep = handle_connection(s, line, cfd)
+                if !keep {
+                    close_fd(cfd)
+                }
+            } else {
                 close_fd(cfd)
             }
             true
@@ -113,13 +244,13 @@ pub fn SseServer.accept_one(mut s: SseServer) -> bool needs { BotBackend, std.sy
 }
 
 /// Reads one request and routes it. Returns true only for an accepted SSE
-/// stream, whose socket the server keeps in `session`.
-priv fn handle_connection(mut s: SseServer, cfd: i32) -> bool needs { BotBackend, std.sys.Net, std.sys.Poll, std.sys.Random } {
+/// stream, whose socket the server keeps.
+priv fn handle_connection(s: SseServer, line: SseLine, cfd: i32) -> bool needs { BotBackend, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     match read_http_request(cfd, s.config.limits.max_payload_bytes) {
         .Bad => reject(cfd, 400u16, "Bad Request", "malformed HTTP request"),
         .TooLarge => reject(cfd, 413u16, "Payload Too Large", "payload exceeds maximum size"),
         .Ok { method, path, query, body, host, origin, content_type } => {
-            route_http(mut s, cfd, method, path, query, body, host, origin, content_type)
+            route_http(s, line, cfd, method, path, query, body, host, origin, content_type)
         }
     }
 }
@@ -127,7 +258,8 @@ priv fn handle_connection(mut s: SseServer, cfd: i32) -> bool needs { BotBackend
 /// Routes one parsed HTTP request to the SSE stream, the message endpoint, or
 /// an error status.
 priv fn route_http(
-    mut s: SseServer,
+    s: SseServer,
+    line: SseLine,
     cfd: i32,
     method: str,
     path: str,
@@ -136,7 +268,7 @@ priv fn route_http(
     host: str,
     origin: str,
     content_type: str,
-) -> bool needs { BotBackend, std.sys.Net, std.sys.Poll, std.sys.Random } {
+) -> bool needs { BotBackend, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     if !host_allowed(host, s.port) {
         return reject(cfd, 403u16, "Forbidden", "request host not allowed")
     }
@@ -144,10 +276,10 @@ priv fn route_http(
         return reject(cfd, 403u16, "Forbidden", "request origin not allowed")
     }
     if method == "GET" && path == "/sse" {
-        return open_stream(mut s, cfd)
+        return open_stream(line, cfd)
     }
     if method == "POST" && path == "/message" {
-        accept_message(mut s, cfd, query, content_type, body)
+        accept_message(s, line, cfd, query, content_type, body)
         return false
     }
     if method == "GET" || method == "POST" {
@@ -204,15 +336,25 @@ priv fn session_matches(query: str, session_id: str) -> bool {
 
 /// Writes a JSON-RPC error response with `status` and answers false so an
 /// error branch can return it directly.
-priv fn reject(cfd: i32, status: u16, reason: str, message: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn reject(cfd: i32, status: u16, reason: str, message: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let err = error_response(jsonrpc.RpcError.invalid_request_msg(message.clone()))
     let _ = write_http(cfd, status, reason, "application/json", err.view_of())
     false
 }
 
 /// Opens the persistent SSE stream and sends the endpoint event naming the
-/// POST path for messages. Each stream gets a fresh random session id.
-priv fn open_stream(mut s: SseServer, cfd: i32) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+/// POST path for messages. Each stream gets a fresh random session id; a
+/// second stream is refused while the current one has a live peer.
+/// Bots belong to the stream they were spawned over, so the ones of a client
+/// that is gone end before the next client comes in.
+priv fn open_stream(line: SseLine, cfd: i32) -> bool
+    needs { BotBackend, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    if stream_lost(line.stream) {
+        close_stream(line.stream)
+        line.crew.settle()
+    } else if stream_id(line.stream) != "" {
+        return reject(cfd, 409u16, "Conflict", "SSE stream already open")
+    }
     let generated: Option<str> = try {
         .Some(std.text.to_hex(std.sys.Random.bytes(SSE_SESSION_BYTES)?))
     } catch {
@@ -225,11 +367,6 @@ priv fn open_stream(mut s: SseServer, cfd: i32) -> bool needs { std.sys.Net, std
         }
         .Some(value) => value,
     }
-    if s.session >= 0i32 {
-        close_fd(s.session)
-        s.session = -1i32
-        s.session_id = ""
-    }
     let head = std.text.Builder.with_capacity(320u64)
     head.push_str("HTTP/1.1 200 OK\r\n")
     head.push_str("Content-Type: text/event-stream\r\n")
@@ -238,72 +375,57 @@ priv fn open_stream(mut s: SseServer, cfd: i32) -> bool needs { std.sys.Net, std
     head.push_str("event: endpoint\ndata: /message?sessionId=")
     head.push_str(session_id)
     head.push_str("\n\n")
-    if net_send(cfd, head.view_of()) {
-        s.session = cfd
-        s.session_id = session_id
-        true
-    } else {
-        false
+    if !net_send(cfd, head.view_of()) {
+        return false
     }
+    std.sync.Shared.with_mutex(line.stream) { mut st =>
+        st.fd = cfd
+        st.id = session_id.clone()
+        st.dead = false
+    }
+    true
 }
 
-/// Handles one POSTed JSON-RPC message, sending its response over the open SSE
-/// stream and acknowledging the POST with 202 Accepted. The session and stream
-/// are validated before any tool runs.
+/// Handles one POSTed JSON-RPC message, whose response goes over the open SSE
+/// stream while the POST is acknowledged with 202 Accepted. The session and
+/// stream are validated before any tool runs. A payload with a tool call is
+/// acknowledged as soon as a worker has it, not when the tool is done.
 priv fn accept_message(
-    mut s: SseServer,
+    s: SseServer,
+    line: SseLine,
     cfd: i32,
     query: str,
     content_type: str,
     body: std.bytes.Bytes,
-) -> bool needs { BotBackend, std.sys.Net, std.sys.Poll } {
-    if s.session < 0i32 || s.session_id.len() == 0u64 {
-        let _ = reject(cfd, 400u16, "Bad Request", "no active SSE stream")
-        return false
+) -> bool needs { BotBackend, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let session = stream_id(line.stream)
+    if session == "" {
+        return reject(cfd, 400u16, "Bad Request", "no active SSE stream")
     }
-    if !session_matches(query, s.session_id) {
-        let _ = reject(cfd, 403u16, "Forbidden", "invalid session id")
-        return false
+    if !session_matches(query, session) {
+        return reject(cfd, 403u16, "Forbidden", "invalid session id")
     }
     if !is_json_content_type(content_type) {
-        let _ = reject(cfd, 415u16, "Unsupported Media Type", "Content-Type must be application/json")
-        return false
+        return reject(cfd, 415u16, "Unsupported Media Type", "Content-Type must be application/json")
     }
-    let parsed: Result<jsonrpc.Incoming, jsonrpc.Error> = try {
-        .Ok(jsonrpc.parse_incoming_bytes_with(body.view_of(), s.config.limits)?)
-    } catch {
-        err => .Err(err),
-    }
-    match parsed {
-        .Err(err) => {
-            let failure = error_response(rpc_error_of_parse(err))
-            let _ = write_http(cfd, 400u16, "Bad Request", "application/json", failure.view_of())
+    let answer = match decode_payload(body.view_of(), s.config) {
+        .Err(refusal) => {
+            let _ = write_http(cfd, 400u16, "Bad Request", "application/json", refusal.view_of())
+            return false
         }
-        .Ok(_) => {
-            let reply = handle_payload(body.view_of(), s.config)
-            match reply {
-                .None => {
-                    let empty: [u8] = ""
-                    let _ = write_http(cfd, 202u16, "Accepted", "text/plain", empty)
-                }
-                .Some(response) => {
-                    let event = std.bytes.Bytes.with_capacity(response.len() + 32u64)
-                    event.push_str("event: message\ndata: ")
-                    event.push_bytes(response.view_of())
-                    event.push_str("\n\n")
-                    if net_send(s.session, event.view_of()) {
-                        let empty: [u8] = ""
-                        let _ = write_http(cfd, 202u16, "Accepted", "text/plain", empty)
-                    } else {
-                        close_fd(s.session)
-                        s.session = -1i32
-                        s.session_id = ""
-                        let _ = reject(cfd, 400u16, "Bad Request", "SSE stream closed")
-                    }
-                }
-            }
+        .Ok(incoming) => if holds_tool_call(incoming) {
+            line.crew.take(move incoming, session)
+        } else {
+            handle_incoming(incoming, s.config)
+        },
+    }
+    if answer is .Some(response) {
+        if !send_event(line.stream, session, response.view_of()) {
+            return reject(cfd, 400u16, "Bad Request", "SSE stream closed")
         }
     }
+    let empty: [u8] = ""
+    let _ = write_http(cfd, 202u16, "Accepted", "text/plain", empty)
     false
 }
 
@@ -358,6 +480,7 @@ priv fn read_http_request(fd_raw: i32, max_body: u64) -> HttpRead needs { std.sy
         .None => target[0u64..0u64].clone(),
     }
     let content_length = 0u64
+    let content_length_seen = false
     let host: str = ""
     let origin: str = ""
     let content_type: str = ""
@@ -381,6 +504,10 @@ priv fn read_http_request(fd_raw: i32, max_body: u64) -> HttpRead needs { std.sy
                     } catch {
                         std.Malformed { .. } | std.Overflow { .. } => return .Bad,
                     }
+                    if content_length_seen && parsed != content_length {
+                        return .Bad
+                    }
+                    content_length_seen = true
                     content_length = parsed
                 }
             }
@@ -419,7 +546,7 @@ priv fn read_http_request(fd_raw: i32, max_body: u64) -> HttpRead needs { std.sy
 
 /// Writes one complete HTTP/1.1 response with Content-Length and closes the
 /// connection header so clients know no keep-alive follows.
-priv fn write_http(fd_raw: i32, status: u16, reason: str, content_type: str, body: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn write_http(fd_raw: i32, status: u16, reason: str, content_type: str, body: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let head = std.text.Builder.with_capacity(160u64)
     head.push_str("HTTP/1.1 ")
     head.push_u64(status.to_u64())
@@ -436,10 +563,48 @@ priv fn write_http(fd_raw: i32, status: u16, reason: str, content_type: str, bod
     net_send(fd_raw, out.view_of())
 }
 
-/// Waits at most SSE_IO_TIMEOUT_MS for `fd_raw` to become readable or
-/// writable, so a half-open request or an unread stream cannot stall the
-/// single-threaded accept loop.
-priv fn wait_ready(fd_raw: i32, writable: bool, timeout_ms: u64) -> bool needs { std.sys.Poll } {
+/// Whether the stored SSE stream still has a live peer, without waiting. A
+/// closed peer reads as zero bytes, but only behind whatever it sent first, so
+/// this reads past that. A peer with more queued than the bound is alive.
+priv fn stream_alive(fd_raw: i32) -> bool needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0u64..SSE_PROBE_READS {
+        if !wait_ready(fd_raw, false, 0u64) {
+            return true
+        }
+        let scratch = std.bytes.Bytes.with_capacity(SSE_READ_CHUNK)
+        let f = std.os.from_raw(fd_raw)
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(f, mut scratch, SSE_READ_CHUNK)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .Some(1u64),
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move f)
+        if (got ?? 0u64) == 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Puts raw `fd_raw` in non-blocking mode so a send returns WouldBlock instead
+/// of holding the single-threaded accept loop.
+priv fn make_nonblocking(fd_raw: i32) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd_raw)
+    let ok: bool = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+/// Waits at most `timeout_ns` for `fd_raw` to become readable or writable, so
+/// a half-open request or an unread stream cannot stall the single-threaded
+/// accept loop.
+priv fn wait_ready(fd_raw: i32, writable: bool, timeout_ns: u64) -> bool needs { std.sys.Poll } {
     let opened: Option<std.sys.Poller> = try {
         .Some(std.sys.Poll.open()?)
     } catch {
@@ -466,7 +631,7 @@ priv fn wait_ready(fd_raw: i32, writable: bool, timeout_ms: u64) -> bool needs {
             } else {
                 let events = Vec.with_capacity(std.sys.POLL_BATCH)
                 try {
-                    let n = std.sys.Poll.wait(mut p, mut events, .Some(timeout_ms * 1_000_000u64))?
+                    let n = std.sys.Poll.wait(mut p, mut events, .Some(timeout_ns))?
                     n > 0u64
                 } catch {
                     std.sys.IoError { .. } => false,
@@ -478,27 +643,47 @@ priv fn wait_ready(fd_raw: i32, writable: bool, timeout_ms: u64) -> bool needs {
     }
 }
 
-/// One `std.sys.Net` write of all of `bytes` on raw `fd`, bounded by the
-/// transport's IO timeout.
-priv fn net_send(fd_raw: i32, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
-    if !wait_ready(fd_raw, true, SSE_IO_TIMEOUT_MS) {
-        return false
+/// Writes all of `bytes` to raw `fd` in non-blocking pieces. One clock-based
+/// deadline covers the whole write so a peer that stops reading cannot hold
+/// the stream; exceeding it fails the write and the caller
+/// closes that stream.
+priv fn net_send(fd_raw: i32, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    let deadline_ns = std.sys.Clock.now() + SSE_SEND_TIMEOUT_MS * 1_000_000u64
+    while out.len() > 0u64 {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return false
+        }
+        if !wait_ready(fd_raw, true, deadline_ns - now) {
+            return false
+        }
+        let f = std.os.from_raw(fd_raw)
+        let sent: Option<u64> = try {
+            .Some(std.sys.Net.send_from(f, out, 0u64)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .Some(0u64),
+            std.sys.IoError { kind: .Other(code), .. } => if code == std.os.EINTR { .Some(0u64) } else { .None },
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move f)
+        match sent {
+            .Some(n) => {
+                if n > 0u64 {
+                    out.consume(n)
+                }
+            },
+            .None => return false,
+        }
     }
-    let f = std.os.from_raw(fd_raw)
-    let ok: bool = try {
-        std.sys.Net.send(f, bytes)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    let _ = std.os.into_raw(move f)
-    ok
+    true
 }
 
 /// One `std.sys.Net` read onto the end of `into`; `.None` when the read times
 /// out or fails.
 priv fn net_recv(fd_raw: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
-    if !wait_ready(fd_raw, false, SSE_IO_TIMEOUT_MS) {
+    if !wait_ready(fd_raw, false, SSE_IO_TIMEOUT_MS * 1_000_000u64) {
         return .None
     }
     let f = std.os.from_raw(fd_raw)

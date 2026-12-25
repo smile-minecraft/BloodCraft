@@ -1,0 +1,379 @@
+namespace mc_proto
+
+/// The one crypto primitive set the login phase needs, bound to the system's
+/// OpenSSL/LibreSSL through ffi-thin. Every function here is a thin forward to
+/// `ffi-thin/include/mcbot_crypto.h`; no primitive is implemented in Blood, and
+/// there is deliberately no second implementation to disagree with the first.
+///
+/// `blood`'s own `std.crypto` is unaudited and does not offer CFB8 at all, so
+/// it is never reachable from this file. That is a property of the module, not
+/// a runtime decision: the only way to run AES here is `Crypto.*`, which either
+/// reaches the audited library or reports `CryptoUnavailable`.
+extern service Crypto {
+    fn available() -> i32 = "mcbot_crypto_available";
+    fn missing_symbol() -> i32 = "mcbot_crypto_missing_symbol";
+    fn version() -> u64 = "mcbot_crypto_version";
+    fn wipe(mut bytes: [u8]) -> i32 = "mcbot_crypto_wipe";
+    fn random(mut out: [u8]) -> i32 = "mcbot_crypto_random";
+    fn cfb8_open(key: [u8], iv: [u8], encrypt: i32) -> i64 = "mcbot_crypto_cfb8_open";
+    fn cfb8_update(handle: i64, mut bytes: [u8]) -> i32 = "mcbot_crypto_cfb8_update";
+    fn cfb8_close(handle: i64) -> i32 = "mcbot_crypto_cfb8_close";
+    fn sha1(data: [u8], mut out: [u8]) -> i32 = "mcbot_crypto_sha1";
+    fn sha1_3(a: [u8], b: [u8], c: [u8], mut out: [u8]) -> i32 = "mcbot_crypto_sha1_3";
+    fn rsa_public_key_len(der: [u8]) -> i32 = "mcbot_crypto_rsa_public_key_len";
+    fn rsa_encrypt(der: [u8], plain: [u8], mut out: [u8]) -> i32 = "mcbot_crypto_rsa_encrypt";
+    fn rsa_verify_sha1(der: [u8], message: [u8], signature: [u8]) -> i32 = "mcbot_crypto_rsa_verify_sha1";
+}
+
+/// MCBOT_CRYPTO_AES128_KEY_BYTES: the width of the login shared secret, which
+/// is both the AES-128 key **and** the IV.
+///
+/// Minecraft does not send an IV on the wire: the protocol's Encryption Request
+/// carries the server id and the public key only, and both peers key CFB8 with
+/// the shared secret in the key slot *and* in the IV slot. Deriving a separate
+/// random IV would produce a ciphertext the server cannot decrypt, so this
+/// module deliberately has no way to supply one.
+pub const SHARED_SECRET_BYTES: u64 = 16u64
+
+/// MCBOT_CRYPTO_SHA1_BYTES.
+pub const SHA1_BYTES: u64 = 20u64
+
+/// MCBOT_CRYPTO_OK.
+const CRYPTO_OK: i32 = 0i32
+
+/// Whether the audited library is bound and complete on this machine. A false
+/// answer is not an error yet: the caller decides what to do about it, and
+/// `CryptoPolicy.plan` is where that decision is written down.
+pub fn crypto_available() -> bool needs { Crypto } {
+    Crypto.available() == 1i32
+}
+
+/// The library's version number as `major << 28 | minor << 20 | ...`, or 0 when
+/// it is not bound. Reported so a log line can say *which* OpenSSL ran.
+pub fn crypto_version() -> u64 needs { Crypto } {
+    Crypto.version()
+}
+
+/// Which `ffi-thin` symbol could not be bound, as a 1-based index into the
+/// ABI's symbol table (0 when nothing is missing). `mcbot connect --auth
+/// microsoft` turns this into "this machine's libcrypto is too old" instead of
+/// an unexplained refusal.
+pub fn crypto_missing_symbol() -> i32 needs { Crypto } {
+    Crypto.missing_symbol()
+}
+
+/// How the caller wants crypto resolved when the audited library is missing.
+///
+/// `AllowUnaudited` mirrors the CLI's `--allow-unaudited-crypto`: it exists so a
+/// developer can say "I know this build has no audited crypto, continue anyway"
+/// out loud. It never makes a primitive appear: `CryptoPlan.BloodBuiltin` is
+/// refused at execution time with `AuthError.UnauditedCryptoUnavailable`,
+/// because this build ships no built-in primitive at all. The flag therefore
+/// cannot silently downgrade a login; it can only record intent.
+@derive(Copy, Eq)
+pub enum CryptoPolicy {
+    RequireAudited
+    AllowUnaudited
+}
+
+/// What a login should do with the crypto this machine offers.
+@derive(Copy, Eq)
+pub enum CryptoPlan {
+    /// The audited library is bound: run the primitives through it.
+    Audited
+    /// No audited library, and the caller opted into unaudited crypto. This
+    /// build has no such primitive, so a login planned this way refuses when it
+    /// starts (see `plan_crypto`'s callers).
+    BloodBuiltin
+    /// No audited library and no opt-in: refuse before any token is fetched.
+    Refused
+}
+
+/// The whole decision, as a pure function of what the machine has and what the
+/// caller allowed.
+pub fn plan_crypto(audited_available: bool, policy: CryptoPolicy) -> CryptoPlan {
+    if audited_available {
+        return CryptoPlan.Audited
+    }
+    match policy {
+        CryptoPolicy.RequireAudited => CryptoPlan.Refused,
+        CryptoPolicy.AllowUnaudited => CryptoPlan.BloodBuiltin,
+    }
+}
+
+/// The digest MCraft's session server expects, as text.
+///
+/// `sha1(server_id || shared_secret || public_key)`, read as a signed
+/// big-endian integer and written in lowercase hex with a leading `-` when the
+/// top bit is set. That signed reading is Mojang's, not a choice made here: the
+/// session server compares the string, so a plain digest would be rejected
+/// whenever the first byte has its high bit set.
+pub fn server_hash(server_id: str, shared_secret: [u8], public_key: [u8]) -> Result<str, AuthError> needs { Crypto } {
+    let id_bytes = std.bytes.of_str(server_id)
+    let digest = Vec.new<u8>()
+    digest.push_bytes(zeros(SHA1_BYTES).slice(0u64, SHA1_BYTES))
+    let out = digest.slice_mut(0u64, SHA1_BYTES)
+    let status = Crypto.sha1_3(id_bytes.slice(0u64, server_id.len()), shared_secret, public_key, mut out)
+    if status == -1i32 {
+        return Result.Err { error: AuthError.CryptoUnavailable }
+    }
+    if status != CRYPTO_OK {
+        return Result.Err { error: AuthError.HashFailed }
+    }
+    Result.Ok { value: signed_hex(digest.slice(0u64, SHA1_BYTES)) }
+}
+
+/// A plain SHA-1 digest of one buffer, for key fingerprints and tests.
+pub fn sha1_digest(data: [u8]) -> Result<Vec<u8>, AuthError> needs { Crypto } {
+    let out = Vec.new<u8>()
+    out.push_bytes(zeros(SHA1_BYTES).slice(0u64, SHA1_BYTES))
+    let status = Crypto.sha1(data, mut out.slice_mut(0u64, SHA1_BYTES))
+    if status == -1i32 {
+        return Result.Err { error: AuthError.CryptoUnavailable }
+    }
+    if status != CRYPTO_OK {
+        return Result.Err { error: AuthError.HashFailed }
+    }
+    Result.Ok { value: out }
+}
+
+/// SHA-1's signed big-endian hex reading, exactly as the session server wants
+/// it: no `0x`, no zero padding, lowercase, `-` for a negative value, and `0`
+/// for an all-zero digest. This is pure Blood, so the encoding is tested
+/// against published digests without needing a crypto library at all.
+pub fn signed_hex(digest: [u8]) -> str {
+    if digest.len() == 0u64 {
+        return "0"
+    }
+    let negative = (digest[0] & 0x80u8) != 0u8
+    // Work on a copy: the two's-complement magnitude, then the digits.
+    let magnitude = Vec.new<u8>()
+    magnitude.push_bytes(digest)
+    if negative {
+        let carry = 1u16
+        let at = magnitude.len()
+        while at > 0u64 {
+            let pos = at - 1u64
+            let sum = 0xffu16 - magnitude[pos].to_u16() + carry
+            magnitude[pos] = (sum & 0xffu16).to_u8()
+            carry = sum >> 8u16
+            at = at - 1u64
+        }
+    }
+    let first = magnitude.len()
+    let at = 0u64
+    while at < magnitude.len() {
+        if magnitude[at] != 0u8 {
+            break
+        }
+        at = at + 1u64
+    }
+    if at >= first {
+        return "0"
+    }
+    let text = Vec.new<u8>()
+    if negative {
+        text.push(45u8)
+    }
+    // The leading byte keeps only the digits it needs, so `88e1...` stays 38
+    // characters long instead of gaining a leading zero.
+    let lead = magnitude[at]
+    if lead >= 0x10u8 {
+        push_hex_byte(mut text, lead)
+    } else {
+        text.push(std.enc.hex_digit_lower((lead & 0x0fu8).to_u64()))
+    }
+    let at_next = at + 1u64
+    let rest = at_next
+    while rest < first {
+        push_hex_byte(mut text, magnitude[rest])
+        rest = rest + 1u64
+    }
+    std.text.from_utf8(text) ?? "0"
+}
+
+fn push_hex_byte(mut out: Vec<u8>, byte: u8) {
+    out.push(std.enc.hex_digit_lower((byte >> 4u8).to_u64()))
+    out.push(std.enc.hex_digit_lower((byte & 0x0fu8).to_u64()))
+}
+
+/// `len` zero bytes, so a caller can size an output buffer without a loop of
+/// its own at every call site.
+pub fn zeros(len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    let at = 0u64
+    while at < len {
+        out.push(0u8)
+        at = at + 1u64
+    }
+    out
+}
+
+/// A fresh shared secret for one login, from the library's CSPRNG. A guessable
+/// AES key would make every other primitive in this file pointless, so this is
+/// the only source of key material. The library writes straight into the `Secret`
+/// that owns the key from then on.
+pub fn new_shared_secret(mut ledger: WipeLedger) -> Result<Secret, AuthError> needs { Crypto, KeyWiper } {
+    let secret = Secret.copy_of(zeros(SHARED_SECRET_BYTES))
+    let status = Crypto.random(mut secret.bytes.view_of_mut())
+    accept_draw(move secret, status, mut ledger)
+}
+
+/// Keeps a drawn key, or clears it: a failed draw may still have written part of
+/// the buffer.
+fn accept_draw(move secret: Secret, status: i32, mut ledger: WipeLedger) -> Result<Secret, AuthError> needs { KeyWiper } {
+    if status == CRYPTO_OK {
+        return Result.Ok { value: secret }
+    }
+    Secret.wipe(move secret, mut ledger)
+    if status == -1i32 {
+        return Result.Err { error: AuthError.CryptoUnavailable }
+    }
+    Result.Err { error: AuthError.RandomFailed }
+}
+
+/// The RSA modulus width of a server's encoded public key, in bytes.
+pub fn rsa_key_bytes(public_key: [u8]) -> Result<u64, AuthError> needs { Crypto } {
+    let width = Crypto.rsa_public_key_len(public_key)
+    if width == -1i32 {
+        return Result.Err { error: AuthError.CryptoUnavailable }
+    }
+    if width <= 0i32 {
+        // -3 unparseable, -5 not RSA, -6 below the floor: a caller does not
+        // need to tell those apart to decide what to do, which is refuse.
+        return Result.Err { error: AuthError.KeyRejected }
+    }
+    Result.Ok { value: std.i32.to_u64(width) }
+}
+
+/// Encrypts the shared secret to the server's public key under PKCS#1 v1.5,
+/// which is what the login phase specifies. The plaintext is borrowed and only
+/// handed to the library; the ciphertext is what goes on the wire.
+pub fn encrypt_shared_secret(public_key: [u8], secret: [u8]) -> Result<Vec<u8>, AuthError> needs { Crypto } {
+    let width = rsa_key_bytes(public_key)?
+    let cipher = zeros(width)
+    let written = Crypto.rsa_encrypt(public_key, secret, mut cipher.slice_mut(0u64, width))
+    if written == -1i32 {
+        return Result.Err { error: AuthError.CryptoUnavailable }
+    }
+    if written == -5i32 || written == -6i32 {
+        return Result.Err { error: AuthError.KeyRejected }
+    }
+    if written == -3i32 {
+        return Result.Err { error: AuthError.BufferTooSmall }
+    }
+    if written <= 0i32 {
+        return Result.Err { error: AuthError.EncryptFailed }
+    }
+    let produced = std.i32.to_u64(written)
+    if produced > width {
+        return Result.Err { error: AuthError.EncryptFailed }
+    }
+    Result.Ok { value: cipher.slice(0u64, produced) }
+}
+
+/// Verifies the RSASSA-PKCS1-v1.5 SHA-1 signature a Yggdrasil `hasJoined`
+/// response carries over its own `serverId`/`name` text.
+pub fn verify_signature(public_key: [u8], message: [u8], signature: [u8]) -> Result<bool, AuthError> needs { Crypto } {
+    let status = Crypto.rsa_verify_sha1(public_key, message, signature)
+    if status == -1i32 {
+        return Result.Err { error: AuthError.CryptoUnavailable }
+    }
+    if status == -3i32 || status == -5i32 || status == -6i32 {
+        // -3 bad argument, -5 not RSA, -6 too small: all of them mean the key
+        // cannot be used, which is one refusal to a caller.
+        return Result.Err { error: AuthError.KeyRejected }
+    }
+    Result.Ok { value: status == CRYPTO_OK }
+}
+
+/// Overwrites key material through the library's cleanse, so a wipe cannot be
+/// optimised away by the compiler.
+pub fn wipe(mut bytes: [u8]) -> Result<(), AuthError> needs { Crypto } {
+    let status = Crypto.wipe(mut bytes)
+    if status == -1i32 {
+        return Result.Err { error: AuthError.CryptoUnavailable }
+    }
+    if status != CRYPTO_OK {
+        return Result.Err { error: AuthError.WipeFailed }
+    }
+    Result.Ok { value: () }
+}
+
+/// One direction of an AES-128-CFB8 stream.
+///
+/// The handle is linear: the expanded key schedule lives in the library until
+/// `close` wipes it, so a value that is dropped without closing would leak the
+/// schedule for the life of the process. The type makes that a compile error
+/// rather than a habit.
+pub linear struct AesCfb8 {
+    priv handle: i64
+}
+
+/// Opens the sending direction with the shared secret as both the key and the
+/// IV, which is what the protocol specifies.
+pub fn cfb8_encryptor(shared_secret: [u8]) -> Result<AesCfb8, AuthError> needs { Crypto } {
+    cfb8_open(shared_secret, shared_secret, 1i32)
+}
+
+/// Opens the receiving direction, keyed the same way.
+pub fn cfb8_decryptor(shared_secret: [u8]) -> Result<AesCfb8, AuthError> needs { Crypto } {
+    cfb8_open(shared_secret, shared_secret, 0i32)
+}
+
+/// The one place a CFB8 handle is opened.
+///
+/// It takes an explicit IV because the published AES-CFB8 vectors use a key and
+/// an IV that differ, and proving the primitive against them is worth more than
+/// hiding the parameter. It is package-private on purpose: the only public
+/// entry points are `cfb8_encryptor` and `cfb8_decryptor`, which pass the
+/// shared secret for both, so no caller outside this package can key a session
+/// cipher with a protocol-incorrect IV.
+fn cfb8_open(key: [u8], iv: [u8], encrypt: i32) -> Result<AesCfb8, AuthError> needs { Crypto } {
+    let handle = Crypto.cfb8_open(key, iv, encrypt)
+    if handle == -1i64 {
+        return Result.Err { error: AuthError.CryptoUnavailable }
+    }
+    if handle < 1i64 {
+        return Result.Err { error: AuthError.CipherFailed }
+    }
+    Result.Ok { value: AesCfb8 { handle: handle } }
+}
+
+/// Transforms `bytes` in place and hands the handle back, continuing the same
+/// feedback state as every earlier call.
+///
+/// Returning the handle is what keeps the type linear through a chain of calls:
+/// a bare `apply` would have to drop it on the `?` path and leak the key
+/// schedule, while this shape makes `apply(...)? ... close(move cipher)` the
+/// only spelling that type-checks.
+pub fn AesCfb8.apply(move cipher: AesCfb8, mut bytes: [u8]) -> Result<AesCfb8, AuthError> needs { Crypto } {
+    let AesCfb8 { handle } = cipher
+    let status = Crypto.cfb8_update(handle, mut bytes)
+    if status != CRYPTO_OK {
+        // The context is still open: close it before reporting, or the
+        // schedule would outlive the failure. If it cannot be closed the key
+        // schedule is still in memory, and that is the thing to report.
+        if Crypto.cfb8_close(handle) != CRYPTO_OK {
+            return Result.Err { error: AuthError.WipeFailed }
+        }
+        if status == -1i32 {
+            return Result.Err { error: AuthError.CryptoUnavailable }
+        }
+        return Result.Err { error: AuthError.CipherFailed }
+    }
+    Result.Ok { value: AesCfb8 { handle: handle } }
+}
+
+/// Wipes the key schedule and releases the context.
+pub fn AesCfb8.close(move cipher: AesCfb8) -> Result<(), AuthError> needs { Crypto } {
+    let AesCfb8 { handle } = cipher
+    let status = Crypto.cfb8_close(handle)
+    if status == -1i32 {
+        return Result.Err { error: AuthError.CryptoUnavailable }
+    }
+    if status != CRYPTO_OK {
+        return Result.Err { error: AuthError.CipherFailed }
+    }
+    Result.Ok { value: () }
+}

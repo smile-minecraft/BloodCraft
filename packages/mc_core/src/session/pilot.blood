@@ -1,0 +1,833 @@
+namespace mc_core
+
+// A bot that takes its orders from outside.
+//
+// A `Pilot` is one session's `Rig` plus what an outside caller needs around it:
+// questions answered from the state of a single tick, one action at a time
+// carried out by the rig, and a record of what happened in between. It knows
+// callers only as ticket numbers. Whoever runs the session hands in questions
+// (`Pilot.ask`) and picks up answers (`Pilot.answers`), which keeps every rule
+// here testable without a thread or a socket.
+//
+// One bot has one body, so it does one action at a time. A second one is
+// refused with `bot_busy` and the name of the running one instead of being
+// queued: a caller that plans several steps ahead has to see each result
+// before the next step makes sense, and a queue would act on stale plans.
+
+/// Ticks one action may take before it is called off: fifty seconds.
+pub const ACTION_TICKS: u32 = 1000u32
+/// Ticks the server gets to send a chat message back.
+pub const ECHO_TICKS: u32 = 60u32
+/// Waits one bot keeps open at once.
+pub const WAITS_OPEN: u64 = 8u64
+/// Ticks between death and the request to respawn, and between two requests.
+const RESPAWN_TICKS: u32 = 20u32
+const RESPAWN_AGAIN: u32 = 100u32
+
+/// Who may move the body.
+@derive(Copy, Eq)
+pub enum PilotMode {
+    Manual
+    Assist
+    Policy
+}
+
+pub fn PilotMode.label(m: PilotMode) -> str {
+    match m {
+        .Manual => "manual",
+        .Assist => "assist",
+        .Policy => "policy",
+    }
+}
+
+/// What an outside caller can ask of a bot. Positions, ids and texts are taken
+/// as given; every rule about them is checked against the world here.
+pub enum PilotAsk {
+    /// Answered once the bot stands in a loaded world.
+    Arrive
+    Observe
+    Blocks { from: interact.BlockPos, to: interact.BlockPos }
+    Entities { radius: f64, limit: u64 }
+    Particles { radius: f64, limit: u64 }
+    Scene
+    Inventory
+    Move(interact.BlockPos)
+    Look(interact.Vec3)
+    /// `item` in the asks below names what to hold first; empty keeps the hand.
+    Dig { at: interact.BlockPos, face: interact.Face, item: str }
+    Place { at: interact.BlockPos, face: interact.Face, item: str }
+    Touch { at: interact.BlockPos, item: str }
+    Greet { entity: u32, item: str }
+    Craft { item: str, count: u32, table: bool }
+    Hit { entity: u32, item: str }
+    Use { item: str, release: bool }
+    Say(str)
+    /// One packet body, id included, sent as it is.
+    Raw(Vec<u8>)
+    Steer(PilotMode)
+    Goal { text: str, priority: str }
+    /// Waits for a happening of one kind, or of any.
+    Await { want: Option<Happening>, ticks: u32 }
+}
+
+pub enum PilotAnswer {
+    Told(std.json.Value)
+    Seen(Scene)
+    /// `code` is a stable word, `message` is for people.
+    Refused { code: str, message: str }
+}
+
+/// What the current action is for.
+@derive(Copy)
+priv enum Job {
+    Move(interact.BlockPos)
+    Dig { at: interact.BlockPos, face: interact.Face }
+    Place { at: interact.BlockPos, face: interact.Face }
+    Touch(interact.BlockPos)
+    Greet(u32)
+    Craft { product: u32, count: u32, table: bool }
+    Hit(u32)
+    Use { release: bool }
+}
+
+fn Job.label(j: Job) -> str {
+    match j {
+        .Move(_) => "move_to",
+        .Dig { .. } => "dig",
+        .Place { .. } => "place",
+        .Touch(_) => "interact",
+        .Greet(_) => "interact",
+        .Craft { .. } => "craft",
+        .Hit(_) => "attack",
+        .Use { .. } => "use_item",
+    }
+}
+
+/// The action under way and what it has to remember from one tick to the next.
+priv struct Errand {
+    job: Job
+    ticket: u64
+    /// The item to hold before anything else, if one was named.
+    item: Option<u32>
+    stage: u32
+    born: u32
+    waited: u32
+    tries: u32
+    /// The cell an effect is looked for in, and its state before.
+    cell: interact.BlockPos
+    cell_before: u32
+    side: interact.BlockPos
+    side_before: u32
+    /// The player's own slots, health and food before.
+    stock: Vec<inventory.Item>
+    health: Option<f32>
+    food: Option<u32>
+    recipe: Option<GridRecipe>
+    held_before: u32
+    sequence: u32
+    pulls: u64
+}
+
+/// How one tick of an action ended.
+priv enum Turn {
+    Going
+    Won(std.json.Value)
+    Lost { code: str, message: str }
+}
+
+/// A chat message on its way back.
+priv struct Saying {
+    ticket: u64
+    text: str
+    due: u32
+}
+
+@derive(Copy)
+priv struct Wait {
+    ticket: u64
+    want: Option<Happening>
+    born: u32
+    due: u32
+}
+
+/// The name tables, split once: looking one id up in the raw text would walk
+/// all of it.
+priv struct Names {
+    blocks: Vec<str>
+    items: Vec<str>
+    entities: Vec<str>
+}
+
+pub struct Pilot {
+    rig: Rig
+    user: str
+    /// The id an offline-mode server gives this name.
+    uuid: str
+    names: Names
+    journal: Journal
+    mode: PilotMode
+    goal: Option<(str, str)>
+    errand: Errand
+    active: bool
+    saying: Option<Saying>
+    waits: Vec<Wait>
+    arrivals: Vec<u64>
+    /// Answers nobody picked up yet, with the ticket each belongs to.
+    answers: Vec<(u64, PilotAnswer)>
+    /// Packet bodies to send this tick, ahead of the rig's.
+    out: Vec<Vec<u8>>
+    food: Option<u32>
+    /// Yaw and pitch as last sent or received.
+    look: Option<(f32, f32)>
+    /// The selected hotbar slot, once this bot chose one.
+    held: Option<u64>
+    died_at: Option<u32>
+    asked_respawn: u32
+    /// Particle kinds that had a cluster last tick.
+    kinds: Vec<u16>
+    shm: Option<ShmBridge>
+    /// Why the session should end, if this side wants it to.
+    over: Option<str>
+}
+
+fn idle_errand() -> Errand {
+    let origin = interact.BlockPos.new(0i32, 0i32, 0i32)
+    Errand {
+        job: Job.Use { release: true }, ticket: 0u64, item: Option.None, stage: 0u32, born: 0u32,
+        waited: 0u32, tries: 0u32, cell: origin, cell_before: 0u32, side: origin, side_before: 0u32,
+        stock: Vec.new<inventory.Item>(), health: Option.None, food: Option.None, recipe: Option.None,
+        held_before: 0u32, sequence: 0u32, pulls: 0u64,
+    }
+}
+
+pub fn Pilot.new(user: str) -> Pilot {
+    Pilot {
+        rig: Rig.new(),
+        user: user.clone(),
+        uuid: std.text.to_hex(mc_proto.offline_uuid(user)),
+        names: Names {
+            blocks: [line.clone() for line in std.text.split(mc_proto.BLOCK_NAMES, "\n")],
+            items: [line.clone() for line in std.text.split(mc_proto.ITEM_NAMES, "\n")],
+            entities: [line.clone() for line in std.text.split(mc_proto.ENTITY_NAMES, "\n")],
+        },
+        journal: Journal.new(),
+        mode: PilotMode.Manual,
+        goal: Option.None,
+        errand: idle_errand(),
+        active: false,
+        saying: Option.None,
+        waits: Vec.new<Wait>(),
+        arrivals: Vec.new<u64>(),
+        answers: Vec.new<(u64, PilotAnswer)>(),
+        out: Vec.new<Vec<u8>>(),
+        food: Option.None,
+        look: Option.None,
+        held: Option.None,
+        died_at: Option.None,
+        asked_respawn: 0u32,
+        kinds: Vec.new<u16>(),
+        shm: Option.None,
+        over: Option.None,
+    }
+}
+
+// ── answers ─────────────────────────────────────────────────────────────────
+
+fn Pilot.tell(mut p: Pilot, ticket: u64, move value: std.json.Value) {
+    p.answers.push((ticket, PilotAnswer.Told(move value)))
+}
+
+fn Pilot.refuse(mut p: Pilot, ticket: u64, code: str, message: str) {
+    p.answers.push((ticket, PilotAnswer.Refused { code: code.clone(), message: message.clone() }))
+}
+
+/// The answer a wait gets for one happening.
+fn happened(note: Note, now: u32) -> std.json.Value {
+    let o = std.json.object()
+    o.push("happened", jb(true))
+    o.push("event", js(note.kind.label()))
+    o.push("age_ticks", jn(std.u32.to_u64(now - note.tick)))
+    o.push("detail", note.detail)
+    o.finish()
+}
+
+/// Tells every wait that wanted this, or keeps it for the next one.
+fn Pilot.record(mut p: Pilot, kind: Happening, move detail: std.json.Value) {
+    let note = Note { kind: kind, tick: p.rig.tick, detail: move detail }
+    let left: Vec<Wait> = []
+    let told = false
+    let waits = p.waits.clone()
+    for wait in waits {
+        if wanted(wait.want, kind) {
+            Pilot.tell(mut p, wait.ticket, happened(note, p.rig.tick))
+            told = true
+        } else {
+            left.push(wait)
+        }
+    }
+    p.waits = left
+    if !told {
+        Journal.note(mut p.journal, move note)
+    }
+}
+
+/// Ends the current action with a result.
+fn Pilot.win(mut p: Pilot, move value: std.json.Value) {
+    p.active = false
+    let ticket = p.errand.ticket
+    Pilot.tell(mut p, ticket, move value)
+}
+
+/// Whether a reason means the body could not get on, as opposed to an order
+/// that was wrong from the start.
+fn is_stuck(code: str) -> bool {
+    code == Fault.Unreachable.label() || code == Fault.WalkTimeout.label() || code == Fault.Deadline.label()
+        || code == "pulled_back"
+}
+
+/// Ends the current action with a reason, and leaves the body idle.
+fn Pilot.lose(mut p: Pilot, code: str, message: str) {
+    p.active = false
+    drop_order(mut p.rig, mut p.out)
+    let ticket = p.errand.ticket
+    Pilot.refuse(mut p, ticket, code, message)
+    if is_stuck(code) {
+        let o = std.json.object()
+        o.push("action", js(Job.label(p.errand.job)))
+        o.push("reason", js(code))
+        o.push("position", jpoint(Rig.feet(p.rig)))
+        Pilot.record(mut p, Happening.Stuck, o.finish())
+    }
+}
+
+/// Lets go of whatever the rig is in the middle of. A dig left running would
+/// keep the hands busy, and an open window keeps them off everything else.
+fn drop_order(mut r: Rig, mut out: Vec<Vec<u8>>) {
+    if r.busy {
+        Rig.settle(mut r, Verdict.Fresh)
+    }
+    r.verdict = Verdict.Fresh
+    if interact.Interactions.abort_destroy(mut r.hands) is .Some(let_go) {
+        if dig_packet(let_go) is .Ok { value: body } {
+            out.push(body)
+        }
+    }
+    let grid_used = !inventory.is_empty(r.bag.own.cursor)
+    for i in 1u64..5u64 {
+        grid_used = grid_used || !inventory.is_empty(r.bag.own.slots[i])
+    }
+    if r.bag.open_id != 0u32 || grid_used {
+        // Closing window 0 makes the server put what lies in the grid back.
+        out.push(mc_proto.encode_play_close_window(r.bag.open_id))
+        Bag.closed(mut r.bag)
+    }
+}
+
+// ── asking ──────────────────────────────────────────────────────────────────
+
+fn Pilot.alive(p: Pilot) -> bool {
+    if p.rig.health is .Some(health) { health > 0.0f32 } else { true }
+}
+
+/// Why the bot takes no action right now, or None when it does.
+fn Pilot.blocked(p: Pilot) -> Option<(str, str)> {
+    if !Rig.ready(p.rig) {
+        return Option.Some(("not_in_play", "the bot has not entered the world yet"))
+    }
+    if !Pilot.alive(p) {
+        return Option.Some(("bot_dead", "the bot is dead and waits to respawn"))
+    }
+    if p.mode == PilotMode.Policy {
+        return Option.Some(("policy_in_control", "the policy has control of this bot; hand it back with bot_set_policy_mode manual or assist"))
+    }
+    Option.None
+}
+
+/// Starts an action, or refuses it when the body is not free for one.
+fn Pilot.start(mut p: Pilot, ticket: u64, job: Job, item: str) {
+    if Pilot.blocked(p) is .Some((code, message)) {
+        Pilot.refuse(mut p, ticket, code, message)
+        return
+    }
+    if p.active {
+        Pilot.refuse(mut p, ticket, "bot_busy", "the bot is still busy with ${Job.label(p.errand.job)}")
+        return
+    }
+    let wanted_item: Option<u32> = Option.None
+    if item != "" {
+        wanted_item = Names.item(p.names, item)
+        if wanted_item is .None {
+            Pilot.refuse(mut p, ticket, "unknown_item", "no item is called $item")
+            return
+        }
+    }
+    let errand = idle_errand()
+    errand.job = job
+    errand.ticket = ticket
+    errand.item = wanted_item
+    errand.born = p.rig.tick
+    p.errand = errand
+    p.active = true
+}
+
+/// Takes one question. The answer is ready at once for everything that only
+/// looks; an action, a chat message or a wait answers later.
+pub fn Pilot.ask(mut p: Pilot, ticket: u64, ask: PilotAsk) needs { std.sys.Clock } {
+    match ask {
+        .Arrive => p.arrivals.push(ticket),
+        .Observe => Pilot.tell(mut p, ticket, observe_view(p)),
+        .Blocks { from, to } => Pilot.tell(mut p, ticket, blocks_view(p, from, to)),
+        .Entities { radius, limit } => Pilot.tell(mut p, ticket, entities_view(p, radius, limit)),
+        .Particles { radius, limit } => Pilot.tell(mut p, ticket, particles_view(p, radius, limit)),
+        .Scene => {
+            if p.rig.walk.initialized {
+                p.answers.push((ticket, PilotAnswer.Seen(scene_of(p))))
+            } else {
+                Pilot.refuse(mut p, ticket, "not_in_play", "the bot has not entered the world yet")
+            }
+        },
+        .Inventory => {
+            if p.rig.bag.known {
+                Pilot.tell(mut p, ticket, inventory_view(p))
+            } else {
+                Pilot.refuse(mut p, ticket, "inventory_unknown", "the server has not listed the inventory yet")
+            }
+        },
+        .Move(goal) => Pilot.start(mut p, ticket, Job.Move(goal), ""),
+        .Look(at) => look_now(mut p, ticket, at),
+        .Dig { at, face, item } => Pilot.start(mut p, ticket, Job.Dig { at: at, face: face }, item),
+        .Place { at, face, item } => Pilot.start(mut p, ticket, Job.Place { at: at, face: face }, item),
+        .Touch { at, item } => Pilot.start(mut p, ticket, Job.Touch(at), item),
+        .Greet { entity, item } => Pilot.start(mut p, ticket, Job.Greet(entity), item),
+        .Craft { item, count, table } => {
+            if Names.item(p.names, item) is .Some(product) {
+                Pilot.start(mut p, ticket, Job.Craft { product: product, count: count, table: table }, "")
+            } else {
+                Pilot.refuse(mut p, ticket, "unknown_item", "no item is called $item")
+            }
+        },
+        .Hit { entity, item } => Pilot.start(mut p, ticket, Job.Hit(entity), item),
+        .Use { item, release } => Pilot.start(mut p, ticket, Job.Use { release: release }, item),
+        .Say(text) => say_now(mut p, ticket, text),
+        .Raw(body) => {
+            if Pilot.blocked(p) is .Some((code, message)) {
+                Pilot.refuse(mut p, ticket, code, message)
+            } else {
+                p.out.push(body.clone())
+                let o = std.json.object()
+                o.push("sent", jb(true))
+                o.push("bytes", jn(body.len()))
+                o.push("confirmed", jb(false))
+                Pilot.tell(mut p, ticket, o.finish())
+            }
+        },
+        .Steer(mode) => steer(mut p, ticket, mode),
+        .Goal { text, priority } => {
+            p.goal = Option.Some((text.clone(), priority.clone()))
+            Pilot.tell(mut p, ticket, control_view(p))
+        },
+        .Await { want, ticks } => {
+            if Journal.take(mut p.journal, want) is .Some(note) {
+                Pilot.tell(mut p, ticket, happened(note, p.rig.tick))
+            } else if p.waits.len() >= WAITS_OPEN {
+                Pilot.refuse(mut p, ticket, "too_many_waits", "this bot already has $WAITS_OPEN waits open")
+            } else {
+                p.waits.push(Wait { ticket: ticket, want: want, born: p.rig.tick, due: p.rig.tick + ticks })
+            }
+        },
+    }
+}
+
+/// Turns the body towards a point. The server never answers a look, so the
+/// result says what was sent and claims nothing more.
+fn look_now(mut p: Pilot, ticket: u64, at: interact.Vec3) {
+    if Pilot.blocked(p) is .Some((code, message)) {
+        Pilot.refuse(mut p, ticket, code, message)
+        return
+    }
+    if p.active {
+        Pilot.refuse(mut p, ticket, "bot_busy", "the bot is still busy with ${Job.label(p.errand.job)}")
+        return
+    }
+    p.out.push(look_body(p.rig, at))
+    let (yaw, pitch) = look_angles(Rig.eye(p.rig), at)
+    let o = std.json.object()
+    o.push("yaw", jd(yaw.to_f64()))
+    o.push("pitch", jd(pitch.to_f64()))
+    o.push("sent", jb(true))
+    o.push("confirmed", jb(false))
+    Pilot.tell(mut p, ticket, o.finish())
+}
+
+/// Hands control over. Taking it from the caller calls off the action the
+/// caller had running, so two never steer one body.
+fn steer(mut p: Pilot, ticket: u64, mode: PilotMode) {
+    p.mode = mode
+    if mode == PilotMode.Policy && p.active {
+        Pilot.lose(mut p, "policy_in_control", "the policy took control while the bot was busy with ${Job.label(p.errand.job)}")
+    }
+    if mode != PilotMode.Policy {
+        if p.shm is .Some(b0) {
+            let b = b0
+            b.has_pending = false
+            b.pending_fresh = 0u64
+            p.shm = Option.Some(b)
+        }
+    }
+    Pilot.tell(mut p, ticket, control_view(p))
+}
+
+// ── chat ────────────────────────────────────────────────────────────────────
+
+/// Whether a text can go out as chat. A leading slash is a command, which this
+/// packet does not carry; the server disconnects a client that sends control
+/// characters or the formatting sign.
+fn chat_fault(text: str) -> Option<str> {
+    if text.starts_with("/") {
+        return Option.Some("a message starting with / is a command, and this tool only sends chat")
+    }
+    let units = 0u64
+    for c in std.text.chars(text) {
+        let code = c
+        if code < 32u32 || code == 127u32 || code == 0xa7u32 {
+            return Option.Some("chat takes no control characters and no formatting sign")
+        }
+        units = units + (if code > 0xffffu32 { 2u64 } else { 1u64 })
+    }
+    if units > 256u64 {
+        return Option.Some("chat takes at most 256 UTF-16 units")
+    }
+    Option.None
+}
+
+fn chat_body(text: str) -> Result<Vec<u8>, mc_proto.PlayError> needs { std.sys.Clock } {
+    let out = Vec.new<u8>()
+    mc_proto.put_var_u32(mut out, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_SERVER_CHAT_MESSAGE_ID))
+    try {
+        // Nothing is signed and nothing is acknowledged: an offline-mode player
+        // has no key to sign with.
+        let _ = mc_proto.put_play_server_chat_message(mut out, mc_proto.PlayServerChatMessage {
+            message: text.clone(),
+            timestamp: std.time.wall_ns() / 1_000_000i64,
+            salt: 0i64,
+            signature: Option.None,
+            offset: 0u32,
+            acknowledged: [0u8, 0u8, 0u8],
+            checksum: 0u8,
+        })?
+        Result.Ok { value: out }
+    } catch {
+        e => Result.Err { error: e }
+    }
+}
+
+/// Sends a chat message. It needs no hands, so it goes out next to a running
+/// action; only one waits for its echo at a time.
+fn say_now(mut p: Pilot, ticket: u64, text: str) needs { std.sys.Clock } {
+    if Pilot.blocked(p) is .Some((code, message)) {
+        Pilot.refuse(mut p, ticket, code, message)
+        return
+    }
+    if p.saying is .Some(_) {
+        Pilot.refuse(mut p, ticket, "bot_busy", "the bot still waits for its last chat message to come back")
+        return
+    }
+    if chat_fault(text) is .Some(why) {
+        Pilot.refuse(mut p, ticket, "bad_message", why)
+        return
+    }
+    if chat_body(text) is .Ok { value: body } {
+        p.out.push(body)
+        p.saying = Option.Some(Saying { ticket: ticket, text: text.clone(), due: p.rig.tick + ECHO_TICKS })
+    } else {
+        Pilot.refuse(mut p, ticket, "bad_message", "the message does not fit a chat packet")
+    }
+}
+
+/// Whether the server says this bot wrote a message.
+fn Pilot.wrote(p: Pilot, said: mc_proto.ChatMessage) -> bool {
+    let by_name = if said.sender is .Some(name) { name == p.user } else { false }
+    let by_id = if said.sender_id is .Some(id) { id == p.uuid } else { false }
+    match said.kind {
+        .Player => by_name || by_id,
+        .Disguised => by_name,
+        _ => false,
+    }
+}
+
+fn end_saying(mut p: Pilot, confirmed: bool) {
+    if p.saying is .Some(saying) {
+        let ticket = saying.ticket
+        let o = std.json.object()
+        o.push("sent", jb(true))
+        o.push("confirmed", jb(confirmed))
+        o.push("message", js(saying.text))
+        if !confirmed {
+            o.push("note", js("the server did not send the message back within $ECHO_TICKS ticks, so nobody may have seen it"))
+        }
+        p.saying = Option.None
+        Pilot.tell(mut p, ticket, o.finish())
+    }
+}
+
+fn hear_chat(mut p: Pilot, said: mc_proto.ChatMessage) {
+    let own = Pilot.wrote(p, said)
+    // The line above the hotbar repeats many times a second and is not speech.
+    if said.kind == mc_proto.ChatKind.ActionBar {
+        return
+    }
+    Journal.hear_chat(mut p.journal, p.rig.tick, said, own)
+    if !own {
+        let line = ChatLine { tick: p.rig.tick, said: said.clone(), own: false }
+        Pilot.record(mut p, Happening.Chat, jchat(line, p.rig.tick))
+        return
+    }
+    let answered = if p.saying is .Some(saying) { saying.text == said.text } else { false }
+    if answered {
+        end_saying(mut p, true)
+    }
+}
+
+// ── events ──────────────────────────────────────────────────────────────────
+
+fn hear_health(mut p: Pilot, health: f32, food: u32) {
+    let before = p.rig.health
+    p.food = Option.Some(food)
+    let .Some(was) = before else {
+        if health <= 0.0f32 {
+            p.died_at = Option.Some(p.rig.tick)
+        }
+        return
+    }
+    if health < was {
+        let o = std.json.object()
+        o.push("health", jd(health.to_f64()))
+        o.push("health_before", jd(was.to_f64()))
+        Pilot.record(mut p, Happening.Damage, o.finish())
+    }
+    if health <= 0.0f32 && was > 0.0f32 {
+        p.died_at = Option.Some(p.rig.tick)
+        p.asked_respawn = 0u32
+        let o = std.json.object()
+        o.push("position", jpoint(Rig.feet(p.rig)))
+        Pilot.record(mut p, Happening.Death, o.finish())
+        if p.active {
+            Pilot.lose(mut p, Fault.Died.label(), "the bot died during ${Job.label(p.errand.job)}")
+        }
+    }
+    if health > 0.0f32 {
+        p.died_at = Option.None
+    }
+}
+
+/// Adds or replaces an angle, as a position packet's flags say.
+fn turned(old: f32, by: f32, relative: bool) -> f32 {
+    if relative { old + by } else { by }
+}
+
+/// Feeds one event of the session to the bot.
+pub fn Pilot.hear(mut p: Pilot, event: mc_proto.PlayEvent) -> mc_proto.PlayApply {
+    match event {
+        mc_proto.PlayEvent.Chat(said) => hear_chat(mut p, said),
+        mc_proto.PlayEvent.ChatUnreadable => {
+            p.journal.chat_unreadable = p.journal.chat_unreadable + 1u64
+        },
+        mc_proto.PlayEvent.Health { health, food } => hear_health(mut p, health, food),
+        mc_proto.PlayEvent.Position(at) => {
+            let (yaw, pitch) = p.look ?? (0.0f32, 0.0f32)
+            p.look = Option.Some((turned(yaw, at.yaw, (at.flags & 8u32) != 0u32), turned(pitch, at.pitch, (at.flags & 16u32) != 0u32)))
+        },
+        mc_proto.PlayEvent.Respawn { .. } => {
+            // A server lets a player that just respawned act only once the
+            // client says it has loaded.
+            p.out.push(mc_proto.encode_play_player_loaded())
+        },
+        _ => (),
+    }
+    let applied = Rig.hear(mut p.rig, event)
+    if p.look is .Some((lyaw, lpitch)) {
+        p.rig.walk.entity.yaw = lyaw.to_f64()
+        p.rig.walk.entity.pitch = lpitch.to_f64()
+    }
+    applied
+}
+
+// ── ticks ───────────────────────────────────────────────────────────────────
+
+/// Notes the kinds of particles that have just formed a cluster.
+fn note_clusters(mut p: Pilot) {
+    let now: Vec<u16> = []
+    let fresh: Vec<std.json.Value> = []
+    for i in 0u64..particles.Clusterer.cluster_count(p.rig.clusters) {
+        if particles.Clusterer.cluster_at(p.rig.clusters, i) is .Some(cluster) {
+            if !now.contains(cluster.kind) {
+                now.push(cluster.kind)
+                if !p.kinds.contains(cluster.kind) {
+                    fresh.push(jcluster(p, cluster))
+                }
+            }
+        }
+    }
+    p.kinds = now
+    for detail in move fresh {
+        Pilot.record(mut p, Happening.Particle, move detail)
+    }
+}
+
+fn expire_waits(mut p: Pilot) {
+    let left: Vec<Wait> = []
+    let waits = p.waits.clone()
+    for wait in waits {
+        if p.rig.tick >= wait.due {
+            let o = std.json.object()
+            o.push("happened", jb(false))
+            o.push("event", js(if wait.want is .Some(kind) { kind.label() } else { "any" }))
+            o.push("waited_ticks", jn(std.u32.to_u64(p.rig.tick - wait.born)))
+            Pilot.tell(mut p, wait.ticket, o.finish())
+        } else {
+            left.push(wait)
+        }
+    }
+    p.waits = left
+    let late = if p.saying is .Some(saying) { p.rig.tick >= saying.due } else { false }
+    if late {
+        end_saying(mut p, false)
+    }
+}
+
+/// Answers the callers that wait for the bot to be in the world.
+fn greet_arrivals(mut p: Pilot) {
+    if p.arrivals.len() == 0u64 || !Rig.ready(p.rig) || !body_loaded(p.rig.world, p.rig.walk) {
+        return
+    }
+    let tickets = p.arrivals.clone()
+    p.arrivals.clear()
+    for ticket in tickets {
+        let o = std.json.object()
+        o.push("position", jpoint(Rig.feet(p.rig)))
+        o.push("dimension", js(WorldSession.dimension_name(p.rig.world)))
+        Pilot.tell(mut p, ticket, o.finish())
+    }
+}
+
+/// Asks for a new life a second after the last one ended.
+fn revive(mut p: Pilot) {
+    let .Some(since) = p.died_at else { return }
+    let due = if p.asked_respawn == 0u32 { since + RESPAWN_TICKS } else { p.asked_respawn + RESPAWN_AGAIN }
+    if p.rig.tick >= due {
+        p.asked_respawn = p.rig.tick
+        let body = Vec.new<u8>()
+        mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_SERVER_CLIENT_COMMAND_ID))
+        let _ = mc_proto.put_play_server_client_command(mut body, mc_proto.PlayServerClientCommand {
+            action: mc_proto.PlayClientCommand.PerformRespawn,
+        })
+        p.out.push(body)
+    }
+}
+
+/// Follows what goes out: the server never says which slot is selected or
+/// where the bot looks, so what this side sent last is what holds.
+fn note_sent(mut p: Pilot, body: Vec<u8>) {
+    if body.len() < 3u64 {
+        return
+    }
+    let id = std.u8.to_u16(body[0u64])
+    if id == mc_proto.PACKET_PLAY_TO_SERVER_HELD_ITEM_SLOT_ID {
+        if body.len() == 3u64 && body[1u64] == 0u8 {
+            let slot = std.u8.to_u64(body[2u64])
+            if inventory.hotbar_slot(slot) is .Some(_) {
+                p.held = Option.Some(slot)
+            }
+        }
+    } else if id == mc_proto.PACKET_PLAY_TO_SERVER_LOOK_ID {
+        let read: Result<(f32, f32), mc_proto.PlayError> = try {
+            let (look, _) = mc_proto.get_play_server_look(body, 1u64)?
+            Result.Ok { value: (look.yaw, look.pitch) }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        if read is .Ok { value: angles } {
+            p.look = Option.Some(angles)
+            p.rig.walk.entity.yaw = angles.0.to_f64()
+            p.rig.walk.entity.pitch = angles.1.to_f64()
+        }
+    }
+}
+
+/// One tick: the world moves on, the current action takes a step, the body
+/// sends its position.
+pub fn Pilot.tick(mut p: Pilot) -> mc_proto.PlayReply needs { std.sys.Clock } {
+    p.rig.tick = p.rig.tick + 1u32
+    p.rig.seen_particles.tick = p.rig.tick
+    let _ = particles.cluster_tick(mut p.rig.clusters, p.rig.particles, p.rig.tick)
+    note_clusters(mut p)
+    if !Rig.ready(p.rig) && p.rig.tick > JOIN_TICKS {
+        p.over = Option.Some(Fault.NoSession.label())
+    }
+    if p.over is .Some(_) {
+        return mc_proto.PlayReply.Done
+    }
+    expire_waits(mut p)
+    if !p.rig.walk.initialized {
+        return mc_proto.PlayReply.Ok
+    }
+    greet_arrivals(mut p)
+    if p.held is .None && Rig.ready(p.rig) {
+        p.out.push(mc_proto.encode_play_held_item_slot(0i16))
+        p.held = Option.Some(0u64)
+    }
+    if Pilot.alive(p) {
+        if p.mode == PilotMode.Policy && p.shm is .Some(_) {
+            shm_model_step(mut p)
+        } else {
+            if p.active && p.rig.tick - p.errand.born > ACTION_TICKS {
+                Pilot.lose(mut p, Fault.Deadline.label(), "${Job.label(p.errand.job)} took longer than $ACTION_TICKS ticks and was called off")
+            }
+            if p.active && !p.rig.busy {
+                match errand_turn(mut p) {
+                    .Going => (),
+                    .Won(value) => Pilot.win(mut p, move value),
+                    .Lost { code, message } => Pilot.lose(mut p, code, message),
+                }
+            }
+            Rig.work(mut p.rig, mut p.out)
+        }
+    } else {
+        revive(mut p)
+    }
+    let out = p.out.clone()
+    p.out.clear()
+    for body in out {
+        note_sent(mut p, body)
+    }
+    mc_proto.PlayReply.SendAll(move out)
+}
+
+/// The session is over: nobody may be left waiting for an answer that no tick
+/// will give.
+pub fn Pilot.close(mut p: Pilot, reason: str) {
+    let message = "the bot's session is over: $reason"
+    let o = std.json.object()
+    o.push("reason", js(reason))
+    Pilot.record(mut p, Happening.Disconnect, o.finish())
+    let waits = p.waits.clone()
+    p.waits.clear()
+    for wait in waits {
+        Pilot.refuse(mut p, wait.ticket, "bot_ended", message)
+    }
+    if p.active {
+        p.active = false
+        let ticket = p.errand.ticket
+        Pilot.refuse(mut p, ticket, "bot_ended", message)
+    }
+    if p.saying is .Some(saying) {
+        let ticket = saying.ticket
+        p.saying = Option.None
+        Pilot.refuse(mut p, ticket, "bot_ended", message)
+    }
+    let arrivals = p.arrivals.clone()
+    p.arrivals.clear()
+    for ticket in arrivals {
+        Pilot.refuse(mut p, ticket, reason, "the bot did not get into the world: $reason")
+    }
+}

@@ -1,0 +1,468 @@
+namespace mc_core
+
+// Acceptance tests for the cached ambient block reader and its wiring into
+// the ambient synthesizer, the live particle loop and the rig tick.
+
+fn amb_t_chunk_data() -> Vec<u8> {
+    let data: Vec<u8> = []
+    for section in 0u64..24u64 {
+        data.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    }
+    data
+}
+
+/// An overworld session with air columns loaded for chunk x in cx0..cx1 and
+/// chunk z in cz0..cz1, and no player position yet.
+fn amb_t_world(cx0: i32, cx1: i32, cz0: i32, cz1: i32) -> WorldSession {
+    let world = WorldSession.new()
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Login {
+        dimension: 0u32, name: "minecraft:overworld", entity_id: 1i32,
+    })
+    let data = amb_t_chunk_data()
+    for cx in cx0..cx1 {
+        for cz in cz0..cz1 {
+            let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Chunk(mc_proto.PlayMapChunk {
+                x: cx, z: cz,
+                heightmaps: Vec.new<mc_proto.PlayHeightmap>(),
+                chunk_data: data.clone(),
+                block_entities: Vec.new<mc_proto.PlayBlockEntity>(),
+                sky_light_mask: Vec.new<i64>(),
+                block_light_mask: Vec.new<i64>(),
+                empty_sky_light_mask: Vec.new<i64>(),
+                empty_block_light_mask: Vec.new<i64>(),
+                sky_light: Vec.new<Vec<u8>>(),
+                block_light: Vec.new<Vec<u8>>(),
+            }))
+        }
+    }
+    world
+}
+
+fn amb_t_position(mut world: WorldSession, x: f64, y: f64, z: f64) {
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Position(mc_proto.PlayPosition {
+        teleport_id: 1u32, x: x, y: y, z: z, dx: 0.0, dy: 0.0, dz: 0.0,
+        yaw: 0.0, pitch: 0.0, flags: 0u32,
+    }))
+}
+
+/// A 3 x 3 chunk world around the origin with the player at (8.5, 64, 8.5).
+fn amb_t_ready() -> WorldSession {
+    let world = amb_t_world(-1i32, 2i32, -1i32, 2i32)
+    amb_t_position(mut world, 8.5f64, 64.0f64, 8.5f64)
+    world
+}
+
+fn amb_t_kind(c: AmbientCache, state: u32, fluid: Option<u32>) -> u16 {
+    match AmbientCache.classify(c, state, fluid) {
+        Option.Some(m) => m.0,
+        Option.None => 0xFFFFu16,
+    }
+}
+
+fn amb_t_flags(c: AmbientCache, state: u32, fluid: Option<u32>) -> u8 {
+    match AmbientCache.classify(c, state, fluid) {
+        Option.Some(m) => m.1,
+        Option.None => 0xFFu8,
+    }
+}
+
+/// Kinds 0..17 pushed by ambient synthesis over `ticks` ticks, refreshing
+/// the cache each tick the way a live tick does.
+fn amb_t_counts(world: WorldSession, px: f64, py: f64, pz: f64, radius: u32, ticks: u32) -> Vec<u64> {
+    let cache = AmbientCache.new()
+    let synth = particles.AmbientSynthesizer.new()
+    particles.AmbientSynthesizer.set_radius(mut synth, radius)
+    let buf = particles.ParticleBuffer.new()
+    let t = 1u32
+    while t <= ticks {
+        AmbientCache.refresh(mut cache, world, px, py, pz, radius, t)
+        provide { particles.WorldBlocks = AmbientWorldBlocks(cache) } {
+            let _ = particles.AmbientSynthesizer.synthesize(mut synth, mut buf, px, py, pz, t)
+        }
+        t = t + 1u32
+    }
+    let out = Vec.new<u64>()
+    let k = 0u64
+    while k < 17u64 {
+        out.push(particles.AmbientSynthesizer.kind_emitted(synth, std.u64.to_u16(k)))
+        k = k + 1u64
+    }
+    out
+}
+
+fn amb_t_sum(counts: Vec<u64>) -> u64 {
+    let total = 0u64
+    for n in counts {
+        total = total + n
+    }
+    total
+}
+
+test "ambient blocks state table maps torch, campfire, redstone and portal ids" {
+    let c = AmbientCache.new()
+    // torch 3370 and wall_torch 3371..3374.
+    assert amb_t_kind(c, 3370u32, .None) == particles.BLOCK_TORCH
+    assert amb_t_flags(c, 3370u32, .None) == 0u8
+    assert amb_t_kind(c, 3371u32, .None) == particles.BLOCK_TORCH
+    assert amb_t_kind(c, 3374u32, .None) == particles.BLOCK_TORCH
+
+    // redstone_wire: default 5171 has power 0, 5180 power 1, 5306 power 15.
+    assert amb_t_kind(c, 5171u32, .None) == particles.BLOCK_REDSTONE_WIRE
+    assert amb_t_flags(c, 5171u32, .None) == 0u8
+    assert amb_t_flags(c, 5180u32, .None) == particles.BLOCK_FLAG_ACTIVE
+    assert amb_t_flags(c, 5306u32, .None) == particles.BLOCK_FLAG_ACTIVE
+    assert amb_t_kind(c, 4011u32, .None) == particles.BLOCK_REDSTONE_WIRE
+    assert amb_t_flags(c, 4011u32, .None) == 0u8
+
+    // campfire: 20880 is the lit default, 20884 the same block with lit=false.
+    assert amb_t_kind(c, 20880u32, .None) == particles.BLOCK_CAMPFIRE
+    assert amb_t_flags(c, 20880u32, .None) == particles.BLOCK_FLAG_ACTIVE
+    assert amb_t_kind(c, 20884u32, .None) == particles.BLOCK_CAMPFIRE
+    assert amb_t_flags(c, 20884u32, .None) == 0u8
+    // soul_campfire: 20912 lit, 20916 unlit.
+    assert amb_t_kind(c, 20912u32, .None) == particles.BLOCK_SOUL_CAMPFIRE
+    assert amb_t_flags(c, 20912u32, .None) == particles.BLOCK_FLAG_ACTIVE
+    assert amb_t_kind(c, 20916u32, .None) == particles.BLOCK_SOUL_CAMPFIRE
+    assert amb_t_flags(c, 20916u32, .None) == 0u8
+
+    // nether_portal 7017..7018.
+    assert amb_t_kind(c, 7017u32, .None) == particles.BLOCK_NETHER_PORTAL
+    assert amb_t_kind(c, 7018u32, .None) == particles.BLOCK_NETHER_PORTAL
+
+    // pointed_dripstone: 27740 is the default stalagmite, 27738 a merged tip,
+    // 27742 the dry tip of a stalactite, 27741 the same tip under water and
+    // 27746 the part above a tip. Only the dry tip drips, and only what is there.
+    assert amb_t_kind(c, 27740u32, .None) == 0xFFFFu16
+    assert amb_t_kind(c, 27738u32, .None) == 0xFFFFu16
+    assert amb_t_kind(c, 27742u32, .None) == 0xFFFFu16
+    assert amb_t_kind(c, 27742u32, .Some(102u32)) == particles.BLOCK_DRIPSTONE_LAVA
+    assert amb_t_kind(c, 27742u32, .Some(86u32)) == particles.BLOCK_DRIPSTONE_WATER
+    assert amb_t_kind(c, 27741u32, .Some(86u32)) == 0xFFFFu16
+    assert amb_t_kind(c, 27746u32, .Some(86u32)) == 0xFFFFu16
+
+    // Anything outside the mapped ranges stays unmapped.
+    assert amb_t_kind(c, 0u32, .None) == 0xFFFFu16
+    assert amb_t_kind(c, 1u32, .None) == 0xFFFFu16
+    assert amb_t_kind(c, 20876u32, .None) == 0xFFFFu16
+    assert amb_t_kind(c, 20941u32, .None) == 0xFFFFu16
+}
+
+test "ambient blocks torch at the player emits flame and smoke" {
+    let world = amb_t_ready()
+    set_block(mut world, 10i64, 64i64, 8i64, 3370u32)
+    let counts = amb_t_counts(world, 8.5f64, 64.0f64, 8.5f64, 16u32, 64u32)
+    assert counts[1u64] > 0u64
+    assert counts[2u64] > 0u64
+}
+
+test "ambient blocks torch outside the radius emits nothing" {
+    let world = amb_t_ready()
+    // Block centre (13.5, 64.5, 8.5) is 5 blocks from the player.
+    set_block(mut world, 13i64, 64i64, 8i64, 3370u32)
+    let near = amb_t_counts(world, 8.5f64, 64.0f64, 8.5f64, 3u32, 64u32)
+    assert amb_t_sum(near) == 0u64
+}
+
+test "ambient blocks campfire smoke follows the lit flag" {
+    let lit_world = amb_t_ready()
+    set_block(mut lit_world, 10i64, 64i64, 8i64, 20880u32)
+    let lit = amb_t_counts(lit_world, 8.5f64, 64.0f64, 8.5f64, 16u32, 64u32)
+    assert lit[8u64] > 0u64
+
+    let dark_world = amb_t_ready()
+    set_block(mut dark_world, 10i64, 64i64, 8i64, 20884u32)
+    let dark = amb_t_counts(dark_world, 8.5f64, 64.0f64, 8.5f64, 16u32, 64u32)
+    assert dark[8u64] == 0u64
+
+    let soul_world = amb_t_ready()
+    set_block(mut soul_world, 10i64, 64i64, 8i64, 20912u32)
+    let soul = amb_t_counts(soul_world, 8.5f64, 64.0f64, 8.5f64, 16u32, 64u32)
+    assert soul[9u64] > 0u64
+
+    let dead_world = amb_t_ready()
+    set_block(mut dead_world, 10i64, 64i64, 8i64, 20916u32)
+    let dead = amb_t_counts(dead_world, 8.5f64, 64.0f64, 8.5f64, 16u32, 64u32)
+    assert dead[9u64] == 0u64
+}
+
+test "ambient blocks redstone wire only emits with power" {
+    let unpowered_world = amb_t_ready()
+    set_block(mut unpowered_world, 10i64, 64i64, 8i64, 5171u32)
+    let unpowered = amb_t_counts(unpowered_world, 8.5f64, 64.0f64, 8.5f64, 16u32, 64u32)
+    assert unpowered[7u64] == 0u64
+
+    let powered_world = amb_t_ready()
+    set_block(mut powered_world, 10i64, 64i64, 8i64, 5180u32)
+    let powered = amb_t_counts(powered_world, 8.5f64, 64.0f64, 8.5f64, 16u32, 64u32)
+    assert powered[7u64] > 0u64
+}
+
+test "ambient blocks portal and dripstone emit only when mapped" {
+    let portal_world = amb_t_ready()
+    set_block(mut portal_world, 10i64, 64i64, 8i64, 7017u32)
+    let portal = amb_t_counts(portal_world, 8.5f64, 64.0f64, 8.5f64, 16u32, 64u32)
+    assert portal[10u64] > 0u64
+
+    let lava_world = amb_t_ready()
+    set_block(mut lava_world, 10i64, 64i64, 8i64, 27742u32)
+    set_block(mut lava_world, 10i64, 65i64, 8i64, 1u32)
+    set_block(mut lava_world, 10i64, 66i64, 8i64, 102u32)
+    let lava = amb_t_counts(lava_world, 8.5f64, 64.0f64, 8.5f64, 16u32, 64u32)
+    assert lava[12u64] > 0u64
+    assert lava[11u64] == 0u64
+
+    let water_world = amb_t_ready()
+    set_block(mut water_world, 10i64, 64i64, 8i64, 27742u32)
+    set_block(mut water_world, 10i64, 65i64, 8i64, 27746u32)
+    set_block(mut water_world, 10i64, 66i64, 8i64, 1u32)
+    set_block(mut water_world, 10i64, 67i64, 8i64, 86u32)
+    let water = amb_t_counts(water_world, 8.5f64, 64.0f64, 8.5f64, 16u32, 64u32)
+    assert water[11u64] > 0u64
+    assert water[12u64] == 0u64
+
+    let dry_world = amb_t_ready()
+    set_block(mut dry_world, 10i64, 64i64, 8i64, 27742u32)
+    let dry = amb_t_counts(dry_world, 8.5f64, 64.0f64, 8.5f64, 16u32, 64u32)
+    assert amb_t_sum(dry) == 0u64
+}
+
+test "ambient blocks unloaded chunks do not trap and emit nothing" {
+    let world = amb_t_world(0i32, 1i32, 0i32, 1i32)
+    amb_t_position(mut world, 8.5f64, 64.0f64, 8.5f64)
+    set_block(mut world, 10i64, 64i64, 8i64, 3370u32)
+    // Radius 16 reaches chunks that are not loaded at all.
+    let counts = amb_t_counts(world, 8.5f64, 64.0f64, 8.5f64, 16u32, 32u32)
+    assert counts[1u64] > 0u64
+
+    let empty = amb_t_world(0i32, 0i32, 0i32, 0i32)
+    amb_t_position(mut empty, 8.5f64, 64.0f64, 8.5f64)
+    let none = amb_t_counts(empty, 8.5f64, 64.0f64, 8.5f64, 16u32, 32u32)
+    assert amb_t_sum(none) == 0u64
+}
+
+test "ambient blocks cache rebuilds only when needed" {
+    let world = amb_t_ready()
+    let cache = AmbientCache.new()
+    AmbientCache.refresh(mut cache, world, 8.5f64, 64.0f64, 8.5f64, 16u32, 1u32)
+    assert AmbientCache.builds(cache) == 1u64
+    assert AmbientCache.len(cache) == 0u64
+
+    // Same section, unchanged world: no rebuild before the 20-tick backstop.
+    AmbientCache.refresh(mut cache, world, 8.5f64, 64.0f64, 8.5f64, 16u32, 2u32)
+    AmbientCache.refresh(mut cache, world, 8.5f64, 64.0f64, 8.5f64, 16u32, 10u32)
+    AmbientCache.refresh(mut cache, world, 8.5f64, 64.0f64, 8.5f64, 16u32, 20u32)
+    assert AmbientCache.builds(cache) == 1u64
+    // Backstop fires at tick 21.
+    AmbientCache.refresh(mut cache, world, 8.5f64, 64.0f64, 8.5f64, 16u32, 21u32)
+    assert AmbientCache.builds(cache) == 2u64
+    // Nothing on a fresh tick after the backstop.
+    AmbientCache.refresh(mut cache, world, 8.5f64, 64.0f64, 8.5f64, 16u32, 22u32)
+    assert AmbientCache.builds(cache) == 2u64
+
+    // Moving to a new block section rebuilds.
+    amb_t_position(mut world, 8.5f64, 80.5f64, 8.5f64)
+    AmbientCache.refresh(mut cache, world, 8.5f64, 80.5f64, 8.5f64, 16u32, 23u32)
+    assert AmbientCache.builds(cache) == 3u64
+
+    amb_t_position(mut world, 40.5f64, 80.5f64, 8.5f64)
+    AmbientCache.refresh(mut cache, world, 40.5f64, 80.5f64, 8.5f64, 16u32, 24u32)
+    assert AmbientCache.builds(cache) == 4u64
+}
+
+test "ambient blocks cache follows placed and removed blocks" {
+    let world = amb_t_ready()
+    let cache = AmbientCache.new()
+    AmbientCache.refresh(mut cache, world, 8.5f64, 64.0f64, 8.5f64, 16u32, 1u32)
+    assert AmbientCache.len(cache) == 0u64
+
+    // A block placed by a block_change event shows up once the last rebuild has
+    // settled.
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.BlockChange(mc_proto.PlayBlockChange {
+        location: mc_proto.PlayBlockPos { x: 10i32, y: 64i32, z: 8i32 }, kind: 3370u32,
+    }))
+    AmbientCache.refresh(mut cache, world, 8.5f64, 64.0f64, 8.5f64, 16u32, 6u32)
+    assert AmbientCache.len(cache) == 1u64
+
+    // Removing it empties the list again.
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.BlockChange(mc_proto.PlayBlockChange {
+        location: mc_proto.PlayBlockPos { x: 10i32, y: 64i32, z: 8i32 }, kind: 0u32,
+    }))
+    AmbientCache.refresh(mut cache, world, 8.5f64, 64.0f64, 8.5f64, 16u32, 11u32)
+    assert AmbientCache.len(cache) == 0u64
+
+    // multi_block_change counts too: chunk (0, 4, 0) is y 64..79, record
+    // packs state << 12 | x << 8 | z << 4 | y.
+    let record = (3370u32 << 12u32) | (10u32 << 8u32) | (8u32 << 4u32) | 0u32
+    let records = Vec.new<u32>()
+    records.push(record)
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.MultiBlockChange(mc_proto.PlayMultiBlockChange {
+        chunk: mc_proto.PlayMultiBlockChunk { x: 0i32, y: 4i32, z: 0i32 },
+        records: records,
+    }))
+    AmbientCache.refresh(mut cache, world, 8.5f64, 64.0f64, 8.5f64, 16u32, 16u32)
+    assert AmbientCache.len(cache) == 1u64
+
+    // A new column arriving rebuilds as well.
+    let data = amb_t_chunk_data()
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Chunk(mc_proto.PlayMapChunk {
+        x: 2i32, z: 0i32,
+        heightmaps: Vec.new<mc_proto.PlayHeightmap>(),
+        chunk_data: data,
+        block_entities: Vec.new<mc_proto.PlayBlockEntity>(),
+        sky_light_mask: Vec.new<i64>(),
+        block_light_mask: Vec.new<i64>(),
+        empty_sky_light_mask: Vec.new<i64>(),
+        empty_block_light_mask: Vec.new<i64>(),
+        sky_light: Vec.new<Vec<u8>>(),
+        block_light: Vec.new<Vec<u8>>(),
+    }))
+    AmbientCache.refresh(mut cache, world, 8.5f64, 64.0f64, 8.5f64, 16u32, 21u32)
+    assert AmbientCache.builds(cache) == 5u64
+    assert AmbientCache.len(cache) == 1u64
+}
+
+test "ambient blocks a world that changes every tick is not rebuilt every tick" {
+    let world = amb_t_ready()
+    let cache = AmbientCache.new()
+    for tick in 1u32..101u32 {
+        set_block(mut world, 30i64, 64i64, 8i64, tick % 2u32)
+        AmbientCache.refresh(mut cache, world, 8.5f64, 64.0f64, 8.5f64, 16u32, tick)
+    }
+    assert AmbientCache.builds(cache) == 20u64
+}
+
+test "ambient blocks scan keeps the nearest 256 and stays in bounds" {
+    let world = amb_t_ready()
+    // 256 near torches in the 8 x 8 x 4 block box just beside the player.
+    for x in 5i64..13i64 {
+        for z in 5i64..13i64 {
+            for y in 64i64..68i64 {
+                set_block(mut world, x, y, z, 3370u32)
+            }
+        }
+    }
+    // One far torch, 16 blocks away: inside the radius but not among the
+    // nearest 256.
+    set_block(mut world, 20i64, 64i64, 8i64, 3370u32)
+
+    let cache = AmbientCache.new()
+    AmbientCache.refresh(mut cache, world, 8.5f64, 64.0f64, 8.5f64, 16u32, 1u32)
+    assert AmbientCache.len(cache) == 256u64
+
+    let empty = particles.BlockSample {
+        x: 0i32, y: 0i32, z: 0i32, block: particles.BLOCK_UNKNOWN, flags: 0u8,
+    }
+    let out = [empty; 256]
+    let n = AmbientCache.scan(cache, 8.5f64, 64.0f64, 8.5f64, 16u32, mut out)
+    assert n == 256u64
+    let i = 0u64
+    let far = 0u64
+    while i < n {
+        let b = out[i]
+        let dx = (std.i32.to_f64(b.x) + 0.5f64) - 8.5f64
+        let dy = (std.i32.to_f64(b.y) + 0.5f64) - 64.0f64
+        let dz = (std.i32.to_f64(b.z) + 0.5f64) - 8.5f64
+        assert dx * dx + dy * dy + dz * dz <= 16.0f64 * 16.0f64
+        if b.x == 20i32 && b.y == 64i32 && b.z == 8i32 {
+            far = far + 1u64
+        }
+        i = i + 1u64
+    }
+    assert far == 0u64
+
+    // A smaller output buffer keeps only the nearest ones.
+    let small = [empty; 4]
+    let m = AmbientCache.scan(cache, 8.5f64, 64.0f64, 8.5f64, 16u32, mut small)
+    assert m == 4u64
+    let j = 0u64
+    while j < 4u64 {
+        let b = small[j]
+        let dx = (std.i32.to_f64(b.x) + 0.5f64) - 8.5f64
+        let dy = (std.i32.to_f64(b.y) + 0.5f64) - 64.0f64
+        let dz = (std.i32.to_f64(b.z) + 0.5f64) - 8.5f64
+        assert dx * dx + dy * dy + dz * dz <= 1.26f64
+        j = j + 1u64
+    }
+}
+
+test "ambient synthesis leaves server particle counts alone" {
+    let world = amb_t_ready()
+    set_block(mut world, 10i64, 64i64, 8i64, 3370u32)
+    let buf = particles.ParticleBuffer.new()
+    let cl = particles.Clusterer.new()
+    let st = particle_state_new()
+    let ev = mc_proto.PlayEvent.WorldParticles(mc_proto.PlayWorldParticles {
+        long_distance: false, always_show: false,
+        x: 10.0f64, y: 65.0f64, z: 8.0f64,
+        offset_x: 0.1f32, offset_y: 0.1f32, offset_z: 0.1f32,
+        velocity_offset: 0.0f32, amount: 25i32,
+        particle: mc_proto.PlayParticle.Flame,
+    })
+    let _ = particle_event(mut world, mut buf, mut st, ev)
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let t = 0u32
+        while t < 24u32 {
+            let _ = particle_tick(mut world, mut buf, mut cl, mut st)
+            t = t + 1u32
+        }
+    }
+    let report = particle_report(st, buf, Vec.new<u64>())
+    assert report.captured == 25u64
+    assert report.kinds[1u64] == 25u64
+    assert report.ambient > 0u64
+    assert report.ambient_kinds[1u64] > 0u64
+    assert report.ambient_kinds[2u64] > 0u64
+}
+
+test "ambient synthesis waits for the player position" {
+    let world = amb_t_world(-1i32, 2i32, -1i32, 2i32)
+    set_block(mut world, 10i64, 64i64, 8i64, 3370u32)
+    let buf = particles.ParticleBuffer.new()
+    let cl = particles.Clusterer.new()
+    let st = particle_state_new()
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let t = 0u32
+        while t < 8u32 {
+            let _ = particle_tick(mut world, mut buf, mut cl, mut st)
+            t = t + 1u32
+        }
+    }
+    let report = particle_report(st, buf, Vec.new<u64>())
+    assert report.ambient == 0u64
+}
+
+test "ambient rig tick synthesizes into the rig particle buffer" {
+    let r = Rig.new()
+    let _ = Rig.hear(mut r, mc_proto.PlayEvent.Login {
+        dimension: 0u32, name: "minecraft:overworld", entity_id: 1i32,
+    })
+    let _ = Rig.hear(mut r, mc_proto.PlayEvent.Position(mc_proto.PlayPosition {
+        teleport_id: 1u32, x: 8.5f64, y: 64.0f64, z: 8.5f64, dx: 0.0, dy: 0.0, dz: 0.0,
+        yaw: 0.0, pitch: 0.0, flags: 0u32,
+    }))
+    let _ = Rig.hear(mut r, mc_proto.PlayEvent.Chunk(mc_proto.PlayMapChunk {
+        x: 0i32, z: 0i32,
+        heightmaps: Vec.new<mc_proto.PlayHeightmap>(),
+        chunk_data: amb_t_chunk_data(),
+        block_entities: Vec.new<mc_proto.PlayBlockEntity>(),
+        sky_light_mask: Vec.new<i64>(),
+        block_light_mask: Vec.new<i64>(),
+        empty_sky_light_mask: Vec.new<i64>(),
+        empty_block_light_mask: Vec.new<i64>(),
+        sky_light: Vec.new<Vec<u8>>(),
+        block_light: Vec.new<Vec<u8>>(),
+    }))
+    let _ = Rig.hear(mut r, mc_proto.PlayEvent.BlockChange(mc_proto.PlayBlockChange {
+        location: mc_proto.PlayBlockPos { x: 10i32, y: 64i32, z: 8i32 }, kind: 3370u32,
+    }))
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        let t = 0u32
+        while t < 8u32 {
+            Rig.work(mut r, mut out)
+            t = t + 1u32
+        }
+    }
+    assert AmbientCache.len(r.seen_particles.blocks) == 1u64
+    assert particles.AmbientSynthesizer.emitted(r.seen_particles.synth) > 0u64
+}

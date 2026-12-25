@@ -288,3 +288,46 @@ test "a slot outside the window reads as empty and is counted as nothing" {
     assert player_item(window, PlayerSlot(0u64)) == must_stack(COAL, 1u32)
     assert player_item(window, PlayerSlot(35u64)) == must_stack(WHEAT, 2u32)
 }
+
+test "the player's own window has the wire's 46 slots and a take-only result" {
+    let window = open(WindowKind.Inventory, PLAYER_WINDOW_ID, 0u32)
+    assert slot_count(window) == 46u64
+    assert index_of(to_window_slot(WindowKind.Inventory, PlayerSlot(0u64)) ?? WindowSlot(0u64)) == 9u64
+    assert index_of(hotbar_window_slot(WindowKind.Inventory, HotbarSlot(0u64))) == 36u64
+    assert !is_player_index(WindowKind.Inventory, WindowSlot(45u64))
+    window.cursor = must_stack(COAL, 1u32)
+    assert !click(mut window, WindowSlot(0u64), Click.Left)
+    assert click(mut window, WindowSlot(1u64), Click.Left)
+}
+
+test "right-clicking the last item away leaves a truly empty slot" {
+    let window = open(WindowKind.Inventory, PLAYER_WINDOW_ID, 0u32)
+    window.slots.set(9u64, must_stack(COAL, 1u32)) ?? ()
+    assert click(mut window, WindowSlot(9u64), Click.Right)
+    assert window.slots[9u64] == empty()
+    assert window.cursor == must_stack(COAL, 1u32)
+}
+
+test "taking a crafting result spends one of every ingredient and stacks on the cursor" {
+    let window = open(WindowKind.Crafting, 3u32, 5u32)
+    window.slots.set(0u64, must_stack(STICK, 4u32)) ?? ()
+    window.slots.set(1u64, must_stack(OAK_PLANKS, 2u32)) ?? ()
+    window.slots.set(4u64, must_stack(OAK_PLANKS, 1u32)) ?? ()
+    assert take_result(mut window)
+    assert window.cursor == must_stack(STICK, 4u32)
+    assert window.slots[1u64] == must_stack(OAK_PLANKS, 1u32)
+    assert window.slots[4u64] == empty()
+    assert !take_result(mut window)
+    // The server shows the next batch; the same item stacks on the cursor.
+    window.slots.set(0u64, must_stack(STICK, 4u32)) ?? ()
+    assert take_result(mut window)
+    assert window.cursor == must_stack(STICK, 8u32)
+    // A result that does not fit whole stays where it is.
+    window.slots.set(0u64, must_stack(STICK, 4u32)) ?? ()
+    window.cursor = must_stack(STICK, 62u32)
+    assert !take_result(mut window)
+    // A window without a grid has no result to take.
+    let chest = open(WindowKind.ChestSingle, 4u32, 0u32)
+    chest.slots.set(0u64, must_stack(STICK, 4u32)) ?? ()
+    assert !take_result(mut chest)
+}

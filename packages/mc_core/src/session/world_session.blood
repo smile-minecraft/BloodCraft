@@ -8,6 +8,22 @@ pub struct WorldSession {
     dimension_name: str,
     registry: Map<u32, world.Dimension>,
     columns: Map<u64, world.Column>,
+    // Last server position event, resolved to absolute coordinates, and how
+    // many of those events moved the player by more than 0.1 blocks.
+    pos_x: f64,
+    pos_y: f64,
+    pos_z: f64,
+    yaw: f64,
+    pitch: f64,
+    has_pos: bool,
+    pulls: u64,
+    /// Position packets the server sent, the join teleport included.
+    placements: u64,
+    // The entity id the server knows this player by, from play login.
+    self_entity: i32,
+    /// Bumped on every column or block state change. Caches keyed on the
+    /// world compare this instead of walking the columns.
+    revision: u64,
 }
 
 pub fn WorldSession.new() -> WorldSession {
@@ -16,6 +32,16 @@ pub fn WorldSession.new() -> WorldSession {
         dimension_name: "minecraft:overworld",
         registry: Map.new<u32, world.Dimension>(),
         columns: Map.new<u64, world.Column>(),
+        pos_x: 0.0,
+        pos_y: 0.0,
+        pos_z: 0.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        has_pos: false,
+        pulls: 0u64,
+        placements: 0u64,
+        self_entity: 0i32,
+        revision: 0u64,
     }
 }
 
@@ -32,6 +58,95 @@ pub fn WorldSession.dimension_name(s: WorldSession) -> str {
 /// How many columns are currently stored.
 pub fn WorldSession.loaded_chunks(s: WorldSession) -> u64 {
     s.columns.len()
+}
+
+/// True once the server sent a position packet (a join teleport or a pull).
+pub fn WorldSession.has_position(s: WorldSession) -> bool {
+    s.has_pos
+}
+
+/// Resolved x of the last server position packet (0 before the first one).
+pub fn WorldSession.pos_x(s: WorldSession) -> f64 {
+    s.pos_x
+}
+
+/// Resolved y of the last server position packet.
+pub fn WorldSession.pos_y(s: WorldSession) -> f64 {
+    s.pos_y
+}
+
+/// Resolved z of the last server position packet.
+pub fn WorldSession.pos_z(s: WorldSession) -> f64 {
+    s.pos_z
+}
+
+/// How many position packets moved the player by more than 0.1 blocks after
+/// the first one. The first position is the join teleport and never counts.
+pub fn WorldSession.pulls(s: WorldSession) -> u64 {
+    s.pulls
+}
+
+/// The entity id the server named for this player in play login, or 0 before
+/// login. Attribute, damage and velocity packets identify "the player" by it.
+pub fn WorldSession.self_entity(s: WorldSession) -> i32 {
+    s.self_entity
+}
+
+/// A counter that changes whenever the stored columns or block states can
+/// differ from any earlier read.
+pub fn WorldSession.revision(s: WorldSession) -> u64 {
+    s.revision
+}
+
+/// Sets the tracked position from a server position packet, resolving relative
+/// flags against the previous position and counting a pull when the resolved
+/// position jumps by more than 0.1 blocks from the last one.
+fn apply_position(mut s: WorldSession, pos: mc_proto.PlayPosition) {
+    let flags = pos.flags
+    let nx = if (flags & 1u32) != 0u32 { s.pos_x + pos.x } else { pos.x }
+    let ny = if (flags & 2u32) != 0u32 { s.pos_y + pos.y } else { pos.y }
+    let nz = if (flags & 4u32) != 0u32 { s.pos_z + pos.z } else { pos.z }
+    let nyaw = if (flags & 8u32) != 0u32 { s.yaw + std.f32.to_f64(pos.yaw) } else { std.f32.to_f64(pos.yaw) }
+    let npitch = if (flags & 16u32) != 0u32 { s.pitch + std.f32.to_f64(pos.pitch) } else { std.f32.to_f64(pos.pitch) }
+    if s.has_pos {
+        let dx = nx - s.pos_x
+        let dy = ny - s.pos_y
+        let dz = nz - s.pos_z
+        if dx * dx + dy * dy + dz * dz > 0.01 {
+            s.pulls = s.pulls + 1u64
+        }
+    }
+    s.placements = s.placements + 1u64
+    s.pos_x = nx
+    s.pos_y = ny
+    s.pos_z = nz
+    s.yaw = nyaw
+    s.pitch = npitch
+    s.has_pos = true
+}
+
+/// Follows the player's own movement. Between server position packets the
+/// client decides where the player is, and reach and line of sight are measured
+/// from there; a later server position then counts as a pull only when it
+/// disagrees with where the player really was.
+fn WorldSession.track_self(mut s: WorldSession, x: f64, y: f64, z: f64) {
+    s.pos_x = x
+    s.pos_y = y
+    s.pos_z = z
+}
+
+/// One section of the column at a chunk position, searched for the states in
+/// `lo..=hi`. Empty when the column is not loaded.
+pub fn WorldSession.find_states(s: WorldSession, cx: i64, cz: i64, section: u64, lo: u32, hi: u32) -> Vec<(i64, i64, i64)> {
+    match s.columns.get_view(chunk_key(cx, cz)) {
+        Option.Some(column) => world.Column.find_states(column, section, lo, hi),
+        Option.None => Vec.new<(i64, i64, i64)>(),
+    }
+}
+
+/// How many sections a column of the current dimension has.
+pub fn WorldSession.section_count(s: WorldSession) -> u64 {
+    world.Dimension.sections(s.dimension)
 }
 
 /// Cap on the columns one session keeps. A vanilla server sends at most
@@ -79,6 +194,7 @@ fn select_dimension(mut s: WorldSession, id: u32, name: str) {
     s.dimension = choose_dimension(s, id, name)
     s.dimension_name = name.clone()
     s.columns.clear()
+    s.revision = s.revision + 1u64
 }
 
 fn inside_world(x: i64, z: i64) -> bool {
@@ -103,6 +219,7 @@ fn set_block(mut s: WorldSession, x: i64, y: i64, z: i64, state: u32) {
             s.columns.with_value_mut(i, { |mut col| {
                 let _ = world.Column.set_block(mut col, wx, wy, wz, state)
             }})
+            s.revision = s.revision + 1u64
         }
         Option.None => ()
     }
@@ -137,9 +254,33 @@ fn apply_chunk(mut s: WorldSession, chunk: mc_proto.PlayMapChunk) -> mc_proto.Pl
             }
             let column = world.Column.from_sections(s.dimension, cx, cz, move sections)
             s.columns.insert(key, move column)
+            s.revision = s.revision + 1u64
             mc_proto.PlayApply.Ok
         }
         Result.Err { .. } => mc_proto.PlayApply.BadChunk,
+    }
+}
+
+/// One block the server changed, in world coordinates.
+struct BlockEdit {
+    x: i64
+    y: i64
+    z: i64
+    state: u32
+}
+
+/// Unpack one record of a section batch (`multi_block_change`).
+///
+/// A record packs the state id above the low 12 bits, which hold the
+/// section-local position as three nibbles: x in bits 8..11, z in bits 4..7 and
+/// y in bits 0..3 (`stateId << 12 | x << 8 | z << 4 | y`).
+fn section_edit(section: mc_proto.PlayMultiBlockChunk, record: u32) -> BlockEdit {
+    let pos = (record & 4095u32).to_u64()
+    BlockEdit {
+        x: std.i32.to_i64(section.x) * 16i64 + ((pos >> 8u64) & 15u64).to_i64(),
+        y: std.i32.to_i64(section.y) * 16i64 + (pos & 15u64).to_i64(),
+        z: std.i32.to_i64(section.z) * 16i64 + ((pos >> 4u64) & 15u64).to_i64(),
+        state: record >> 12u32,
     }
 }
 
@@ -154,8 +295,9 @@ pub fn WorldSession.apply_event(mut s: WorldSession, event: mc_proto.PlayEvent) 
             }
             mc_proto.PlayApply.Ok
         }
-        mc_proto.PlayEvent.Login { dimension, name } => {
+        mc_proto.PlayEvent.Login { dimension, name, entity_id } => {
             select_dimension(mut s, dimension, name)
+            s.self_entity = entity_id
             mc_proto.PlayApply.Ok
         }
         mc_proto.PlayEvent.Respawn { dimension, name } => {
@@ -166,6 +308,7 @@ pub fn WorldSession.apply_event(mut s: WorldSession, event: mc_proto.PlayEvent) 
         mc_proto.PlayEvent.UnloadChunk(unload) => {
             let key = chunk_key(std.i32.to_i64(unload.x), std.i32.to_i64(unload.z))
             let _ = s.columns.remove(key)
+            s.revision = s.revision + 1u64
             mc_proto.PlayApply.Ok
         }
         mc_proto.PlayEvent.BlockChange(change) => {
@@ -173,22 +316,19 @@ pub fn WorldSession.apply_event(mut s: WorldSession, event: mc_proto.PlayEvent) 
             mc_proto.PlayApply.Ok
         }
         mc_proto.PlayEvent.MultiBlockChange(change) => {
-            let base_x = std.i32.to_i64(change.chunk.x) * 16i64
-            let base_y = std.i32.to_i64(change.chunk.y) * 16i64
-            let base_z = std.i32.to_i64(change.chunk.z) * 16i64
-            // A record packs the state id above the low 12 bits, which hold the
-            // section-local position as three nibbles: x in bits 8..11, z in
-            // bits 4..7 and y in bits 0..3 (`stateId << 12 | x << 8 | z << 4 | y`).
             for record in change.records {
-                let pos = (record & 4095u32).to_u64()
-                let state = record >> 12u32
-                let lx = ((pos >> 8u64) & 15u64).to_i64()
-                let lz = ((pos >> 4u64) & 15u64).to_i64()
-                let ly = (pos & 15u64).to_i64()
-                set_block(mut s, base_x + lx, base_y + ly, base_z + lz, state)
+                let edit = section_edit(change.chunk, record)
+                set_block(mut s, edit.x, edit.y, edit.z, edit.state)
             }
             mc_proto.PlayApply.Ok
         }
+        mc_proto.PlayEvent.Position(pos) => {
+            apply_position(mut s, pos)
+            mc_proto.PlayApply.Ok
+        }
+        // The action, particle and attribute events carry nothing the chunk
+        // store keeps: the live action paths read them before this point.
+        _ => mc_proto.PlayApply.Ok
     }
 }
 
@@ -229,6 +369,17 @@ pub enum ConnectFailure {
     /// The connection ended during login or configuration, so no world was
     /// ever read. Reporting this as success would hide a handshake problem.
     NoSession
+    /// The target chunk never arrived within the walker's load grace.
+    TargetUnloaded
+    /// The pathfinder exhausted every move to the target.
+    TargetUnreachable
+    /// The session deadline ran out before the walker reached the target.
+    WalkTimeout
+    /// The requested block coordinate does not fit the wire's block position
+    /// field, so no action packet could carry it.
+    TargetOutsideWorld
+    /// The shared-memory channel named with --shm could not be created.
+    ShmUnavailable
 }
 
 /// A stable word for each failure, for the CLI's JSON and text output.
@@ -246,6 +397,11 @@ pub fn ConnectFailure.label(f: ConnectFailure) -> str {
         .EncryptionUnsupported => "encryption_unsupported",
         .Cancelled => "cancelled",
         .NoSession => "not_in_play",
+        .TargetUnloaded => "target_unloaded",
+        .TargetUnreachable => "target_unreachable",
+        .WalkTimeout => "walk_timeout",
+        .TargetOutsideWorld => "target_outside_world",
+        .ShmUnavailable => "shm_unavailable",
     }
 }
 
@@ -276,6 +432,14 @@ pub struct SessionOutcome {
     pub keep_alives_answered: u64
     pub teleports_confirmed: u64
     pub chunk_batches_answered: u64
+    /// True when at least one server position packet arrived.
+    pub has_position: bool
+    /// The last server position, or 0 when none arrived.
+    pub final_x: f64
+    pub final_y: f64
+    pub final_z: f64
+    /// How many position packets pulled the player by more than 0.1 blocks.
+    pub pulls: u64
 }
 
 /// How long the session waits for the server before it gives up: matches the
@@ -285,6 +449,11 @@ pub const HEARTBEAT_NS: u64 = 30_000_000_000u64
 fn summarize(move world: WorldSession, report: mc_proto.SessionReport) -> SessionOutcome {
     let dimension = WorldSession.dimension_name(world)
     let loaded = WorldSession.loaded_chunks(world)
+    let has_position = WorldSession.has_position(world)
+    let final_x = WorldSession.pos_x(world)
+    let final_y = WorldSession.pos_y(world)
+    let final_z = WorldSession.pos_z(world)
+    let pulls = WorldSession.pulls(world)
     SessionOutcome {
         world: world,
         dimension: dimension,
@@ -294,6 +463,11 @@ fn summarize(move world: WorldSession, report: mc_proto.SessionReport) -> Sessio
         keep_alives_answered: report.keep_alives_answered,
         teleports_confirmed: report.teleports_confirmed,
         chunk_batches_answered: report.chunk_batches_answered,
+        has_position: has_position,
+        final_x: final_x,
+        final_y: final_y,
+        final_z: final_z,
+        pulls: pulls,
     }
 }
 
@@ -356,7 +530,7 @@ pub fn run_on_link(
 /// zero. The socket and the host it needs stay inside this layer, so the
 /// command table reaches a server without naming the protocol package.
 pub fn connect_offline(host: str, port: u16, user: str, duration_ms: u64) -> SessionOutcome
-    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { ConnectFailure } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ConnectFailure } {
     provide { mc_proto.Wire = mc_proto.Wire.Tcp } {
         let world = WorldSession.new()
         let answer: Result<mc_proto.SessionReport, ConnectFailure> = try {
@@ -382,3 +556,482 @@ pub fn connect_offline(host: str, port: u16, user: str, duration_ms: u64) -> Ses
         }
     }
 }
+
+
+// ── walk loop ────────────────────────────────────────────────────────────────
+
+/// One physics tick (20 TPS) the walk session drives its hook at.
+pub const WALK_TICK_NS: u64 = 50_000_000u64
+/// Ticks to wait for the target chunk to arrive before reporting target_unloaded.
+pub const DEFAULT_LOAD_GRACE_TICKS: u64 = 100u64
+/// Expansions the pathfinder may spend per tick before yielding to physics.
+const WALK_SEARCH_BUDGET: u64 = 256u64
+/// Horizontal distance at which the walker counts as standing on the target.
+const ARRIVE_HORIZONTAL: f64 = 0.35
+/// Vertical tolerance around the target point.
+const ARRIVE_VERTICAL: f64 = 0.75
+/// Horizontal distance at which an intermediate waypoint is considered passed.
+const WAYPOINT_HORIZONTAL: f64 = 0.35
+/// Ticks without getting closer to the next waypoint before the path is rebuilt.
+const STUCK_TICKS: u64 = 80u64
+const RAD_TO_DEG: f64 = 57.29577951308232
+const TARGET_EPSILON: f64 = 0.01
+
+/// Target of a walk session and how long it waits for the target chunk.
+@derive(Copy)
+pub struct WalkConfig {
+    pub target_x: f64
+    pub target_y: f64
+    pub target_z: f64
+    pub grace_ticks: u64
+}
+
+pub fn WalkConfig.new(x: f64, y: f64, z: f64) -> WalkConfig {
+    WalkConfig { target_x: x, target_y: y, target_z: z, grace_ticks: DEFAULT_LOAD_GRACE_TICKS }
+}
+
+/// How a walk session ended.
+@derive(Copy, Eq)
+pub enum WalkEnd {
+    Running
+    Arrived
+    Unreachable
+    Unloaded
+}
+
+fn walk_floor(v: f64) -> i32 {
+    std.f64.floor(v).to_i32()
+}
+
+/// Physics layer over the session's chunk store and the block classifier.
+pub layer SessionTerrain(world: WorldSession, cls: BlockClass): physics.Terrain {
+    fn block(x: i32, y: i32, z: i32) -> u32 {
+        let wx = std.i32.to_i64(x)
+        let wy = std.i32.to_i64(y)
+        let wz = std.i32.to_i64(z)
+        match WorldSession.block_at(world, wx, wy, wz) {
+            Option.Some(raw) => BlockClass.state_of(cls, raw),
+            Option.None => physics.BLOCK_AIR,
+        }
+    }
+
+    fn flow(x: i32, y: i32, z: i32) -> physics.Flow {
+        let _ = x
+        let _ = y
+        let _ = z
+        physics.Flow.still()
+    }
+}
+
+/// Pathfinder layer over the same world: solid is anything with collision,
+/// water is a water cell, and mining is never offered because the walker does
+/// not dig.
+pub layer SessionPathWorld(world: WorldSession, cls: BlockClass): path.World {
+    /// A cell the session has no column for is closed, not open: the walker
+    /// never saw it, so a route through it would be a guess. Reading unknown
+    /// as air let the search expand across the whole unloaded map, which turns
+    /// a two-block detour into an unbounded A* and hands back a path through
+    /// terrain the server then refuses.
+    fn solid(x: i32, y: i32, z: i32) -> bool {
+        let wx = std.i32.to_i64(x)
+        let wy = std.i32.to_i64(y)
+        let wz = std.i32.to_i64(z)
+        match WorldSession.block_at(world, wx, wy, wz) {
+            Option.Some(raw) => physics.has_collision(BlockClass.state_of(cls, raw)),
+            Option.None => true,
+        }
+    }
+
+    fn dig(x: i32, y: i32, z: i32) -> u32 {
+        let _ = x
+        let _ = y
+        let _ = z
+        0u32
+    }
+
+    fn water(x: i32, y: i32, z: i32) -> bool {
+        let wx = std.i32.to_i64(x)
+        let wy = std.i32.to_i64(y)
+        let wz = std.i32.to_i64(z)
+        match WorldSession.block_at(world, wx, wy, wz) {
+            Option.Some(raw) => BlockClass.state_of(cls, raw) == physics.BLOCK_WATER,
+            Option.None => false,
+        }
+    }
+}
+
+/// The body stands still until a route is known, so a route found in a few ticks
+/// beats the shortest one found in many.
+fn walk_options() -> path.Options {
+    path.Options { allow_dig: false, allow_place: false, allow_swim: false, greed: 2u32 }
+}
+
+priv struct WalkState {
+    target_x: f64,
+    target_y: f64,
+    target_z: f64,
+    grace_ticks: u64,
+    waiting: u64,
+    entity: entity.Entity,
+    initialized: bool,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    last_placement: u64,
+    has_search: bool,
+    search: path.Search,
+    steps: Vec<path.Step>,
+    step_idx: u64,
+    best_dist: f64,
+    stale_ticks: u64,
+    end: WalkEnd,
+}
+
+fn walk_state_new(cfg: WalkConfig) -> WalkState {
+    let origin = path.Pos.new(0i32, 0i32, 0i32)
+    WalkState {
+        target_x: cfg.target_x,
+        target_y: cfg.target_y,
+        target_z: cfg.target_z,
+        grace_ticks: cfg.grace_ticks,
+        waiting: 0u64,
+        entity: physics.player(0.0, 0.0, 0.0),
+        initialized: false,
+        sx: 0.0,
+        sy: 0.0,
+        sz: 0.0,
+        last_placement: 0u64,
+        has_search: false,
+        search: path.Search.new(origin, origin, walk_options()),
+        steps: Vec.new<path.Step>(),
+        step_idx: 0u64,
+        best_dist: -1.0,
+        stale_ticks: 0u64,
+        end: WalkEnd.Running,
+    }
+}
+
+fn walk_reset_path(mut st: WalkState) {
+    st.has_search = false
+    st.steps = Vec.new<path.Step>()
+    st.step_idx = 0u64
+    st.best_dist = -1.0
+    st.stale_ticks = 0u64
+}
+
+/// Syncs the walker with the latest server position. Every position packet
+/// moves the body, however small the correction: one that is left out keeps the
+/// body inside the ground the server just lifted it out of. Only a correction
+/// large enough to leave the route throws the path away.
+fn walk_sync(mut st: WalkState, world: WorldSession) {
+    if !WorldSession.has_position(world) || st.initialized && world.placements == st.last_placement {
+        return
+    }
+    let sx = WorldSession.pos_x(world)
+    let sy = WorldSession.pos_y(world)
+    let sz = WorldSession.pos_z(world)
+    let dx = sx - st.sx
+    let dy = sy - st.sy
+    let dz = sz - st.sz
+    if !st.initialized || dx * dx + dy * dy + dz * dz > TARGET_EPSILON {
+        walk_reset_path(mut st)
+    }
+    st.entity = physics.player(sx, sy, sz)
+    st.initialized = true
+    st.sx = sx
+    st.sy = sy
+    st.sz = sz
+    st.last_placement = world.placements
+}
+
+/// True once the ground under the body has arrived. Until then the body does
+/// not move: unknown cells read as air to the physics, and a body that falls
+/// through them ends up inside terrain that was there all along.
+fn body_loaded(world: WorldSession, st: WalkState) -> bool {
+    WorldSession.block_at(world, std.i32.to_i64(walk_floor(st.entity.x)), std.i32.to_i64(walk_floor(st.entity.y)),
+        std.i32.to_i64(walk_floor(st.entity.z))).is_some()
+}
+
+/// True when the cell carries a collision shape: an unloaded cell counts as
+/// solid, the same reading `SessionPathWorld` uses, so an unknown goal is not
+/// mistaken for a standable one.
+fn block_solid(world: WorldSession, cls: BlockClass, x: i32, y: i32, z: i32) -> bool {
+    let wx = std.i32.to_i64(x)
+    let wy = std.i32.to_i64(y)
+    let wz = std.i32.to_i64(z)
+    match WorldSession.block_at(world, wx, wy, wz) {
+        Option.Some(raw) => physics.has_collision(BlockClass.state_of(cls, raw)),
+        Option.None => true,
+    }
+}
+
+fn target_loaded(world: WorldSession, st: WalkState) -> bool {
+    let tx = std.i32.to_i64(walk_floor(st.target_x))
+    let ty = std.i32.to_i64(walk_floor(st.target_y))
+    let tz = std.i32.to_i64(walk_floor(st.target_z))
+    match WorldSession.block_at(world, tx, ty, tz) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+fn walk_at_target(e: entity.Entity, st: WalkState) -> bool {
+    let dx = st.target_x - e.x
+    let dz = st.target_z - e.z
+    let dy = st.target_y - e.y
+    dx * dx + dz * dz <= ARRIVE_HORIZONTAL * ARRIVE_HORIZONTAL && std.f64.abs(dy) <= ARRIVE_VERTICAL
+}
+
+fn walk_input(mut world: WorldSession, mut st: WalkState, cls: BlockClass, input: mc_proto.PlayInput) -> mc_proto.PlayReply {
+    match input {
+        .Event(event) => {
+            let applied = WorldSession.apply_event(mut world, event)
+            if applied == mc_proto.PlayApply.BadChunk {
+                return mc_proto.PlayReply.BadChunk
+            }
+            walk_sync(mut st, world)
+            mc_proto.PlayReply.Ok
+        },
+        .Tick => walk_tick(mut world, mut st, cls),
+    }
+}
+
+fn walk_tick(mut world: WorldSession, mut st: WalkState, cls: BlockClass) -> mc_proto.PlayReply {
+    if st.end != WalkEnd.Running {
+        return mc_proto.PlayReply.Done
+    }
+    if !st.initialized {
+        return mc_proto.PlayReply.Ok
+    }
+    if !target_loaded(world, st) || !body_loaded(world, st) {
+        st.waiting = st.waiting + 1u64
+        if st.waiting > st.grace_ticks {
+            st.end = WalkEnd.Unloaded
+            return mc_proto.PlayReply.Done
+        }
+        return mc_proto.PlayReply.Ok
+    }
+    st.waiting = 0u64
+
+    let mutating = st.entity
+    // If the path is done or not started, make sure a search runs from the
+    // current cell to the target cell.
+    let search_goal = path.Pos.new(walk_floor(st.target_x), walk_floor(st.target_y), walk_floor(st.target_z))
+    // A target cell that already carries a collision shape can never be stood
+    // in, so the search is spent before it starts. Without this the walker
+    // kept expanding the whole column looking for a route into a solid cell,
+    // one 256-cell slice per tick, until the session deadline ran out.
+    if !st.has_search && st.steps.len() == 0u64
+        && block_solid(world, cls, search_goal.x, search_goal.y, search_goal.z) {
+        st.end = WalkEnd.Unreachable
+        return mc_proto.PlayReply.Done
+    }
+    if !st.has_search && st.steps.len() == 0u64 {
+        let start = path.Pos.new(walk_floor(mutating.x), walk_floor(mutating.y), walk_floor(mutating.z))
+        if start != search_goal {
+            st.search = path.Search.new(start, search_goal, walk_options())
+            st.has_search = true
+        }
+    }
+    if st.has_search {
+        let outcome = provide { path.World = SessionPathWorld(world, cls) } {
+            path.Search.run(mut st.search, WALK_SEARCH_BUDGET)
+        }
+        match outcome {
+            path.Outcome.Found { steps, cost, expanded } => {
+                let _ = cost
+                let _ = expanded
+                st.steps = steps
+                st.step_idx = 0u64
+                st.has_search = false
+                st.best_dist = -1.0
+                st.stale_ticks = 0u64
+            },
+            path.Outcome.Working { expanded, open } => {
+                let _ = expanded
+                let _ = open
+            },
+            path.Outcome.Unreachable { expanded } => {
+                let _ = expanded
+                st.end = WalkEnd.Unreachable
+                return mc_proto.PlayReply.Done
+            },
+        }
+    }
+
+    // Advance past waypoints the entity already stands on.
+    let advancing = true
+    while advancing && st.step_idx < st.steps.len() {
+        let step = st.steps[st.step_idx]
+        let wx = std.i64.to_f64(std.i32.to_i64(step.pos.x)) + 0.5
+        let wy = std.i64.to_f64(std.i32.to_i64(step.pos.y))
+        let wz = std.i64.to_f64(std.i32.to_i64(step.pos.z)) + 0.5
+        let dx = wx - mutating.x
+        let dz = wz - mutating.z
+        let dy = mutating.y - wy
+        if dx * dx + dz * dz <= WAYPOINT_HORIZONTAL * WAYPOINT_HORIZONTAL && dy >= -0.6 && dy <= 0.6 {
+            st.step_idx = st.step_idx + 1u64
+            st.best_dist = -1.0
+            st.stale_ticks = 0u64
+        } else {
+            advancing = false
+        }
+    }
+
+    // Aim at the target point once the path is spent, otherwise at the next
+    // waypoint cell centre.
+    let aim_x = if st.step_idx < st.steps.len() {
+        std.i64.to_f64(std.i32.to_i64(st.steps[st.step_idx].pos.x)) + 0.5
+    } else {
+        st.target_x
+    }
+    let aim_z = if st.step_idx < st.steps.len() {
+        std.i64.to_f64(std.i32.to_i64(st.steps[st.step_idx].pos.z)) + 0.5
+    } else {
+        st.target_z
+    }
+    let adx = aim_x - mutating.x
+    let adz = aim_z - mutating.z
+    let horizontal = std.f64.sqrt(adx * adx + adz * adz)
+    let arrived_before = walk_at_target(mutating, st) && st.step_idx >= st.steps.len()
+    let mutating_input = physics.MoveInput.none()
+    let following = st.step_idx < st.steps.len() || st.steps.len() > 0u64
+    if arrived_before {
+        st.end = WalkEnd.Arrived
+    } else if !st.has_search {
+        if st.step_idx < st.steps.len() || horizontal > ARRIVE_HORIZONTAL {
+            let jump = if st.step_idx < st.steps.len() {
+                let kind = st.steps[st.step_idx].kind
+                (kind == path.MoveKind.StepUp || kind == path.MoveKind.Jump || kind == path.MoveKind.Pillar) && mutating.on_ground
+            } else {
+                false
+            }
+            mutating.yaw = std.f64.atan2(0.0 - adx, adz) * RAD_TO_DEG
+            mutating_input.forward = 1.0
+            mutating_input.jump = jump
+        }
+        // Stuck detection while following a path.
+        if following {
+            if st.best_dist < 0.0 || horizontal < st.best_dist - 0.02 {
+                st.best_dist = horizontal
+                st.stale_ticks = 0u64
+            } else {
+                st.stale_ticks = st.stale_ticks + 1u64
+                if st.stale_ticks > STUCK_TICKS {
+                    walk_reset_path(mut st)
+                }
+            }
+        }
+    }
+    st.entity = mutating
+    provide { physics.Terrain = SessionTerrain(world, cls) } {
+        let _ = physics.tick_entity(mut st.entity, mutating_input)
+    }
+    if !arrived_before && st.step_idx >= st.steps.len() && walk_at_target(st.entity, st) {
+        st.end = WalkEnd.Arrived
+    }
+    let flags = if st.entity.on_ground { 1u8 } else { 0u8 }
+    mc_proto.PlayReply.Send(mc_proto.encode_play_position(st.entity.x, st.entity.y, st.entity.z, flags))
+}
+
+/// Points the walker at another block, dropping the route it was on.
+fn walk_retarget(mut st: WalkState, goal: interact.BlockPos) {
+    st.target_x = std.i32.to_f64(goal.x) + 0.5
+    st.target_y = std.i32.to_f64(goal.y)
+    st.target_z = std.i32.to_f64(goal.z) + 0.5
+    st.waiting = 0u64
+    st.end = WalkEnd.Running
+    walk_reset_path(mut st)
+}
+
+/// One tick of standing where the body is: gravity still applies.
+fn walk_rest(mut st: WalkState, world: WorldSession, cls: BlockClass) -> Vec<u8> {
+    if body_loaded(world, st) {
+        provide { physics.Terrain = SessionTerrain(world, cls) } {
+            let _ = physics.tick_entity(mut st.entity, physics.MoveInput.none())
+        }
+    }
+    let flags = if st.entity.on_ground { 1u8 } else { 0u8 }
+    mc_proto.encode_play_position(st.entity.x, st.entity.y, st.entity.z, flags)
+}
+
+/// Makes the session agree with the walker about where the player is, so the
+/// next server position is compared with that and not with the last pull.
+fn walk_track(mut st: WalkState, mut world: WorldSession) {
+    st.sx = st.entity.x
+    st.sy = st.entity.y
+    st.sz = st.entity.z
+    WorldSession.track_self(mut world, st.sx, st.sy, st.sz)
+}
+
+fn finish_walk(move world: WorldSession, report: mc_proto.SessionReport, end: WalkEnd, ex: f64, ey: f64, ez: f64) -> SessionOutcome fails { ConnectFailure } {
+    if !reached_play(report) {
+        fail ConnectFailure.NoSession
+    }
+    match end {
+        WalkEnd.Arrived => {
+            let out = summarize(move world, report)
+            out.has_position = true
+            out.final_x = ex
+            out.final_y = ey
+            out.final_z = ez
+            out
+        },
+        WalkEnd.Unreachable => fail ConnectFailure.TargetUnreachable,
+        WalkEnd.Unloaded => fail ConnectFailure.TargetUnloaded,
+        WalkEnd.Running => fail ConnectFailure.WalkTimeout,
+    }
+}
+
+/// Drives a walk over an already connected link: receives play events into
+/// `world`, ticks physics at `tick_ns` and steers toward the configured target.
+pub fn run_walk_on_link(
+    link: mc_proto.WireLink, host: str, port: u16, user: str,
+    heartbeat_ns: u64, deadline: Option<u64>, max_frames: Option<u64>,
+    tick_ns: u64, cfg: WalkConfig
+) -> SessionOutcome needs { mc_proto.Wire, std.tasks.Tasks, std.sys.Clock } fails { ConnectFailure } {
+    let world = WorldSession.new()
+    let st = walk_state_new(cfg)
+    let cls = BlockClass.new()
+    let answer: Result<mc_proto.SessionReport, ConnectFailure> = try {
+        let report = mc_proto.run_session_loop(
+            link, host, port, user, heartbeat_ns, deadline, max_frames, tick_ns,
+            { |input| walk_input(mut world, mut st, cls, input) }
+        )?
+        Result.Ok { value: report }
+    } catch {
+        e => Result.Err { error: from_session_error(e) }
+    }
+    match answer {
+        Result.Ok { value: report } => finish_walk(move world, report, st.end, st.entity.x, st.entity.y, st.entity.z)?,
+        Result.Err { error } => fail error,
+    }
+}
+
+/// Opens an offline-mode connection and walks to the target point, reporting
+/// the final server position and how many times the server pulled the player.
+pub fn connect_walk_offline(
+    host: str, port: u16, user: str, duration_ms: u64,
+    tx: f64, ty: f64, tz: f64
+) -> SessionOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ConnectFailure } {
+    provide { mc_proto.Wire = mc_proto.Wire.Tcp } {
+        let world = WorldSession.new()
+        let st = walk_state_new(WalkConfig.new(tx, ty, tz))
+        let cls = BlockClass.new()
+        let answer: Result<mc_proto.SessionReport, ConnectFailure> = try {
+            let deadline = session_deadline(duration_ms, std.sys.Clock.now())
+            let report = mc_proto.run_offline_loop(
+                host, port, user, HEARTBEAT_NS, deadline, Option.None, WALK_TICK_NS,
+                { |input| walk_input(mut world, mut st, cls, input) }
+            )?
+            Result.Ok { value: report }
+        } catch {
+            e => Result.Err { error: from_session_error(e) }
+        }
+        match answer {
+            Result.Ok { value: report } => finish_walk(move world, report, st.end, st.entity.x, st.entity.y, st.entity.z)?,
+            Result.Err { error } => fail error,
+        }
+    }
+}
+

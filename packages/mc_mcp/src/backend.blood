@@ -36,6 +36,7 @@ pub struct SpawnSpec {
     pub port: u16
     pub username: str
     pub auth: AuthMode
+    pub shm: Option<str>
 }
 
 /// A block position in world coordinates.
@@ -100,7 +101,10 @@ pub enum Priority {
 /// in tests) supplies the layer behind it. A server with nothing wired keeps
 /// the default layer BotBackend.Unwired, whose every call fails with
 /// not_implemented instead of reporting a made-up success.
-pub service BotBackend default BotBackend.Unwired {
+///
+/// Tool calls run on several threads at once, so a layer has to be safe to
+/// share. `item` names what the bot should hold first; empty keeps what it holds.
+pub shareable service BotBackend default BotBackend.Unwired {
     fn bot_count() -> u64 fails { BackendFailure }
     fn spawn(spec: SpawnSpec) -> u64 fails { BackendFailure }
     fn disconnect(bot: u64, reason: str) -> std.json.Value fails { BackendFailure }
@@ -111,20 +115,23 @@ pub service BotBackend default BotBackend.Unwired {
     fn render_view(bot: u64, yaw: f64, pitch: f64, width: u64, height: u64) -> std.json.Value fails { BackendFailure }
     fn move_to(bot: u64, x: f64, y: f64, z: f64, sprint: bool) -> std.json.Value fails { BackendFailure }
     fn look_at(bot: u64, x: f64, y: f64, z: f64) -> std.json.Value fails { BackendFailure }
-    fn dig(bot: u64, at: BlockPos, face: Face) -> std.json.Value fails { BackendFailure }
-    fn place(bot: u64, at: BlockPos, face: Face, hand: Hand) -> std.json.Value fails { BackendFailure }
-    fn interact(bot: u64, at: BlockPos, target: InteractTarget, entity: u64, hand: Hand) -> std.json.Value fails { BackendFailure }
+    fn dig(bot: u64, at: BlockPos, face: Face, item: str) -> std.json.Value fails { BackendFailure }
+    fn place(bot: u64, at: BlockPos, face: Face, hand: Hand, item: str) -> std.json.Value fails { BackendFailure }
+    fn interact(bot: u64, at: BlockPos, target: InteractTarget, entity: u64, hand: Hand, item: str) -> std.json.Value fails { BackendFailure }
     fn craft(bot: u64, item: str, count: u64, table: bool) -> std.json.Value fails { BackendFailure }
     fn inventory(bot: u64) -> std.json.Value fails { BackendFailure }
     fn trade(bot: u64, entity: u64, index: u64, count: u64) -> std.json.Value fails { BackendFailure }
-    fn attack(bot: u64, entity: u64, critical: bool) -> std.json.Value fails { BackendFailure }
-    fn use_item(bot: u64, hand: Hand, action: UseAction) -> std.json.Value fails { BackendFailure }
+    fn attack(bot: u64, entity: u64, critical: bool, item: str) -> std.json.Value fails { BackendFailure }
+    fn use_item(bot: u64, hand: Hand, action: UseAction, item: str) -> std.json.Value fails { BackendFailure }
     fn chat(bot: u64, message: str) -> std.json.Value fails { BackendFailure }
     fn raw_packet(bot: u64, packet: str, payload: std.json.Value) -> std.json.Value fails { BackendFailure }
     fn start_trace(bot: u64, label: str, duration_ticks: u64) -> std.json.Value fails { BackendFailure }
     fn set_policy_mode(bot: u64, mode: PolicyMode) -> std.json.Value fails { BackendFailure }
     fn set_goal(bot: u64, goal: str, priority: Priority) -> std.json.Value fails { BackendFailure }
     fn wait_event(bot: u64, event: str, timeout_ms: u64) -> std.json.Value fails { BackendFailure }
+    /// Ends every bot: the client is gone, or the server is ending. Calls still
+    /// waiting on one of them must come back. It may be called again.
+    fn release_all()
 }
 
 /// The failure a layer reports while no Minecraft backend is wired.
@@ -168,13 +175,13 @@ pub layer BotBackend.Unwired: BotBackend {
     fn look_at(_bot: u64, _x: f64, _y: f64, _z: f64) -> std.json.Value fails { BackendFailure } {
         fail unwired("bot_look_at")
     }
-    fn dig(_bot: u64, _at: BlockPos, _face: Face) -> std.json.Value fails { BackendFailure } {
+    fn dig(_bot: u64, _at: BlockPos, _face: Face, _item: str) -> std.json.Value fails { BackendFailure } {
         fail unwired("bot_dig")
     }
-    fn place(_bot: u64, _at: BlockPos, _face: Face, _hand: Hand) -> std.json.Value fails { BackendFailure } {
+    fn place(_bot: u64, _at: BlockPos, _face: Face, _hand: Hand, _item: str) -> std.json.Value fails { BackendFailure } {
         fail unwired("bot_place")
     }
-    fn interact(_bot: u64, _at: BlockPos, _target: InteractTarget, _entity: u64, _hand: Hand) -> std.json.Value fails { BackendFailure } {
+    fn interact(_bot: u64, _at: BlockPos, _target: InteractTarget, _entity: u64, _hand: Hand, _item: str) -> std.json.Value fails { BackendFailure } {
         fail unwired("bot_interact")
     }
     fn craft(_bot: u64, _item: str, _count: u64, _table: bool) -> std.json.Value fails { BackendFailure } {
@@ -186,10 +193,10 @@ pub layer BotBackend.Unwired: BotBackend {
     fn trade(_bot: u64, _entity: u64, _index: u64, _count: u64) -> std.json.Value fails { BackendFailure } {
         fail unwired("bot_trade")
     }
-    fn attack(_bot: u64, _entity: u64, _critical: bool) -> std.json.Value fails { BackendFailure } {
+    fn attack(_bot: u64, _entity: u64, _critical: bool, _item: str) -> std.json.Value fails { BackendFailure } {
         fail unwired("bot_attack")
     }
-    fn use_item(_bot: u64, _hand: Hand, _action: UseAction) -> std.json.Value fails { BackendFailure } {
+    fn use_item(_bot: u64, _hand: Hand, _action: UseAction, _item: str) -> std.json.Value fails { BackendFailure } {
         fail unwired("bot_use_item")
     }
     fn chat(_bot: u64, _message: str) -> std.json.Value fails { BackendFailure } {
@@ -210,4 +217,5 @@ pub layer BotBackend.Unwired: BotBackend {
     fn wait_event(_bot: u64, _event: str, _timeout_ms: u64) -> std.json.Value fails { BackendFailure } {
         fail unwired("bot_wait_event")
     }
+    fn release_all() {}
 }

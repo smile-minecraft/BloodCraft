@@ -1,0 +1,107 @@
+namespace mc_core
+
+// Which click comes next when a recipe is laid out by hand. The answer is a
+// function of the window the server last described, so an interrupted or refused
+// click needs no undo: the next call starts from what is really there.
+
+/// What to do next to end up with `goal` of a recipe's product.
+@derive(Copy, Eq)
+pub enum CraftMove {
+    Click(SlotClick)
+    /// The grid is laid out; the server has not shown the result yet.
+    AwaitResult
+    Done
+    /// The player holds too little of this item.
+    Missing(u32)
+    /// The stack on the cursor fits nowhere.
+    NoRoom
+}
+
+/// Where a stack from the cursor goes in the player section: onto the same item
+/// first, then an empty hotbar slot, then any empty slot. The hotbar comes
+/// first because an item has to be there before it can be placed.
+pub fn put_down_slot(w: inventory.Window, item: inventory.Item) -> Option<inventory.WindowSlot> {
+    let first = inventory.player_base(w.kind)
+    let hotbar = inventory.hotbar_base(w.kind)
+    let end = first + inventory.PLAYER_SLOTS
+    for i in first..end {
+        let held = w.slots[i]
+        if !inventory.is_empty(held) && inventory.room(held, item) >= item.count {
+            return inventory.window_slot(i)
+        }
+    }
+    for i in hotbar..end {
+        if inventory.is_empty(w.slots[i]) {
+            return inventory.window_slot(i)
+        }
+    }
+    for i in first..hotbar {
+        if inventory.is_empty(w.slots[i]) {
+            return inventory.window_slot(i)
+        }
+    }
+    Option.None
+}
+
+/// The first player slot holding an item, or None.
+pub fn player_slot_of(w: inventory.Window, id: u32) -> Option<inventory.WindowSlot> {
+    let first = inventory.player_base(w.kind)
+    for i in first..first + inventory.PLAYER_SLOTS {
+        let held = w.slots[i]
+        if !inventory.is_empty(held) && held.id == id {
+            return inventory.window_slot(i)
+        }
+    }
+    Option.None
+}
+
+fn left(slot: inventory.WindowSlot) -> CraftMove {
+    CraftMove.Click(SlotClick { slot: slot, how: inventory.Click.Left })
+}
+
+fn put_down(w: inventory.Window) -> CraftMove {
+    if put_down_slot(w, w.cursor) is .Some(slot) { left(slot) } else { CraftMove.NoRoom }
+}
+
+/// The next click towards holding `goal` of the recipe's product.
+pub fn craft_move(w: inventory.Window, recipe: GridRecipe, goal: u32) -> CraftMove {
+    let grid = inventory.grid_width(w.kind)
+    let first = inventory.player_base(w.kind)
+    let product = recipe.product
+    let on_cursor = if w.cursor.id == product.id { w.cursor.count } else { 0u32 }
+    let have = inventory.count_item(w, first, first + inventory.PLAYER_SLOTS, product.id) + on_cursor
+    // How many more times the recipe has to run, and so how many of its item
+    // each cell must hold. Taking a result lowers both by one.
+    let batches = if have >= goal { 0u32 } else { (goal - have + product.count - 1u32) / product.count }
+    for i in 0u64..grid * grid {
+        let cell = inventory.WindowSlot(i + 1u64)
+        let held = w.slots[i + 1u64]
+        let wanted = if batches == 0u32 { 0u32 } else { recipe.cell(grid, i) }
+        if !inventory.is_empty(held) && (held.id != wanted || held.count > batches) {
+            // Something that does not belong in the cell comes out first.
+            return if inventory.is_empty(w.cursor) { left(cell) } else { put_down(w) }
+        }
+        if wanted != 0u32 && held.count < batches {
+            if w.cursor.id == wanted {
+                return CraftMove.Click(SlotClick { slot: cell, how: inventory.Click.Right })
+            }
+            if !inventory.is_empty(w.cursor) {
+                return put_down(w)
+            }
+            return if player_slot_of(w, wanted) is .Some(slot) { left(slot) } else { CraftMove.Missing(wanted) }
+        }
+    }
+    if batches == 0u32 {
+        return if inventory.is_empty(w.cursor) { CraftMove.Done } else { put_down(w) }
+    }
+    if !inventory.is_empty(w.cursor) && w.cursor.id != product.id {
+        return put_down(w)
+    }
+    if w.slots[0u64] != product {
+        return CraftMove.AwaitResult
+    }
+    if on_cursor + product.count > inventory.MAX_STACK {
+        return put_down(w)
+    }
+    left(inventory.WindowSlot(0u64))
+}

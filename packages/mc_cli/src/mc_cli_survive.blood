@@ -1,0 +1,278 @@
+namespace mc_cli
+
+// `bloodcraft survive`: the whole survival chain on one connection.
+
+/// The default `--duration-s`: a run that finds a tree nearby takes about a
+/// minute, and a slow one is still bounded.
+pub const SURVIVE_DEFAULT_DURATION_S: u64 = 300u64
+/// The longest a run may be asked to take: an hour.
+pub const SURVIVE_MAX_DURATION_S: u64 = 3600u64
+
+/// Flags of `bloodcraft survive`.
+@derive(cli.Command)
+pub struct SurviveArgs {
+    pub host: str,
+    pub port: std.Option<u16>,
+    pub user: std.Option<str>,
+    pub duration_s: std.Option<u64>,
+    /// Lists every per-tick measurement in the JSON, not only the summary.
+    pub samples: bool,
+    /// Writes everything a replay of this run needs to this path.
+    pub record: std.Option<str>,
+    pub json: bool,
+}
+
+/// The spread of one measurement. All zero when nothing was measured.
+@derive(std.Json, Copy)
+pub struct Spread {
+    pub samples: u64,
+    pub mean: f64,
+    pub p50: u64,
+    pub p99: u64,
+    pub max: u64,
+}
+
+/// One step in the JSON answer.
+@derive(std.Json)
+pub struct SurviveStep {
+    pub name: str,
+    pub ok: bool,
+    pub ticks: u32,
+    pub ms: u64,
+    pub retries: u32,
+    pub detail: str,
+    pub reason: str,
+    pub cycles: u64,
+}
+
+/// Structured answer of `bloodcraft survive --json`.
+@derive(std.Json)
+pub struct SurviveAnswer {
+    pub ok: bool,
+    pub command: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub message: str,
+    pub host: str,
+    pub port: u16,
+    pub user: str,
+    pub failed_step: str,
+    pub reason: str,
+    pub steps: std.Vec<SurviveStep>,
+    pub dimension: str,
+    pub loaded_chunks: u64,
+    pub mobs: u64,
+    pub particles: u64,
+    pub ticks: u32,
+    pub elapsed_ms: u64,
+    pub frames_sent: u64,
+    pub frames_received: u64,
+    pub pulls: u64,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    /// Process CPU cycles per tick.
+    pub tick_cycles: Spread,
+    /// Wall-clock nanoseconds per clustering pass.
+    pub cluster_ns: Spread,
+    /// Both measurements in full, in tick order, with `--samples`.
+    pub tick_cycle_samples: std.Vec<u64>,
+    pub cluster_ns_samples: std.Vec<u64>,
+}
+
+/// The mean, the median, the 99th percentile and the maximum of some samples.
+/// Percentiles are nearest-rank, so each one is a value that was measured.
+fn spread(values: std.Vec<u64>) -> Spread {
+    let n = values.len()
+    if n == 0u64 {
+        return Spread { samples: 0u64, mean: 0.0, p50: 0u64, p99: 0u64, max: 0u64 }
+    }
+    let sorted = values.clone()
+    sorted.sort()
+    let total = 0u64
+    for value in values {
+        total = total + value
+    }
+    Spread {
+        samples: n,
+        mean: total.to_f64() / n.to_f64(),
+        p50: sorted[(n * 50u64 + 99u64) / 100u64 - 1u64],
+        p99: sorted[(n * 99u64 + 99u64) / 100u64 - 1u64],
+        max: sorted[n - 1u64],
+    }
+}
+
+/// `bloodcraft survive --host H [--port P] [--user U] [--duration-s N] [--samples]
+/// [--json]`
+///
+/// Walks to a tree, fells it, crafts a table, a tool and a chest, stores an
+/// item and takes it back, and hits an animal. Every step is judged by what the
+/// server sent. Exits 1 at the first step that fails, or when `--duration-s`
+/// runs out.
+pub fn run_survive(args: std.Vec<str>) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+    let json = wants_flag(args, "--json")
+    let outcome = try {
+        let parsed: SurviveArgs = cli.parse(args)?
+        survive_outcome(move parsed, json)
+    } catch {
+        cli.Usage { message } => { refuse("survive", message, json) }
+    }
+    outcome
+}
+
+fn survive_outcome(move parsed: SurviveArgs, json: bool) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+    if parsed.host == "" {
+        return refuse("survive", "survive: --host must not be empty", json)
+    }
+    let port = parsed.port.unwrap_or(DEFAULT_PORT)
+    if port == 0u16 {
+        return refuse("survive", "survive: --port must be between 1 and 65535", json)
+    }
+    let user = parsed.user.unwrap_or("bloodcraft")
+    if user == "" {
+        return refuse("survive", "survive: --user must not be empty", json)
+    }
+    let duration_s = parsed.duration_s.unwrap_or(SURVIVE_DEFAULT_DURATION_S)
+    if duration_s == 0u64 || duration_s > SURVIVE_MAX_DURATION_S {
+        return refuse("survive", "survive: --duration-s must be between 1 and $SURVIVE_MAX_DURATION_S", json)
+    }
+    match parsed.record {
+        Option.Some(path) => survive_recording(parsed.host.clone(), port, user.clone(), duration_s, path, json),
+        Option.None => survive_plain(parsed.host.clone(), port, user.clone(), duration_s, parsed.samples, json),
+    }
+}
+
+/// Runs the chain and writes the recording beside its report.
+///
+/// A refused write fails the command: a recording that was asked for and did not
+/// appear is a run whose evidence nobody can check, and saying "ok" about it
+/// would be worse than saying nothing.
+fn survive_recording(host: str, port: u16, user: str, duration_s: u64, path: str, json: bool) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+    let limit_ms = duration_s * 1000u64
+    let run: Result<mc_core.RecordedRun, mc_core.ConnectFailure> = try {
+        Result.Ok { value: mc_core.connect_survival_recording(host.clone(), port, user.clone(), limit_ms)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    let recorded = match move run {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let reason = mc_core.ConnectFailure.label(error)
+            return refuse_run(reason, json)
+        },
+    }
+    let wrote = mc_core.write_recording(recorded, path)
+    match wrote {
+        Result.Ok { value } => survive_answer(move recorded.report, host, port, user, false, json),
+        Result.Err { error } => {
+            let why = mc_core.record_problem(error, path)
+            Outcome {
+                code: EXIT_FAILED,
+                text: if json { "${std.json.encode(TraceRefusal { ok: false, command: "survive", message: why.clone() })}\n" } else { "survive: ${why}\n" },
+            }
+        }
+    }
+}
+
+/// Why a recording could not be written, as the JSON answer names it.
+@derive(std.Json)
+struct TraceRefusal {
+    ok: bool,
+    command: str,
+    message: str,
+}
+
+fn survive_plain(host: str, port: u16, user: str, duration_s: u64, samples: bool, json: bool) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let run: Result<mc_core.SurvivalReport, mc_core.ConnectFailure> = try {
+        Result.Ok { value: mc_core.connect_survival_offline(host.clone(), port, user.clone(), duration_s * 1000u64)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match move run {
+        Result.Ok { value: report } => survive_answer(move report, host, port, user, samples, json),
+        Result.Err { error } => {
+            let reason = mc_core.ConnectFailure.label(error)
+            refuse_run(reason, json)
+        },
+    }
+}
+
+/// The one failure with no report behind it: the build's own tables lack a name
+/// the chain needs.
+fn refuse_run(reason: str, json: bool) -> Outcome {
+    let answer = Refusal {
+        ok: false,
+        command: "survive",
+        status: STATUS_FAILED,
+        exit_code: EXIT_FAILED,
+        message: reason.clone(),
+    }
+    let text = if json { std.json.encode(answer) } else { "survive: failed reason=$reason" }
+    Outcome { code: EXIT_FAILED, text: "$text\n" }
+}
+
+/// Turns a report into the command's answer. Pure, so the exit code and the
+/// text of a failed run are tested without a server.
+fn survive_answer(move report: mc_core.SurvivalReport, host: str, port: u16, user: str, samples: bool, json: bool) -> Outcome {
+    let code = if report.ok { EXIT_OK } else { EXIT_FAILED }
+    let status = if report.ok { STATUS_OK } else { STATUS_FAILED }
+    let message = if report.ok { "" } else { "${report.failed_step} failed: ${report.reason}" }
+    let cycles = spread(report.tick_cycles)
+    let cluster = spread(report.cluster_ns)
+    if !json {
+        let text = ""
+        for step in report.steps {
+            let outcome = if step.ok { "ok" } else { "failed" }
+            let said = if step.ok { step.detail.clone() } else { step.reason.clone() }
+            text.push("${step.name}: $outcome ${step.ms}ms ticks=${step.ticks} retries=${step.retries} $said\n")
+        }
+        let tail = if report.ok { "" } else { " $message" }
+        text.push("survive: $status host=$host port=$port user=$user ticks=${report.ticks} elapsed_ms=${report.elapsed_ms} pulls=${report.pulls} cycles_per_tick=${cycles.mean} cluster_ns=${cluster.mean}$tail\n")
+        return Outcome { code: code, text: text }
+    }
+    let steps = [SurviveStep {
+        name: step.name.clone(),
+        ok: step.ok,
+        ticks: step.ticks,
+        ms: step.ms,
+        retries: step.retries,
+        detail: step.detail.clone(),
+        reason: step.reason.clone(),
+        cycles: step.cycles,
+    } for step in report.steps]
+    let answer = SurviveAnswer {
+        ok: report.ok,
+        command: "survive",
+        status: status,
+        exit_code: code,
+        message: message,
+        host: host.clone(),
+        port: port,
+        user: user.clone(),
+        failed_step: report.failed_step.clone(),
+        reason: report.reason.clone(),
+        steps: steps,
+        dimension: report.dimension.clone(),
+        loaded_chunks: report.loaded_chunks,
+        mobs: report.mobs,
+        particles: report.particles,
+        ticks: report.ticks,
+        elapsed_ms: report.elapsed_ms,
+        frames_sent: report.frames_sent,
+        frames_received: report.frames_received,
+        pulls: report.pulls,
+        x: report.x,
+        y: report.y,
+        z: report.z,
+        tick_cycles: cycles,
+        cluster_ns: cluster,
+        tick_cycle_samples: if samples { report.tick_cycles.clone() } else { Vec.new<u64>() },
+        cluster_ns_samples: if samples { report.cluster_ns.clone() } else { Vec.new<u64>() },
+    }
+    let text = std.json.encode(answer)
+    Outcome { code: code, text: "$text\n" }
+}
