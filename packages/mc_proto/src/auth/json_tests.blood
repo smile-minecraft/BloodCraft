@@ -1,0 +1,371 @@
+namespace mc_proto
+
+// The reader's inputs come from the network, so most of these are documents it has
+// to refuse, each checked for the reason it was refused.
+
+/// Why a document is refused, or `None` when it is accepted.
+fn refusal(body: [u8]) -> Option<JsonBad> {
+    let out: Option<JsonBad> = Option.None
+    try {
+        let _doc = json_read(body)?
+    } catch {
+        bad => out = Option.Some(bad),
+    }
+    out
+}
+
+/// Decodes the member `k` of a document into a `Secret` and returns its bytes.
+fn decoded(body: [u8]) -> Vec<u8> fails { JsonBad } {
+    if refusal(body).is_some() {
+        return b"refused"
+    }
+    let doc = json_read(body)?
+    match JsonDoc.text_field(doc, body, JSON_ROOT, "k") {
+        Option.Some(node) => {
+            let secret = JsonDoc.secret(doc, body, node)
+            let whole = !Secret.is_spoiled(secret)
+            let out = Secret.with_bytes(secret, { bytes => bytes.to_vec() })
+            forget(move secret)
+            assert whole
+            // The two decoders have to agree.
+            assert std.bytes.cmp(JsonDoc.public_text(doc, body, node), out) == std.Ordering.Equal
+            out
+        },
+        Option.None => b"missing",
+    }
+}
+
+fn is_text(bytes: Vec<u8>, text: str) -> bool {
+    std.bytes.cmp(bytes, text) == std.Ordering.Equal
+}
+
+fn repeated(piece: str, count: u64) -> str {
+    let out = ""
+    let at = 0u64
+    while at < count {
+        out.push(piece)
+        at = at + 1u64
+    }
+    out
+}
+
+test "json: every kind of value is accepted, with whitespace anywhere it may go" {
+    let documents = [
+        "{}",
+        "[]",
+        " \t\r\n{ \"a\" : [ 1 , -0 , 0.5 , 1e9 , 1E+2 , -12.50e-3 ] , \"b\" : { } } \n",
+        "{\"a\":true,\"b\":false,\"c\":null,\"d\":\"\"}",
+        "\"text\"",
+        "0",
+    ]
+    for document in documents {
+        assert refusal(document).is_none()
+    }
+}
+
+test "json: syntax errors are refused" {
+    let documents = [
+        "{} {}",
+        "{}x",
+        "{a:1}",
+        "{'a':1}",
+        "{\"a\":1,}",
+        "{,}",
+        "{\"a\" 1}",
+        "{\"a\"::1}",
+        "{\"a\":1 \"b\":2}",
+        "{1:2}",
+        "[1,]",
+        "[,1]",
+        "[1 2]",
+        "[1}",
+        "{\"a\":1]",
+        "01",
+        "-01",
+        "+1",
+        ".5",
+        "1.e3",
+        "-x",
+        "0x10",
+        "1ex",
+        "True",
+        "nul1",
+        "NaN",
+        "/* c */ {}",
+        "{\"a\":\"line\nbreak\"}",
+        "{\"a\":\"tab\there\"}",
+        "{\"a\":\"\\x41\"}",
+        "{\"a\":\"\\U0041\"}",
+        "{\"a\":\"\\u00g0\"}",
+        "{\"a\":\"\\u 041\"}",
+        "}",
+        ":",
+    ]
+    for document in documents {
+        let why = refusal(document)
+        if why != Option.Some(JsonBad.Unexpected) {
+            std.dbg(document.clone(), 0u64)
+        }
+        assert why == Option.Some(JsonBad.Unexpected)
+    }
+}
+
+test "json: a document cut anywhere is refused as truncated" {
+    // Every proper prefix of a document that uses each construct once, including
+    // cuts inside an escape, inside a surrogate pair and between its halves.
+    let whole = "{\"token\":\"a\\n\\u00e9\\ud83d\\ude00z\",\"l\":[1.5e3,true,false,null],\"o\":{\"n\":-1}}"
+    assert refusal(whole).is_none()
+    let cut = 0u64
+    while cut < whole.len() {
+        let bytes = std.bytes.of_str(whole)
+        let why = refusal(bytes.view_of()[0u64..cut])
+        if why != Option.Some(JsonBad.Truncated) {
+            std.dbg(cut, 0u64)
+        }
+        assert why == Option.Some(JsonBad.Truncated)
+        cut = cut + 1u64
+    }
+}
+
+test "json: escapes decode to the text they stand for" {
+    assert is_text(decoded("{\"k\":\"plain\"}")?, "plain")
+    assert is_text(decoded("{\"k\":\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"}")?, "\"\\/\u{8}\u{c}\n\r\t")
+    assert is_text(decoded("{\"k\":\"\\u0041\\u00e9\\u4E2d\\ud83d\\uDE00!\"}")?, "A\u{e9}\u{4e2d}\u{1f600}!")
+    // The edges of each UTF-8 length, and of the surrogate range.
+    assert is_text(decoded("{\"k\":\"\\u007f\\u0080\\u07ff\\u0800\\ud7ff\\ue000\\uffff\"}")?, "\u{7f}\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}")
+    assert is_text(decoded("{\"k\":\"\\ud800\\udc00\\udbff\\udfff\"}")?, "\u{10000}\u{10ffff}")
+    // Raw multi-byte text passes through unchanged.
+    assert is_text(decoded("{\"k\":\"\u{e9}\u{4e2d}\u{1f600}\"}")?, "\u{e9}\u{4e2d}\u{1f600}")
+    // An escaped NUL is a byte like any other: it neither ends nor hides text.
+    let with_nul = decoded("{\"k\":\"a\\u0000b\"}")?
+    assert with_nul.len() == 3u64
+    assert with_nul[1u64] == 0u8
+}
+
+test "json: half a surrogate pair is refused, whatever follows it" {
+    let documents = [
+        "{\"k\":\"\\ud83d\"}",
+        "{\"k\":\"\\ude00\"}",
+        "{\"k\":\"\\ud83dx\"}",
+        "{\"k\":\"\\ud83d\\n\"}",
+        "{\"k\":\"\\ud83d\\u0041\"}",
+        "{\"k\":\"\\ud83d\\ud83d\"}",
+        "{\"k\":\"\\ude00\\ud83d\"}",
+    ]
+    for document in documents {
+        assert refusal(document) == Option.Some(JsonBad.LoneSurrogate)
+    }
+}
+
+test "json: bytes that are not UTF-8 are refused" {
+    assert refusal([0x22u8, 0xffu8, 0x22u8]) == Option.Some(JsonBad.NotUtf8)
+    // An overlong encoding of a quote, which must not end the string.
+    assert refusal([0x22u8, 0xc0u8, 0xa2u8, 0x22u8]) == Option.Some(JsonBad.NotUtf8)
+    // A surrogate encoded directly.
+    assert refusal([0x22u8, 0xedu8, 0xa0u8, 0x80u8, 0x22u8]) == Option.Some(JsonBad.NotUtf8)
+    // A byte-order mark is valid UTF-8 and still not JSON.
+    assert refusal([0xefu8, 0xbbu8, 0xbfu8, 0x7bu8, 0x7du8]) == Option.Some(JsonBad.Unexpected)
+}
+
+test "json: no single changed byte can make the reader or a decoder trap" {
+    // A trap here would be a remote crash. Most of these documents are refused; the
+    // ones that are not still have to decode, which is where an escape the reader
+    // let through by mistake would run off the end.
+    let whole = std.bytes.of_str("{\"k\":\"a\\n\\u00e9\\ud83d\\ude00z\",\"l\":[1.5e3,true,null],\"o\":{\"n\":-1}}")
+    let accepted = 0u64
+    let at = 0u64
+    while at < whole.len() {
+        for byte in b"\x00\x20\x22\x2c\x2d\x30\x5c\x5d\x64\x75\x7b\x7d\x80\xc3\xf0\xff" {
+            let changed = whole.clone()
+            changed[at] = byte
+            if refusal(changed).is_none() {
+                accepted = accepted + 1u64
+                assert decoded(changed)?.len() > 0u64
+            }
+        }
+        at = at + 1u64
+    }
+    // Some changes are harmless, so the decoders above did run.
+    assert accepted > 0u64
+}
+
+test "json: a duplicate key is refused, however it is spelled or nested" {
+    let documents = [
+        "{\"access_token\":\"a\",\"access_token\":\"b\"}",
+        "{\"access_token\":\"a\",\"x\":{\"y\":[1,2]},\"access_token\":\"a\"}",
+        "{\"access_token\":\"a\",\"access\\u005ftoken\":\"b\"}",
+        "{\"outer\":{\"k\":1,\"k\":2}}",
+        "[{\"\":1,\"\":2}]",
+        "{\"\u{1f600}\":1,\"\\ud83d\\ude00\":2}",
+    ]
+    for document in documents {
+        assert refusal(document) == Option.Some(JsonBad.DuplicateKey)
+    }
+    // The same key in different objects, a prefix, and a different case are fine.
+    assert refusal("{\"k\":{\"k\":1},\"K\":{\"k\":1},\"kk\":1}").is_none()
+}
+
+test "json: the limits on size, depth and count hold exactly" {
+    let deepest = repeated("[", JSON_DEPTH_LIMIT)
+    deepest.push(repeated("]", JSON_DEPTH_LIMIT))
+    assert refusal(deepest).is_none()
+    // Far past the limit: this must be a refusal, not an exhausted stack.
+    assert refusal(repeated("[", JSON_DEPTH_LIMIT + 1u64)) == Option.Some(JsonBad.TooDeep)
+    assert refusal(repeated("{\"a\":", 10000u64)) == Option.Some(JsonBad.TooDeep)
+
+    let padded = "{}"
+    padded.push(repeated(" ", JSON_BYTE_LIMIT - 2u64))
+    assert refusal(padded).is_none()
+    padded.push(" ")
+    assert refusal(padded) == Option.Some(JsonBad.TooLong)
+
+    // One node for the array, and one for each element.
+    let full = "[0"
+    full.push(repeated(",0", JSON_NODE_LIMIT - 2u64))
+    full.push("]")
+    assert refusal(full).is_none()
+    let over = "[0"
+    over.push(repeated(",0", JSON_NODE_LIMIT - 1u64))
+    over.push("]")
+    assert refusal(over) == Option.Some(JsonBad.TooManyValues)
+
+    assert refusal(object_with(JSON_MEMBER_LIMIT)).is_none()
+    assert refusal(object_with(JSON_MEMBER_LIMIT + 1u64)) == Option.Some(JsonBad.TooManyValues)
+}
+
+fn object_with(members: u64) -> str {
+    let out = "{"
+    let at = 0u64
+    while at < members {
+        if at > 0u64 {
+            out.push(",")
+        }
+        out.push("\"k${at}\":0")
+        at = at + 1u64
+    }
+    out.push("}")
+    out
+}
+
+test "json: a field is found by structure, never by its name appearing somewhere" {
+    let parsed = parse_minecraft_token(
+        "{\"note\":\"\\\"access_token\\\":\\\"decoy-1\\\"\",\"inner\":{\"access_token\":\"decoy-2\"},\"list\":[{\"access_token\":\"decoy-3\"}],\"access\\u005ftoken\":\"real\",\"xaccess_token\":\"decoy-4\"}",
+    )
+    match move parsed {
+        Result.Ok { value } => {
+            let MinecraftToken { access_token } = value
+            assert text_of(move access_token) == "real"
+        },
+        Result.Err { .. } => assert false,
+    }
+}
+
+test "json: a decoy without the real field is a missing field" {
+    let bodies = [
+        "{\"note\":\"access_token\"}",
+        "{\"inner\":{\"access_token\":\"decoy\"}}",
+        "{\"access_token\":\"\"}",
+        "{\"access_token\":null}",
+        "{\"access_token\":12345}",
+        "{\"access_token\":[\"decoy\"]}",
+        "[\"access_token\",\"decoy\"]",
+        "\"access_token\"",
+    ]
+    for body in bodies {
+        match parse_minecraft_token(body) {
+            Result.Ok { value } => {
+                let MinecraftToken { access_token } = value
+                forget(move access_token)
+                assert false
+            },
+            Result.Err { error } => assert error == AuthError.MinecraftTokenMissing,
+        }
+    }
+}
+
+test "json: a duplicated token field is refused instead of picking one" {
+    match parse_microsoft_token("{\"access_token\":\"first\",\"refresh_token\":\"r\",\"access_token\":\"second\"}") {
+        Result.Ok { value } => {
+            let MicrosoftToken { access_token, refresh_token, .. } = value
+            forget(move access_token)
+            if move refresh_token is .Some(token) {
+                forget(move token)
+            }
+            assert false
+        },
+        Result.Err { error } => assert error == AuthError.MalformedResponse,
+    }
+}
+
+test "json: integers are read exactly or not at all" {
+    let doc_of = "{\"zero\":0,\"max\":18446744073709551615,\"over\":18446744073709551616,\"huge\":99999999999999999999999,\"neg\":-1,\"frac\":1.0,\"exp\":1e3,\"text\":\"5\"}"
+    let doc = json_read(doc_of)?
+    assert JsonDoc.u64_field(doc, doc_of, JSON_ROOT, "zero") == Option.Some(0u64)
+    assert JsonDoc.u64_field(doc, doc_of, JSON_ROOT, "max") == Option.Some(18446744073709551615u64)
+    for name in ["over", "huge", "neg", "frac", "exp", "text", "absent"] {
+        assert JsonDoc.u64_field(doc, doc_of, JSON_ROOT, name).is_none()
+    }
+}
+
+test "json: the user hash is only read from its documented place" {
+    let bodies = [
+        "{\"Token\":\"t\"}",
+        "{\"Token\":\"t\",\"uhs\":\"h\"}",
+        "{\"Token\":\"t\",\"DisplayClaims\":{\"xui\":[]}}",
+        "{\"Token\":\"t\",\"DisplayClaims\":{\"xui\":{\"uhs\":\"h\"}}}",
+        "{\"Token\":\"t\",\"DisplayClaims\":{\"xui\":[[\"uhs\",\"h\"]]}}",
+        "{\"Token\":\"t\",\"DisplayClaims\":{\"xui\":[{},{\"uhs\":\"h\"}]}}",
+        "{\"Token\":\"t\",\"DisplayClaims\":\"xui\"}",
+    ]
+    for body in bodies {
+        match parse_xbox_user(body) {
+            Result.Ok { value } => {
+                let XboxUserToken { token, .. } = value
+                forget(move token)
+                assert false
+            },
+            Result.Err { error } => assert error == AuthError.XboxLiveRefused,
+        }
+    }
+}
+
+test "json: an XSTS refusal that is not JSON still counts as a refusal" {
+    assert xsts_refusal("<html>gateway</html>") == AuthError.XstsRefused { xerr: 0i64 }
+    assert xsts_refusal("") == AuthError.XstsRefused { xerr: 0i64 }
+    assert xsts_refusal("{\"XErr\":18446744073709551615}") == AuthError.XstsRefused { xerr: 0i64 }
+    assert xsts_refusal("{\"XErr\":2148916238}") == AuthError.XstsRefused { xerr: 2148916238i64 }
+}
+
+test "json: every documented response parses" {
+    match parse_device_code(device_code_json()) {
+        Result.Ok { value } => {
+            let DeviceCode { user_code, verification_uri, message, interval_s, expires_in_s, device_code } = value
+            assert user_code == "ABCD1234"
+            assert verification_uri == "https://microsoft.com/link"
+            assert message == "go to the link"
+            assert interval_s == 5u64
+            assert expires_in_s == 900u64
+            assert text_of(move device_code) == "device-secret-value"
+        },
+        Result.Err { .. } => assert false,
+    }
+    match parse_microsoft_token(token_json("ms\\/token")) {
+        Result.Ok { value } => {
+            let MicrosoftToken { access_token, refresh_token, expires_in_s } = value
+            assert expires_in_s == 3600u64
+            assert text_of(move access_token) == "ms/token"
+            match move refresh_token {
+                Option.Some(token) => assert text_of(move token) == "refresh-secret-value",
+                Option.None => assert false,
+            }
+        },
+        Result.Err { .. } => assert false,
+    }
+    match parse_profile("{\"id\":\"986dec87b7ec47ff89ff033fdb95c4b5\",\"name\":\"Steve\",\"skins\":[{\"id\":\"s\",\"state\":\"ACTIVE\"}],\"capes\":[],\"profileActions\":{}}") {
+        Result.Ok { value } => {
+            assert value.id == "986dec87b7ec47ff89ff033fdb95c4b5"
+            assert value.name == "Steve"
+        },
+        Result.Err { .. } => assert false,
+    }
+}

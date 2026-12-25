@@ -46,8 +46,8 @@ pub struct ScenarioStep {
     pub block_x: i32,
     pub block_y: i32,
     pub block_z: i32,
-    /// Block id of a place step; never air.
-    pub block: u16,
+    /// Block state id of a place step; never air.
+    pub block: u32,
     /// Tick count of a wait step; always at least one.
     pub ticks: u64,
 }
@@ -277,9 +277,9 @@ priv fn parse_i32_arg(value: str) -> Option<i32> {
     }
 }
 
-priv fn parse_u16_arg(value: str) -> Option<u16> {
+priv fn parse_u32_arg(value: str) -> Option<u32> {
     try {
-        Option.Some(std.num.parse_u16(value)?)
+        Option.Some(std.num.parse_u32(value)?)
     } catch {
         std.Malformed { .. } => { Option.None }
         std.Overflow { .. } => { Option.None }
@@ -308,7 +308,7 @@ priv fn blank_step(index: u64, action: str) -> ScenarioStep {
         block_x: 0i32,
         block_y: 0i32,
         block_z: 0i32,
-        block: 0u16,
+        block: 0u32,
         ticks: 0u64,
     }
 }
@@ -431,16 +431,16 @@ priv fn apply_argument(
             if action != ACTION_PLACE {
                 fail ScenarioError { message: "line ${line_no}: break does not take 'block'" }
             }
-            let parsed = parse_u16_arg(value)
+            let parsed = parse_u32_arg(value)
             if parsed is .None {
                 fail ScenarioError {
-                    message: "line ${line_no}: place block must be a block id from 1 to 65535, got '$value'",
+                    message: "line ${line_no}: place block must be a block id from 1 to 4294967295, got '$value'",
                 }
             }
-            let id = parsed ?? 0u16
-            if id == 0u16 {
+            let id = parsed ?? 0u32
+            if id == 0u32 {
                 fail ScenarioError {
-                    message: "line ${line_no}: place block must be a block id from 1 to 65535, got '$value'",
+                    message: "line ${line_no}: place block must be a block id from 1 to 4294967295, got '$value'",
                 }
             }
             step.block = id

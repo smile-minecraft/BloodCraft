@@ -56,7 +56,7 @@ class LifecycleError(RuntimeError):
 
 
 class EulaNotAccepted(LifecycleError):
-    """MCBOT_ACCEPT_EULA=1 was not set, so eula.txt must not be written."""
+    """BLOODCRAFT_ACCEPT_EULA=1 was not set, so eula.txt must not be written."""
 
     def __init__(self) -> None:
         super().__init__(
@@ -116,7 +116,7 @@ def require_eula(config: Config) -> None:
 
 
 def write_eula(config: Config) -> None:
-    """Write eula=true only when MCBOT_ACCEPT_EULA=1 was set."""
+    """Write eula=true only when BLOODCRAFT_ACCEPT_EULA=1 was set."""
     require_eula(config)
     config.data_dir.mkdir(parents=True, exist_ok=True)
     _atomic_write(config.eula_path, "eula=true\n")

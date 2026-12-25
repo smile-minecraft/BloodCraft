@@ -166,6 +166,66 @@ test "world event block break emits debris around the block" {
     assert buf.len() == 16u64
 }
 
+test "a splash potion world event expands into a potion cloud" {
+    // Verified live: the Folia test server answers a splash potion with exactly
+    // one world_event, effect_id 2002, data -13083194 (the water colour). This
+    // id used to fall through to "no particles at all".
+    let buf = ParticleBuffer.new()
+    let ev = WorldEvent {
+        effect_id: WORLD_EVENT_POTION_SPLASH,
+        x: 2i32, y: 70i32, z: 5i32, data: -13083194i32, global: false,
+    }
+    let n = apply_world_event(mut buf, ev, 11u32)
+    assert n == WORLD_EVENT_POTION_SPLASH_COUNT
+    assert n == 16u64
+    assert buf.len() == 16u64
+    let i = 0u64
+    while i < 16u64 {
+        let p = ev_get(buf, i)
+        assert p.kind == KIND_EFFECT
+        assert p.source == SOURCE_WORLD_EVENT
+        assert p.born_tick == 11u32
+        assert p.ttl_ticks == default_ttl(KIND_EFFECT)
+        assert p.x >= 2.0f32 && p.x < 3.0f32
+        assert p.y >= 70.0f32 && p.y < 71.0f32
+        assert p.z >= 5.0f32 && p.z < 6.0f32
+        i = i + 1u64
+    }
+    // The potion colour in `data` seeds the burst, so two colours differ.
+    let buf_other = ParticleBuffer.new()
+    let other = WorldEvent {
+        effect_id: WORLD_EVENT_POTION_SPLASH,
+        x: 2i32, y: 70i32, z: 5i32, data: 0i32, global: false,
+    }
+    assert apply_world_event(mut buf_other, other, 11u32) == 16u64
+    let a = ev_get(buf, 0u64)
+    let b = ev_get(buf_other, 0u64)
+    assert a.x != b.x || a.z != b.z
+    // And the same colour stays deterministic.
+    let buf_same = ParticleBuffer.new()
+    assert apply_world_event(mut buf_same, ev, 11u32) == 16u64
+    let c = ev_get(buf_same, 0u64)
+    assert a.x == c.x && a.y == c.y && a.z == c.z
+    // The potion kind is reported as the potion_cloud semantic label.
+    assert label_of_kind(KIND_EFFECT) == LABEL_POTION_CLOUD
+    assert label_name(LABEL_POTION_CLOUD) == "potion_cloud"
+}
+
+test "an instant potion bursts like any other splash potion" {
+    // Verified live: a splash potion of healing arrives as world_event 2007,
+    // and only a potion whose effect lasts arrives as 2002.
+    let buf = ParticleBuffer.new()
+    let ev = WorldEvent {
+        effect_id: WORLD_EVENT_INSTANT_POTION_SPLASH,
+        x: 2i32, y: 70i32, z: 5i32, data: 16262179i32, global: false,
+    }
+    assert apply_world_event(mut buf, ev, 11u32) == WORLD_EVENT_POTION_SPLASH_COUNT
+    assert buf.len() == WORLD_EVENT_POTION_SPLASH_COUNT
+    for i in 0u64..WORLD_EVENT_POTION_SPLASH_COUNT {
+        assert ev_get(buf, i).kind == KIND_EFFECT
+    }
+}
+
 // --- EntityEvent (entity_status) --------------------------------------------
 
 test "entity event 18 emits a heart above the anchor" {

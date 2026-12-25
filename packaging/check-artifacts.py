@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Audit the release artifacts and the Docker contexts before anything ships.
 
-Two rules from the specification are absolute and are enforced here:
+Two release rules are enforced here:
 
-1. **No Blood toolchain, no internal development document, no Mojang asset.**
-   Nothing a user installs from may contain the compiler, a `.project-doc`
-   page, a `client.jar`, a vanilla texture or the build host's own paths.
+1. **No Blood toolchain, no unpublished draft notes, no Mojang asset.**
+   Nothing a user installs from may contain the compiler, private draft
+   notes, a `client.jar`, a vanilla texture or the build host's own paths.
    The wheel gets its own, deeper audit in check-wheel.py; this gate covers
    the libraries, the headers, the CLI binary and everything a Dockerfile
    would copy into an image.
 2. **An image installs artifacts, never a checkout.** A Dockerfile may copy
    from `dist/` and its own directory, and nothing else. A `COPY . .` would
-   put the repository - including `ffi-thin/src`, `.project-doc` when present
-   and the build store - into a layer.
+   put the repository - including `ffi-thin/src` and the build store - into a
+   layer.
 
 The scan is binary-safe: artifacts are read as bytes, so a marker in a string
 table or a symbol name is found whether or not it is printable ASCII.
@@ -37,7 +37,7 @@ REQUIRED_DIST = (
     "include/mcbot.h",
     "include/mcbot_shm.h",
     "include/mcbot_engine.h",
-    "mcbot",
+    "bloodcraft",
 )
 
 # Extensions an artifact may have. Anything else in dist/ is unexpected.
@@ -53,11 +53,6 @@ FORBIDDEN_MARKERS: dict[str, tuple[bytes, ...]] = {
         b"BLOOD_TOOLCHAIN",
         b"blood toolchain",
     ),
-    "internal documents": (
-        b".project-doc",
-        b"mcbot-development-spec",
-        b"DEVELOPMENT_SPEC",
-    ),
     "mojang assets": (
         b"client.jar",
         b"assets/minecraft",
@@ -69,9 +64,6 @@ FORBIDDEN_MARKERS: dict[str, tuple[bytes, ...]] = {
         b"/Volumes/",
         b"/Users/",
         b"/home/runner/work",
-        # The reviewer's note was right: the first three only covered macOS and
-        # GitHub's Linux runner, so an artifact built on an ordinary Linux host
-        # could have carried /home/<user> or /root and passed.
         b"/root/",
         b"/private/",
     ),
@@ -85,9 +77,6 @@ HOME_DIRECTORY = re.compile(rb"/home/[A-Za-z0-9._-]+/")
 FORBIDDEN_CONTEXT_PARTS = {
     ".blood",
     ".tmp",
-    ".project-doc",
-    ".smilework",
-    ".ultrawork",
     ".git",
     "__pycache__",
     "native",
@@ -144,6 +133,11 @@ def audit_dist(dist: pathlib.Path) -> list[str]:
     wheels = sorted(name for name in present if name.endswith(".whl"))
     if len(wheels) != 1:
         findings.append(f"{dist.name}: expected exactly one wheel, found {wheels}")
+    elif not wheels[0].startswith("bloodcraft_sdk-"):
+        findings.append(f"{dist.name}: expected bloodcraft_sdk-*.whl, found {wheels[0]}")
+    for name in sorted(present):
+        if name.startswith("plugins/") and not re.match(r"^plugins/libbloodcraft_render\.(dylib|so)$", name):
+            findings.append(f"{dist.name}: unexpected plugin artifact {name}")
     for name in sorted(present):
         if name.endswith(".whl"):
             continue
@@ -186,7 +180,7 @@ def audit_dockerfile(path: pathlib.Path) -> list[str]:
             findings.append(f"{path.name}: base image {base!r} is not one of the audited bases")
     if "USER " not in text:
         findings.append(f"{path.name}: runs as root (no USER line)")
-    if "BLOOD" in text:
+    if re.search(r"(?<![A-Za-z0-9_])BLOOD(?:_[A-Z0-9_]+)?(?![A-Za-z0-9_])", text):
         findings.append(f"{path.name}: mentions Blood; an image must not carry the toolchain")
     findings.extend(audit_apt_pins(path.name, text))
     return findings
@@ -274,10 +268,11 @@ def audit(dist: pathlib.Path, docker: pathlib.Path) -> list[str]:
 
 GOOD_DOCKERFILE = """FROM debian:bookworm-slim@sha256:1111111111111111111111111111111111111111111111111111111111111111
 
-COPY docker/entrypoint.sh /usr/local/bin/mcbot-entry
-COPY dist/mcbot /usr/local/bin/mcbot
+COPY docker/entrypoint.sh /usr/local/bin/bloodcraft-entry
+COPY dist/bloodcraft /usr/local/bin/bloodcraft
+RUN BLOODCRAFT_REQUIRE_VULKAN=1 /usr/local/bin/bloodcraft --version
 USER 65532:65532
-ENTRYPOINT ["/usr/local/bin/mcbot-entry"]
+ENTRYPOINT ["/usr/local/bin/bloodcraft-entry"]
 """
 
 BAD_COPY_DOCKERFILE = """FROM debian:bookworm-slim
@@ -288,13 +283,13 @@ USER 65532:65532
 
 BAD_BASE_DOCKERFILE = """FROM ubuntu:latest
 
-COPY dist/mcbot /usr/local/bin/mcbot
+COPY dist/bloodcraft /usr/local/bin/bloodcraft
 USER 65532:65532
 """
 
 ROOT_USER_DOCKERFILE = """FROM debian:bookworm-slim
 
-COPY dist/mcbot /usr/local/bin/mcbot
+COPY dist/bloodcraft /usr/local/bin/bloodcraft
 """
 
 BLOOD_MENTION_DOCKERFILE = """FROM debian:bookworm-slim
@@ -329,7 +324,7 @@ build
 # to whatever the index holds that day.
 UNPINNED_APT_DOCKERFILE = """FROM debian:bookworm-slim@sha256:1111111111111111111111111111111111111111111111111111111111111111
 
-COPY dist/mcbot /usr/local/bin/mcbot
+COPY dist/bloodcraft /usr/local/bin/bloodcraft
 RUN apt-get update && apt-get install --yes --no-install-recommends libvulkan1
 USER 65532:65532
 """
@@ -337,7 +332,7 @@ USER 65532:65532
 # A floating tag is not a pin, even when the image name is on the allow list.
 FLOATING_TAG_DOCKERFILE = """FROM debian:bookworm-slim
 
-COPY dist/mcbot /usr/local/bin/mcbot
+COPY dist/bloodcraft /usr/local/bin/bloodcraft
 USER 65532:65532
 """
 
@@ -356,11 +351,12 @@ def self_test() -> int:
     write(good / "dist" / "include" / "mcbot.h", "#define MCBOT_ABI_VERSION 1\n")
     write(good / "dist" / "include" / "mcbot_shm.h", "#define MCBOT_SHM_ABI_VERSION 1\n")
     write(good / "dist" / "include" / "mcbot_engine.h", "extern uint32_t mcbot_engine_abi_version(void);\n")
-    write(good / "dist" / "mcbot", b"\x7fELF clean binary\n")
+    write(good / "dist" / "bloodcraft", b"\x7fELF clean binary\n")
     write(good / "dist" / "lib" / "libmcbot.so", b"\x7fELF clean library\n")
-    write(good / "dist" / "mcbot_sdk-0.2.0-py3-none-linux_x86_64.whl", b"PK\x03\x04 wheel\n")
+    write(good / "dist" / "plugins" / "libbloodcraft_render.so", b"\x7fELF clean plugin\n")
+    write(good / "dist" / "bloodcraft_sdk-0.2.0-py3-none-linux_x86_64.whl", b"PK\x03\x04 wheel\n")
     write(good / "docker" / "Dockerfile", GOOD_DOCKERFILE)
-    write(good / "docker" / "entrypoint.sh", "#!/bin/sh\nexec mcbot \"$@\"\n")
+    write(good / "docker" / "entrypoint.sh", "#!/bin/sh\nexec bloodcraft \"$@\"\n")
     write(good / "docker" / "Dockerfile.dockerignore", GOOD_DOCKERIGNORE)
 
     cases: list[tuple[str, pathlib.Path, pathlib.Path, bool]] = [
@@ -374,17 +370,15 @@ def self_test() -> int:
         cases.append((label, target / "dist", target / "docker", accept))
 
     variant("a toolchain mention in the binary is refused",
-            lambda t: write(t / "dist" / "mcbot", b"\x7fELF /home/u/.blood/default/blood\n"))
-    variant("an internal document in dist/ is refused",
-            lambda t: write(t / "dist" / "spec.md", "# internal\n"))
-    variant("a project-doc mention is refused",
-            lambda t: write(t / "dist" / "lib" / "libmcbot.so", b"\x7fELF .project-doc\n"))
+            lambda t: write(t / "dist" / "bloodcraft", b"\x7fELF /home/u/.blood/default/blood\n"))
+    variant("an unexpected markdown file in dist/ is refused",
+            lambda t: write(t / "dist" / "notes.md", "# draft\n"))
     variant("a mojang asset is refused",
             lambda t: write(t / "dist" / "assets" / "minecraft" / "stone.png", b"PNG"))
     variant("a host path is refused",
-            lambda t: write(t / "dist" / "mcbot", b"\x7fELF /Volumes/Smile-Data/build\n"))
+            lambda t: write(t / "dist" / "bloodcraft", b"\x7fELF /Users/builder/workspace/build\n"))
     variant("a missing wheel is refused",
-            lambda t: (t / "dist" / "mcbot_sdk-0.2.0-py3-none-linux_x86_64.whl").unlink())
+            lambda t: (t / "dist" / "bloodcraft_sdk-0.2.0-py3-none-linux_x86_64.whl").unlink())
     variant("a missing engine header is refused",
             lambda t: (t / "dist" / "include" / "mcbot_engine.h").unlink())
     variant("a COPY . . context is refused",

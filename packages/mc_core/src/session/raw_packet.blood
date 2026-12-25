@@ -1,0 +1,62 @@
+namespace mc_core
+
+// Packets a caller spells out by hand. Nothing here knows what a packet means:
+// the name picks the id and the rest goes out as it is.
+
+/// Largest raw packet, without its id. No play packet a client sends comes
+/// close to it.
+pub const RAW_PACKET_MAX: u64 = 16384u64
+
+/// The body of a serverbound play packet, id included, or why there is none.
+pub fn raw_packet(name: str, body_hex: str) -> Result<Vec<u8>, str> {
+    let .Some(id) = play_packet_id(name) else {
+        return .Err("no serverbound play packet is called $name")
+    }
+    if body_hex.len > RAW_PACKET_MAX * 2u64 {
+        return .Err("the packet body is larger than $RAW_PACKET_MAX bytes")
+    }
+    let body: Vec<u8> = []
+    let rest = id.to_u32()
+    while rest >= 0x80u32 {
+        body.push(((rest & 0x7fu32) | 0x80u32).to_u8())
+        rest = rest >> 7u32
+    }
+    body.push(rest.to_u8())
+    let read: bool = try {
+        let _ = body.push_hex_decoded(body_hex)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if read { .Ok(body) } else { .Err("the packet body is not hexadecimal") }
+}
+
+fn play_packet_id(name: str) -> Option<u16> {
+    for i in 0u64..mc_proto.PACKETS.len {
+        let entry = mc_proto.PACKETS[i]
+        if entry.state == mc_proto.PROTOCOL_STATE_PLAY && entry.direction == mc_proto.PROTOCOL_DIRECTION_TO_SERVER {
+            let from = std.u32.to_u64(entry.name_off)
+            if mc_proto.PROTOCOL_STRINGS[from..from + std.u16.to_u64(entry.name_len)] == name {
+                return .Some(entry.id)
+            }
+        }
+    }
+    .None
+}
+
+test "a raw packet is its id and the bytes that were given" {
+    assert raw_packet("teleport_confirm", "2A") == .Ok([0u8, 0x2au8])
+    assert raw_packet("teleport_confirm", "") == .Ok([0u8])
+}
+
+test "a raw packet that cannot be built says why" {
+    let odd = raw_packet("teleport_confirm", "2")
+    assert odd == .Err("the packet body is not hexadecimal")
+    assert raw_packet("teleport_confirm", "zz") == .Err("the packet body is not hexadecimal")
+    // One nobody knows, one only the server sends, one of the login.
+    for name in ["no_such_packet", "map_chunk", "encryption_begin"] {
+        assert raw_packet(name, "") == .Err("no serverbound play packet is called $name")
+    }
+    let long = std.text.repeat("00", RAW_PACKET_MAX + 1u64)
+    assert raw_packet("teleport_confirm", long) == .Err("the packet body is larger than $RAW_PACKET_MAX bytes")
+}

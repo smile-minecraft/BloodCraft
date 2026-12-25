@@ -1,0 +1,620 @@
+namespace mc_core
+
+// One player in one session, and the single actions it can carry out.
+//
+// The layer above decides *what* to do next and hands over an `Order`. This
+// layer turns the order into packets, tick by tick, and answers with a verdict
+// that only the server's own packets can make a success: a block update, the
+// contents of a window, a damage event.
+
+/// Ticks the server gets to answer a placement, an opening or a click. A
+/// healthy server answers within two.
+const ANSWER_TICKS: u32 = 40u32
+/// Ticks one walk may take: a minute.
+const WALK_TICKS: u32 = 1200u32
+/// Ticks a walk may go without getting anywhere, and how far counts as getting
+/// somewhere. The search for a route stands still too: this many slices of it
+/// cover some 25,000 cells, more than any walk within view has needed.
+const STALL_TICKS: u32 = 100u32
+const STALL_BLOCKS: f64 = 1.0
+/// Ticks one hunt may take, the chase included.
+const HUNT_TICKS: u32 = 600u32
+/// Swings that may miss before a target counts as out of the bot's hands.
+const HUNT_SWINGS: u32 = 10u32
+/// The reach the server allows an attack, less a margin for a mob that moves
+/// between its last packet and the swing.
+const ATTACK_REACH: f64 = 2.8
+/// Ticks between swings: a target takes no second hit for ten ticks after one.
+const HUNT_INTERVAL: u32 = 12u32
+/// How far a mob may wander from the spot the bot walks to before the walk is
+/// planned again: at least this much, and further the further away it is. The
+/// body stands still while a route is worked out, so a distant mob that keeps
+/// strolling must not cost a new route for every step it takes.
+const HUNT_DRIFT: f64 = 1.5
+const HUNT_DRIFT_SHARE: f64 = 0.3
+
+/// Why an order, or the step it served, did not succeed.
+@derive(Copy, Eq)
+pub enum Fault {
+    NoTree
+    Unreachable
+    WalkTimeout
+    LineBlocked
+    TargetChanged
+    DigUnbroken
+    PickupMissing
+    InventoryFull
+    MissingItem
+    NoRecipe
+    ResultNotOffered
+    NoPlace
+    PlaceRefused
+    WindowNotOpened
+    WindowClosed
+    WindowUnreadable
+    ClickRefused
+    ContentsMismatch
+    NoAnimal
+    TargetGone
+    NoDamage
+    Died
+    Deadline
+    NoSession
+}
+
+/// A stable word for each fault, for the CLI's text and JSON output.
+pub fn Fault.label(f: Fault) -> str {
+    match f {
+        .NoTree => "no_tree_found",
+        .Unreachable => "unreachable",
+        .WalkTimeout => "walk_timeout",
+        .LineBlocked => "line_of_sight_blocked",
+        .TargetChanged => "target_changed",
+        .DigUnbroken => "block_not_broken",
+        .PickupMissing => "drops_not_picked_up",
+        .InventoryFull => "inventory_full",
+        .MissingItem => "missing_item",
+        .NoRecipe => "no_recipe",
+        .ResultNotOffered => "result_not_offered",
+        .NoPlace => "no_place_for_block",
+        .PlaceRefused => "placement_refused",
+        .WindowNotOpened => "window_not_opened",
+        .WindowClosed => "window_closed",
+        .WindowUnreadable => "window_unreadable",
+        .ClickRefused => "click_refused",
+        .ContentsMismatch => "contents_mismatch",
+        .NoAnimal => "no_animal_found",
+        .TargetGone => "target_gone",
+        .NoDamage => "no_damage",
+        .Died => "died",
+        .Deadline => "deadline",
+        .NoSession => "not_in_play",
+    }
+}
+
+/// One action, small enough that the server answers it.
+@derive(Copy)
+pub enum Order {
+    /// Stand still for some ticks.
+    Rest(u32)
+    /// Walk until the feet are in this cell.
+    WalkTo(interact.BlockPos)
+    /// Break one block by hand.
+    Dig(interact.BlockPos)
+    /// Put the block in a hotbar slot on top of `ground`.
+    Place { ground: interact.BlockPos, hotbar: inventory.HotbarSlot, want: StateRange }
+    /// Open the container at a position and wait for `slots` slots of contents.
+    Open { at: interact.BlockPos, slots: u64 }
+    Click(SlotClick)
+    /// Close whichever container is open.
+    Close
+    /// Chase one entity and hit it once.
+    Hunt(u32)
+}
+
+/// What the last order came to.
+@derive(Copy, Eq)
+pub enum Verdict {
+    /// Nothing was ordered yet.
+    Fresh
+    Done
+    Failed(Fault)
+}
+
+/// The order being carried out.
+priv struct Act {
+    order: Order
+    /// Ticks since the order started.
+    age: u32
+    /// True once the packet that asks for something has gone out.
+    asked: bool
+    /// The cell whose block update answers a placement, and what it became.
+    watch: interact.BlockPos
+    seen: Option<u32>
+    dig: DigState
+    /// The spot a dig, a placement or an opening has to use, when the layer
+    /// above picked one. Without it the order looks for its own.
+    aimed: Option<interact.RayHit>
+    /// Ticks the route search may still take without the resting body counting
+    /// as stuck. None unless the layer above grants some.
+    ponder: u32
+    /// The window a click must lead to.
+    expected: inventory.Window
+    swings: u32
+    next_swing: u32
+    hurt: bool
+    /// Where the body last got to on a walk, and the age of the order then.
+    anchor: interact.Vec3
+    anchor_age: u32
+    /// Where the bot is walking to in a hunt.
+    lead: interact.Vec3
+    chasing: bool
+}
+
+fn act_new(order: Order) -> Act {
+    let origin = interact.BlockPos.new(0i32, 0i32, 0i32)
+    let at = match order {
+        Order.Dig(pos) => pos,
+        _ => origin,
+    }
+    Act {
+        order: order,
+        age: 0u32,
+        asked: false,
+        watch: origin,
+        seen: Option.None,
+        dig: dig_state_new(DigRequest {
+            x: at.x, y: at.y, z: at.z, face: 1i8, tool: interact.Tool.hand(),
+            stop_after: Option.None, abort_after: Option.None,
+        }),
+        aimed: Option.None,
+        ponder: 0u32,
+        expected: inventory.open(inventory.WindowKind.Inventory, 0u32, 0u32),
+        swings: 0u32,
+        next_swing: 0u32,
+        hurt: false,
+        anchor: interact.Vec3.new(0.0, 0.0, 0.0),
+        anchor_age: 0u32,
+        lead: interact.Vec3.new(0.0, 0.0, 0.0),
+        chasing: false,
+    }
+}
+
+/// Everything one session keeps: the world, the windows, the mobs, the body
+/// that walks and digs, and the particle buffer.
+pub struct Rig {
+    world: WorldSession
+    bag: Bag
+    mobs: Mobs
+    walk: WalkState
+    hands: interact.Interactions
+    cls: BlockClass
+    digs: DigBlocks
+    particles: particles.ParticleBuffer
+    clusters: particles.Clusterer
+    seen_particles: ParticleState
+    tick: u32
+    /// Ticks since the last chunk column arrived.
+    quiet: u32
+    /// None until the server said; zero is death.
+    health: Option<f32>
+    act: Act
+    /// True while `act` is still waiting for its verdict.
+    busy: bool
+    verdict: Verdict
+}
+
+pub fn Rig.new() -> Rig {
+    Rig {
+        world: WorldSession.new(),
+        bag: Bag.new(),
+        mobs: Mobs.new(),
+        walk: walk_state_new(WalkConfig.new(0.0, 0.0, 0.0)),
+        hands: interact.Interactions.new(),
+        cls: BlockClass.new(),
+        digs: DigBlocks.new(),
+        particles: particles.ParticleBuffer.new(),
+        clusters: particles.Clusterer.new(),
+        seen_particles: particle_state_new(),
+        tick: 0u32,
+        quiet: 0u32,
+        health: Option.None,
+        act: act_new(Order.Rest(0u32)),
+        busy: false,
+        verdict: Verdict.Fresh,
+    }
+}
+
+/// Where the feet are.
+fn Rig.feet(r: Rig) -> interact.Vec3 {
+    interact.Vec3.new(r.walk.entity.x, r.walk.entity.y, r.walk.entity.z)
+}
+
+fn Rig.eye(r: Rig) -> interact.Vec3 {
+    let feet = Rig.feet(r)
+    interact.Vec3.new(feet.x, feet.y + interact.EYE_HEIGHT, feet.z)
+}
+
+/// True once the server placed the player and listed its inventory.
+fn Rig.ready(r: Rig) -> bool {
+    r.walk.initialized && r.bag.known
+}
+
+// ── events ──────────────────────────────────────────────────────────────────
+
+/// Notes a block update on the cell a placement is waiting for.
+fn watch_edit(mut act: Act, edit: BlockEdit) {
+    if edit.x == std.i32.to_i64(act.watch.x) && edit.y == std.i32.to_i64(act.watch.y) && edit.z == std.i32.to_i64(act.watch.z) {
+        act.seen = Option.Some(edit.state)
+    }
+}
+
+/// Feeds one event to everything that follows it.
+fn Rig.hear(mut r: Rig, event: mc_proto.PlayEvent) -> mc_proto.PlayApply {
+    Mobs.apply(mut r.mobs, event)
+    Bag.apply(mut r.bag, event)
+    match event {
+        mc_proto.PlayEvent.Chunk(_) => {
+            r.quiet = 0u32
+        },
+        mc_proto.PlayEvent.Health { health, .. } => {
+            r.health = Option.Some(health)
+        },
+        // `source_cause` is an optional entity id on the wire: the id plus one,
+        // or zero for damage nobody caused.
+        mc_proto.PlayEvent.DamageEvent { entity_id, source_cause, .. } => {
+            if r.act.order is .Hunt(target) {
+                let own = std.i32.to_u32(WorldSession.self_entity(r.world)) + 1u32
+                if entity_id == target && source_cause == own {
+                    r.act.hurt = true
+                }
+            }
+        },
+        mc_proto.PlayEvent.BlockChange(change) => watch_edit(mut r.act, BlockEdit {
+            x: std.i32.to_i64(change.location.x),
+            y: std.i32.to_i64(change.location.y),
+            z: std.i32.to_i64(change.location.z),
+            state: change.kind,
+        }),
+        mc_proto.PlayEvent.MultiBlockChange(change) => {
+            for record in change.records {
+                watch_edit(mut r.act, section_edit(change.chunk, record))
+            }
+        },
+        _ => (),
+    }
+    let applied = match event {
+        mc_proto.PlayEvent.BlockChange(_) => dig_event(mut r.world, mut r.act.dig, mut r.hands, event),
+        mc_proto.PlayEvent.MultiBlockChange(_) => dig_event(mut r.world, mut r.act.dig, mut r.hands, event),
+        mc_proto.PlayEvent.BlockChangedAck { .. } => dig_event(mut r.world, mut r.act.dig, mut r.hands, event),
+        _ => particle_event(mut r.world, mut r.particles, mut r.seen_particles, event),
+    }
+    walk_sync(mut r.walk, r.world)
+    applied
+}
+
+// ── orders ──────────────────────────────────────────────────────────────────
+
+/// Starts an order. The previous one has to be over.
+fn Rig.begin(mut r: Rig, order: Order) {
+    r.act = act_new(order)
+    r.busy = true
+}
+
+fn Rig.settle(mut r: Rig, verdict: Verdict) {
+    r.busy = false
+    r.verdict = verdict
+}
+
+fn look_body(r: Rig, at: interact.Vec3) -> Vec<u8> {
+    let (yaw, pitch) = look_angles(Rig.eye(r), at)
+    mc_proto.encode_play_look(yaw, pitch, if r.walk.entity.on_ground { 1u8 } else { 0u8 })
+}
+
+/// Right-clicks the block a ray hit. The sequence comes from the same counter
+/// digging uses, because the server acknowledges one sequence for both.
+fn use_on(mut r: Rig, hit: interact.RayHit, mut out: Vec<Vec<u8>>) -> bool {
+    let used = interact.Interactions.use_on(mut r.hands, hit, interact.Hand.Main)
+    let body: Result<Vec<u8>, mc_proto.PlayError> = try {
+        Result.Ok { value: mc_proto.encode_play_block_place(mc_proto.PlayServerBlockPlace {
+            hand: mc_proto.PlayHand.MainHand,
+            location: mc_proto.PlayBlockPos { x: used.pos.x, y: used.pos.y, z: used.pos.z },
+            direction: std.i8.to_u32(interact.Face.index(used.face)),
+            cursor_x: used.cursor.x,
+            cursor_y: used.cursor.y,
+            cursor_z: used.cursor.z,
+            inside_block: used.inside_block,
+            world_border_hit: false,
+            sequence: used.sequence,
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match move body {
+        Result.Ok { value } => {
+            out.push(look_body(r, hit.point))
+            out.push(move value)
+            out.push(mc_proto.encode_play_arm_swing(mc_proto.PlayHand.MainHand))
+            true
+        },
+        Result.Err { .. } => false,
+    }
+}
+
+fn walk_act(mut r: Rig, goal: interact.BlockPos, mut out: Vec<Vec<u8>>) -> bool {
+    if r.act.age == 1u32 {
+        walk_retarget(mut r.walk, goal)
+    }
+    let moved = push_walk(mut r, mut out)
+    match r.walk.end {
+        WalkEnd.Arrived => Rig.settle(mut r, Verdict.Done),
+        WalkEnd.Unreachable | WalkEnd.Unloaded => Rig.settle(mut r, Verdict.Failed(Fault.Unreachable)),
+        WalkEnd.Running => {
+            if r.act.age > WALK_TICKS || stalled(mut r) {
+                Rig.settle(mut r, Verdict.Failed(Fault.WalkTimeout))
+            }
+        },
+    }
+    moved
+}
+
+/// True when the body has stayed around one spot for too long.
+fn stalled(mut r: Rig) -> bool {
+    let feet = Rig.feet(r)
+    let d = feet.sub(r.act.anchor)
+    if d.x * d.x + d.y * d.y + d.z * d.z > STALL_BLOCKS * STALL_BLOCKS {
+        r.act.anchor = feet
+        r.act.anchor_age = r.act.age
+    }
+    if r.walk.has_search && r.act.ponder > 0u32 {
+        r.act.ponder = r.act.ponder - 1u32
+        r.act.anchor_age = r.act.age
+    }
+    r.act.age - r.act.anchor_age > STALL_TICKS
+}
+
+/// One tick of the walker. False when it sent no move this tick.
+fn push_walk(mut r: Rig, mut out: Vec<Vec<u8>>) -> bool {
+    match walk_tick(mut r.world, mut r.walk, r.cls) {
+        mc_proto.PlayReply.Send(body) => {
+            out.push(body)
+            true
+        },
+        _ => false,
+    }
+}
+
+fn dig_act(mut r: Rig, at: interact.BlockPos, mut out: Vec<Vec<u8>>) needs { std.sys.Clock } {
+    if !r.act.asked {
+        // The client may not start a dig in the ticks after the last break.
+        if r.act.dig.tick == 0u32 && r.tick < interact.Interactions.cooldown_until(r.hands) {
+            return
+        }
+        let spot = if r.act.aimed is .Some(picked) { Option.Some(picked) } else { aim_at(r.world, r.cls, Rig.eye(r), at) }
+        if spot is .Some(hit) {
+            r.act.dig.req.face = interact.Face.index(hit.face)
+            r.act.dig.tick = r.tick
+            r.act.asked = true
+            out.push(look_body(r, hit.point))
+            out.push(mc_proto.encode_play_arm_swing(mc_proto.PlayHand.MainHand))
+        } else {
+            Rig.settle(mut r, Verdict.Failed(Fault.LineBlocked))
+            return
+        }
+    }
+    match dig_tick(mut r.world, r.digs, mut r.hands, mut r.act.dig) {
+        mc_proto.PlayReply.Send(body) => out.push(body),
+        mc_proto.PlayReply.Done => {
+            // A block that went away under the dig leaves the hands on it, and
+            // hands that are busy refuse every later dig.
+            if interact.Interactions.abort_destroy(mut r.hands) is .Some(let_go) {
+                if dig_packet(let_go) is .Ok { value: body } {
+                    out.push(body)
+                }
+            }
+            let verdict = if r.act.dig.broke {
+                Verdict.Done
+            } else if r.act.dig.target_changed || r.act.dig.starts == 0u64 {
+                Verdict.Failed(Fault.TargetChanged)
+            } else {
+                Verdict.Failed(Fault.DigUnbroken)
+            }
+            Rig.settle(mut r, verdict)
+        },
+        _ => (),
+    }
+}
+
+fn place_act(mut r: Rig, ground: interact.BlockPos, hotbar: inventory.HotbarSlot, want: StateRange, mut out: Vec<Vec<u8>>) {
+    if !r.act.asked {
+        r.act.asked = true
+        r.act.watch = ground.offset(interact.Face.Up)
+        let spot = if r.act.aimed is .Some(picked) {
+            r.act.watch = ground.offset(picked.face)
+            Option.Some(picked)
+        } else {
+            aim_at_face(r.world, r.cls, Rig.eye(r), ground, interact.Face.Up)
+        }
+        if spot is .Some(hit) {
+            out.push(mc_proto.encode_play_held_item_slot(inventory.index_of(inventory.WindowSlot(hotbar)).to_i16()))
+            if use_on(mut r, hit, mut out) {
+                return
+            }
+        }
+        Rig.settle(mut r, Verdict.Failed(Fault.LineBlocked))
+        return
+    }
+    // The server answers every right-click with the block it left in the cell,
+    // so a refusal arrives as an update that is not the block that was held.
+    if r.act.seen is .Some(state) {
+        Rig.settle(mut r, if want.holds(state) { Verdict.Done } else { Verdict.Failed(Fault.PlaceRefused) })
+    } else if r.act.age > ANSWER_TICKS {
+        Rig.settle(mut r, Verdict.Failed(Fault.PlaceRefused))
+    }
+}
+
+fn open_act(mut r: Rig, at: interact.BlockPos, slots: u64, mut out: Vec<Vec<u8>>) {
+    if !r.act.asked {
+        r.act.asked = true
+        Bag.closed(mut r.bag)
+        let spot = if r.act.aimed is .Some(picked) { Option.Some(picked) } else { aim_at(r.world, r.cls, Rig.eye(r), at) }
+        if spot is .Some(hit) {
+            if use_on(mut r, hit, mut out) {
+                return
+            }
+        }
+        Rig.settle(mut r, Verdict.Failed(Fault.LineBlocked))
+        return
+    }
+    if r.bag.open_slots == slots && r.bag.ready {
+        Rig.settle(mut r, Verdict.Done)
+    } else if r.bag.open_slots != 0u64 || r.act.age > ANSWER_TICKS {
+        Rig.settle(mut r, Verdict.Failed(Fault.WindowNotOpened))
+    }
+}
+
+fn click_act(mut r: Rig, click: SlotClick, mut out: Vec<Vec<u8>>) {
+    if !r.act.asked {
+        r.act.asked = true
+        match Bag.predict(r.bag, click) {
+            Option.Some(expected) => {
+                r.act.expected = expected
+                match Bag.click_body(r.bag, click) {
+                    Result.Ok { value: body } => {
+                        out.push(body)
+                        return
+                    },
+                    Result.Err { .. } => (),
+                }
+            },
+            Option.None => (),
+        }
+        Rig.settle(mut r, Verdict.Failed(Fault.ClickRefused))
+        return
+    }
+    if Bag.active(r.bag).window_id != r.act.expected.window_id {
+        Rig.settle(mut r, Verdict.Failed(Fault.WindowClosed))
+    } else if Bag.shows(r.bag, r.act.expected) {
+        Rig.settle(mut r, Verdict.Done)
+    } else if r.act.age > ANSWER_TICKS {
+        Rig.settle(mut r, Verdict.Failed(Fault.ClickRefused))
+    }
+}
+
+/// The cell a mob stands in, or the ground under a mob that is in the air.
+fn mob_cell(r: Rig, mob: Mob) -> Option<interact.BlockPos> {
+    let cell = interact.Vec3.new(mob.x, mob.y + 0.01, mob.z).floor()
+    for down in 0i32..4i32 {
+        let candidate = interact.BlockPos.new(cell.x, cell.y - down, cell.z)
+        if standable(r.world, r.cls, candidate) {
+            return Option.Some(candidate)
+        }
+    }
+    Option.None
+}
+
+/// Chases a mob and swings when it is in reach. False when the body did not
+/// move this tick.
+fn hunt_act(mut r: Rig, target: u32, mut out: Vec<Vec<u8>>) -> bool {
+    if r.act.hurt {
+        Rig.settle(mut r, Verdict.Done)
+        return false
+    }
+    let found = Mobs.get(r.mobs, target)
+    let .Some(mob) = found else {
+        Rig.settle(mut r, Verdict.Failed(Fault.TargetGone))
+        return false
+    }
+    if stalled(mut r) {
+        Rig.settle(mut r, Verdict.Failed(Fault.Unreachable))
+        return false
+    }
+    if r.act.age > HUNT_TICKS || r.act.swings >= HUNT_SWINGS && r.tick >= r.act.next_swing {
+        Rig.settle(mut r, Verdict.Failed(Fault.NoDamage))
+        return false
+    }
+    let at = interact.Vec3.new(mob.x, mob.y, mob.z)
+    if mob_distance(Rig.eye(r), mob) <= ATTACK_REACH && mob_in_sight(r, mob) {
+        r.act.chasing = false
+        if r.tick >= r.act.next_swing {
+            r.act.next_swing = r.tick + HUNT_INTERVAL
+            r.act.swings = r.act.swings + 1u32
+            // Standing still to hit is not being stuck.
+            r.act.anchor_age = r.act.age
+            out.push(look_body(r, mob_centre(mob)))
+            out.push(mc_proto.encode_play_attack(target))
+            out.push(mc_proto.encode_play_arm_swing(mc_proto.PlayHand.MainHand))
+        }
+        return false
+    }
+    let drift = at.sub(r.act.lead)
+    let share = mob_distance(Rig.eye(r), mob) * HUNT_DRIFT_SHARE
+    let allowed = if share > HUNT_DRIFT { share } else { HUNT_DRIFT }
+    let moved = drift.x * drift.x + drift.y * drift.y + drift.z * drift.z > allowed * allowed
+    if !r.act.chasing || moved || r.walk.end != WalkEnd.Running {
+        let strolled = drift.x * drift.x + drift.y * drift.y + drift.z * drift.z > HUNT_DRIFT * HUNT_DRIFT
+        if r.act.chasing && !strolled {
+            // The bot stood where the mob was and still could not reach it.
+            Rig.settle(mut r, Verdict.Failed(Fault.Unreachable))
+            return false
+        }
+        let .Some(cell) = mob_cell(r, mob) else {
+            return false
+        }
+        r.act.lead = at
+        r.act.chasing = true
+        walk_retarget(mut r.walk, cell)
+    }
+    push_walk(mut r, mut out)
+}
+
+fn mob_centre(mob: Mob) -> interact.Vec3 {
+    let height = if mob.kind < mc_proto.ENTITY_TYPE_COUNT { mc_proto.ENTITY_BODIES[std.u32.to_u64(mob.kind)].height } else { 0.0 }
+    interact.Vec3.new(mob.x, mob.y + height / 2.0, mob.z)
+}
+
+/// Whether no solid block stands between the eye and the middle of a mob.
+fn mob_in_sight(r: Rig, mob: Mob) -> bool {
+    provide { interact.World = SessionSight(r.world, r.cls) } {
+        interact.raycast(Rig.eye(r), mob_centre(mob)) is .None
+    }
+}
+
+/// Runs the current order for one tick and moves the body. Every tick sends
+/// exactly one position, which is what a client standing still does too.
+fn Rig.work(mut r: Rig, mut out: Vec<Vec<u8>>) needs { std.sys.Clock } {
+    let moved = false
+    r.quiet = r.quiet + 1u32
+    if r.busy {
+        r.act.age = r.act.age + 1u32
+        match r.act.order {
+            Order.Rest(ticks) => {
+                if r.act.age >= ticks {
+                    Rig.settle(mut r, Verdict.Done)
+                }
+            },
+            Order.WalkTo(goal) => {
+                moved = walk_act(mut r, goal, mut out)
+            },
+            Order.Dig(at) => dig_act(mut r, at, mut out),
+            Order.Place { ground, hotbar, want } => place_act(mut r, ground, hotbar, want, mut out),
+            Order.Open { at, slots } => open_act(mut r, at, slots, mut out),
+            Order.Click(click) => click_act(mut r, click, mut out),
+            Order.Close => {
+                if r.bag.open_id != 0u32 {
+                    out.push(mc_proto.encode_play_close_window(r.bag.open_id))
+                    Bag.closed(mut r.bag)
+                }
+                Rig.settle(mut r, Verdict.Done)
+            },
+            Order.Hunt(target) => {
+                moved = hunt_act(mut r, target, mut out)
+            },
+        }
+    }
+    if !moved {
+        out.push(walk_rest(mut r.walk, r.world, r.cls))
+    }
+    walk_track(mut r.walk, mut r.world)
+    ambient_tick(r.world, mut r.particles, mut r.seen_particles)
+}

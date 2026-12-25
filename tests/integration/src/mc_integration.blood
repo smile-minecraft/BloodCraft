@@ -1,6 +1,6 @@
 namespace mc_integration
 
-/// Phase 0 smoke of the dependency direction: proto builds the frame, core
+/// Smoke test of the dependency direction: proto builds the frame, core
 /// packs it, render labels it and mcp describes it. Nothing here may reach
 /// mc_cli or the Python SDK.
 test "one frame travels proto -> core -> render -> mcp" {

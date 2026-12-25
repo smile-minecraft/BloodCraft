@@ -5,16 +5,21 @@ Every module below may use exactly what its row allows, and nothing else:
 
   ffi-thin            OS symbols and optional OpenSSL only; no Blood business
                       logic and no BloodCraft namespace at all
-  packages/mc_proto   Blood std, the codegen output (its own generated file)
-                      and verify; never mc_core, mc_mcp or mc_cli
+  packages/mc_proto   Blood std, the codegen output (its own generated file),
+                      verify, and ffi-thin's audited-crypto boundary (the
+                      login needs AES/RSA/SHA-1 and refuses to implement them
+                      in Blood); never mc_core, mc_mcp or mc_cli
   packages/mc_core    mc_proto and ffi-thin (shared memory only); never
                       mc_mcp, mc_cli or mc_render
   packages/mc_mcp     mc_core, std and Blood's jsonrpc package; never mc_cli
                       or the SDK
-  packages/mc_render  mc_core (read-only snapshots) and std; never mc_mcp or
-                      mc_cli
+  packages/mc_render  mc_core (read-only snapshots), std and ffi-thin's
+                      render-plugin loader (mcbot_render_* only, for the
+                      optional Tier 2 backend); never mc_mcp or mc_cli
   packages/mc_cli     mc_core, mc_mcp, mc_render and ffi-thin (crypto wiring);
-                      never the SDK
+                      never the SDK. mc_proto only for the account login, which
+                      has nothing to do with the engine, and only in the files
+                      that are the login command
   sdk/python          ffi-thin's ABI only (mcbot.h, mcbot_shm.h and the C
                       library built from them), plus numpy, torch and
                       gymnasium as the spec requires; never any Blood source
@@ -41,7 +46,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRATCH = ROOT / "build" / "self-test-matrix"
 
-SKIP_DIRS = {".blood", ".git", "build", ".tmp", "native", "__pycache__", ".project-doc"}
+SKIP_DIRS = {".blood", ".git", "build", ".tmp", "native", "__pycache__"}
 
 NAMESPACE_OWNER = {
     "mc_proto": "packages/mc_proto",
@@ -69,7 +74,7 @@ HEADER_DECLARATION = re.compile(r"\b(mcbot_[a-z0-9_]+)\s*\(")
 
 PY_MODULE_OWNER = {
     "codegen": "tools/codegen",
-    "mcbot_sdk": "sdk/python",
+    "bloodcraft_sdk": "sdk/python",
 }
 
 SDK_ALLOWED_HEADERS = {"mcbot.h", "mcbot_shm.h"}
@@ -102,6 +107,8 @@ def module_table() -> dict[str, dict[str, object]]:
             **common,
             "root": "packages/mc_proto",
             "namespaces": {"std", "verify"},
+            "paths": {"ffi-thin"},
+            "libs": {"mcbot"},
             "deps": {"verify"},
         },
         "packages/mc_core": {
@@ -122,15 +129,22 @@ def module_table() -> dict[str, dict[str, object]]:
             **common,
             "root": "packages/mc_render",
             "namespaces": {"mc_core", "std"},
+            "paths": {"ffi-thin"},
+            "libs": {"mcbot"},
             "deps": {"mc_core"},
         },
         "packages/mc_cli": {
             **common,
             "root": "packages/mc_cli",
             "namespaces": {"mc_core", "mc_mcp", "mc_render", "std"},
+            "file_namespaces": {
+                "src/mc_cli.blood": {"mc_proto"},
+                "src/mc_cli_login.blood": {"mc_proto"},
+                "src/mc_cli_login_tests.blood": {"mc_proto"},
+            },
             "paths": {"ffi-thin"},
             "libs": {"mcbot"},
-            "deps": {"mc_core", "mc_mcp", "mc_render"},
+            "deps": {"mc_proto", "mc_core", "mc_mcp", "mc_render"},
         },
         "tests/integration": {
             **common,
@@ -143,6 +157,8 @@ def module_table() -> dict[str, dict[str, object]]:
             "root": "tests/mcp-e2e",
             "namespaces": {"mc_mcp", "std"},
             "deps": {"mc_mcp"},
+            # Its own helpers, and the loopback server of the daemon's tests.
+            "python": {"mcp_client", "test_transport_e2e", "test_daemon_instances"},
         },
         "sdk/python": {
             **common,
@@ -199,6 +215,7 @@ def scan(root: pathlib.Path, modules: dict[str, dict[str, object]] | None = None
         allowed_headers = set(spec.get("allowed_headers") or ())
         third_party = set(spec.get("third_party") or ())
         allowed_deps = set(spec.get("deps") or ())
+        file_namespaces = dict(spec.get("file_namespaces") or {})
 
         own_headers = {
             header.name for header in files_under(module_root) if header.suffix in {".h", ".hpp"}
@@ -220,6 +237,8 @@ def scan(root: pathlib.Path, modules: dict[str, dict[str, object]] | None = None
                     if owner == name:
                         continue
                     if target in allowed_namespaces:
+                        continue
+                    if target in file_namespaces.get(path.relative_to(module_root).as_posix(), ()):
                         continue
                     findings.append(
                         violation(name, f"{rel}: references {target}.*, which the matrix does not allow here")
@@ -365,7 +384,11 @@ def base_tree() -> dict[str, str]:
         "ffi-thin/include/mcbot.h": "#define MCBOT_ABI_VERSION 1\nuint32_t mcbot_abi_version(void);\n",
         "ffi-thin/include/mcbot_shm.h": "#define MCBOT_SHM_ABI_VERSION 1\nuint64_t mcbot_shm_create(uint64_t id, uint64_t slots);\n",
         "ffi-thin/src/mcbot_shm.c": '#include "mcbot_shm.h"\n#include "mcbot.h"\n',
-        "packages/mc_proto/package.blood": 'Package {\n    name: "mc_proto"\n    version: "0.1.0"\n    src: "src"\n}\n',
+        "packages/mc_proto/package.blood": (
+            'Package {\n    name: "mc_proto"\n    version: "0.1.0"\n    src: "src"\n'
+            "    ffi: Ffi {\n        symbols: [\"mcbot_crypto_*\"]\n"
+            '        common: Link {\n            libs: ["mcbot"]\n            lib_dirs: ["native"]\n        }\n    }\n}\n'
+        ),
         "packages/mc_proto/src/mc_proto.blood": "namespace mc_proto\n\npub fn abi() -> u32 {\n    1u32\n}\n",
         "packages/mc_core/package.blood": 'Package {\n    name: "mc_core"\n    version: "0.1.0"\n    src: "src"\n}\n',
         "packages/mc_core/src/mc_core.blood": (
@@ -382,6 +405,7 @@ def base_tree() -> dict[str, str]:
         "packages/mc_render/package.blood": 'Package {\n    name: "mc_render"\n    version: "0.1.0"\n    src: "src"\n}\n',
         "packages/mc_render/src/mc_render.blood": "namespace mc_render\n\npub fn label() -> str {\n    \"hello\"\n}\n",
         "packages/mc_cli/package.blood": 'Package {\n    name: "mc_cli"\n    version: "0.1.0"\n    src: "src"\n}\n',
+        "packages/mc_cli/src/mc_cli_login.blood": "namespace mc_cli\n\npub fn login() -> u32 {\n    mc_proto.abi()\n}\n",
         "packages/mc_cli/src/mc_cli.blood": "namespace mc_cli\n\npub fn main() {\n    let text = mc_mcp.core()\n    let _rendered = mc_render.label()\n}\n",
         "tests/integration/package.blood": (
             'Package {\n    name: "mc_integration"\n    version: "0.1.0"\n    src: "src"\n'
@@ -392,13 +416,13 @@ def base_tree() -> dict[str, str]:
             "}\n"
         ),
         "tests/integration/src/mc_integration.blood": "namespace mc_integration\n\npub fn smoke() -> u32 {\n    mc_proto.abi()\n}\n",
-        "sdk/python/src/mcbot_sdk/__init__.py": (
-            '"""Phase 0 SDK skeleton: the ABI contract only."""\n\n'
+        "sdk/python/src/bloodcraft_sdk/__init__.py": (
+            '"""Python SDK ABI contract."""\n\n'
             'ABI_HEADER = "ffi-thin/include/mcbot.h"\n'
             'SHM_HEADER = "ffi-thin/include/mcbot_shm.h"\n'
             "ABI_VERSION = 1\n"
         ),
-        "sdk/python/src/mcbot_sdk/runtime.py": (
+        "sdk/python/src/bloodcraft_sdk/runtime.py": (
             "import gymnasium\nimport numpy\nimport torch\n\n"
             'LIBRARY = "libmcbot.so"\n'
         ),
@@ -499,18 +523,23 @@ def self_test() -> int:
         "no row of the dependency matrix",
     )
     expect(
+        "mc_cli cannot reach mc_proto outside the login command",
+        {"packages/mc_cli/src/leak.blood": "namespace mc_cli\n\npub fn leak() -> u32 {\n    mc_proto.abi()\n}\n"},
+        "references mc_proto.*",
+    )
+    expect(
         "mc_cli cannot import the SDK",
-        {"packages/mc_cli/src/leak.py": "import mcbot_sdk\n"},
-        "imports Python module mcbot_sdk",
+        {"packages/mc_cli/src/leak.py": "import bloodcraft_sdk\n"},
+        "imports Python module bloodcraft_sdk",
     )
     expect(
         "the SDK cannot reach Blood source",
-        {"sdk/python/src/mcbot_sdk/leak.py": 'SOURCE = "mc_core.blood"\n'},
+        {"sdk/python/src/bloodcraft_sdk/leak.py": 'SOURCE = "mc_core.blood"\n'},
         "mentions .blood",
     )
     expect(
         "the SDK cannot import an unlisted third-party package",
-        {"sdk/python/src/mcbot_sdk/leak.py": "import requests\n"},
+        {"sdk/python/src/bloodcraft_sdk/leak.py": "import requests\n"},
         "imports requests",
     )
     expect(
@@ -520,7 +549,7 @@ def self_test() -> int:
     )
     expect(
         "the SDK cannot include a non-ABI header",
-        {"sdk/python/src/mcbot_sdk/leak.py": '#include "mcbot_internal.h"\n'},
+        {"sdk/python/src/bloodcraft_sdk/leak.py": '#include "mcbot_internal.h"\n'},
         "the SDK may use",
     )
     expect(

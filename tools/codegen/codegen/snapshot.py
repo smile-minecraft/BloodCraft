@@ -6,8 +6,10 @@ MIT) and renders Blood tables:
   protocol.blood   packet ids per connection state and direction, plus the
                    packet field schema as an indexed type graph
   blocks.blood     one compact state-id range per block
-  entities.blood   entity type ids
+  entities.blood   entity type ids, classes and bounding boxes
+  items.blood      item ids, names and stack sizes
   particles.blood  particle type ids
+  recipes.blood    crafting-grid recipes as item ids
 
 The snapshot is verified against its SHA256SUMS before anything is rendered, so
 a modified or incomplete data file fails instead of producing different output.
@@ -24,7 +26,15 @@ import re
 from dataclasses import dataclass
 from typing import cast
 
-SNAPSHOT_FILES = ("blocks.json", "entities.json", "particles.json", "protocol.json", "version.json")
+SNAPSHOT_FILES = (
+    "blocks.json",
+    "entities.json",
+    "items.json",
+    "particles.json",
+    "protocol.json",
+    "recipes.json",
+    "version.json",
+)
 EXPECTED_PROTOCOL_VERSION = 775
 EXPECTED_MINECRAFT_VERSION = "26.1"
 
@@ -101,6 +111,21 @@ FLAG_BUFFER_COUNT_FIXED = 1
 FLAG_FIELD_ANON = 1
 
 
+# minecraft-data's entity `type`, numbered by position in the generated table.
+ENTITY_CLASSES = (
+    "other",
+    "player",
+    "projectile",
+    "living",
+    "mob",
+    "hostile",
+    "animal",
+    "passive",
+    "ambient",
+    "water_creature",
+)
+
+
 class SnapshotError(Exception):
     """The snapshot is missing, corrupt, or does not match the pinned version."""
 
@@ -119,6 +144,28 @@ class EntityEntry:
     id: int
     internal_id: int
     name: str
+    kind: str
+    width: float
+    height: float
+
+
+@dataclass(frozen=True)
+class ItemEntry:
+    id: int
+    name: str
+    stack_size: int
+
+
+@dataclass(frozen=True)
+class RecipeEntry:
+    """One crafting-grid recipe. `width` is 0 for a shapeless recipe; an empty
+    cell of a shaped one is item 0 (air)."""
+
+    result: int
+    count: int
+    width: int
+    height: int
+    cells: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -138,6 +185,8 @@ class Snapshot:
     minecraft_version: str
     blocks: tuple[BlockEntry, ...]
     entities: tuple[EntityEntry, ...]
+    items: tuple[ItemEntry, ...]
+    recipes: tuple[RecipeEntry, ...]
     particles: tuple[ParticleEntry, ...]
     protocol: dict
 
@@ -311,12 +360,89 @@ def _parse_entities(raw: object) -> tuple[EntityEntry, ...]:
         seen_ids.add(entity_id)
         seen_internal.add(internal_id)
         seen_names.add(name)
-        entries.append(EntityEntry(entity_id, internal_id, name))
+        kind = _name(item.get("type"), where + ".type")
+        _require(kind in ENTITY_CLASSES, f"{where}: unknown entity type {kind!r}")
+        width = _extent(item.get("width"), where + ".width")
+        height = _extent(item.get("height"), where + ".height")
+        entries.append(EntityEntry(entity_id, internal_id, name, kind, width, height))
     entries.sort(key=lambda entry: entry.id)
     _require(
         [entry.id for entry in entries] == list(range(len(entries))),
         "entities.json: entity ids must be contiguous from 0",
     )
+    return tuple(entries)
+
+
+def _extent(value: object, where: str) -> float:
+    _require(type(value) in (int, float), f"{where}: expected a number")
+    extent = float(cast(float, value))
+    _require(0.0 <= extent <= 64.0, f"{where}: {extent} is not a plausible size")
+    return extent
+
+
+def _parse_items(raw: object) -> tuple[ItemEntry, ...]:
+    _require(isinstance(raw, list) and raw, "items.json: expected a non-empty list")
+    assert isinstance(raw, list)
+    entries: list[ItemEntry] = []
+    seen_names: set[str] = set()
+    for index, item in enumerate(raw):
+        where = f"items.json[{index}]"
+        _require(isinstance(item, dict), f"{where}: expected an object")
+        assert isinstance(item, dict)
+        item_id = _int(item.get("id"), where + ".id")
+        name = _name(item.get("name"), where + ".name")
+        stack_size = _int(item.get("stackSize"), where + ".stackSize")
+        _require(1 <= stack_size <= 99, f"{where}: stackSize {stack_size} is not 1..99")
+        _require(name not in seen_names, f"{where}: duplicate name {name}")
+        seen_names.add(name)
+        entries.append(ItemEntry(item_id, name, stack_size))
+    entries.sort(key=lambda entry: entry.id)
+    _require(
+        [entry.id for entry in entries] == list(range(len(entries))),
+        "items.json: item ids must be contiguous from 0",
+    )
+    _require(entries[0].name == "air" and len(entries) <= 0xFFFF, "items.json: item 0 must be air")
+    return tuple(entries)
+
+
+def _parse_recipes(raw: object, item_count: int) -> tuple[RecipeEntry, ...]:
+    _require(isinstance(raw, dict) and raw, "recipes.json: expected a non-empty object")
+    assert isinstance(raw, dict)
+
+    def item_id(value: object, where: str) -> int:
+        found = _int(value, where)
+        _require(0 < found < item_count, f"{where}: item {found} does not exist")
+        return found
+
+    entries: list[RecipeEntry] = []
+    for key in raw:
+        _require(isinstance(key, str) and key.isdigit(), f"recipes.json: bad key {key!r}")
+    for key in sorted(raw, key=int):
+        _require(isinstance(raw[key], list) and raw[key], f"recipes.json[{key}]: expected recipes")
+        for index, recipe in enumerate(raw[key]):
+            where = f"recipes.json[{key}][{index}]"
+            _require(isinstance(recipe, dict), f"{where}: expected an object")
+            result = recipe.get("result")
+            _require(isinstance(result, dict), f"{where}.result: expected an object")
+            product = item_id(result.get("id"), where + ".result.id")
+            _require(product == int(key), f"{where}: result {product} is filed under {key}")
+            count = _int(result.get("count"), where + ".result.count")
+            _require(1 <= count <= 99, f"{where}: result count {count} is not 1..99")
+            _require(("inShape" in recipe) != ("ingredients" in recipe), f"{where}: shaped or shapeless")
+            if "inShape" in recipe:
+                rows = recipe["inShape"]
+                _require(isinstance(rows, list) and 1 <= len(rows) <= 3, f"{where}: bad shape")
+                _require(all(isinstance(row, list) for row in rows), f"{where}: bad shape")
+                width, height = len(rows[0]), len(rows)
+                _require(1 <= width <= 3 and all(len(row) == width for row in rows), f"{where}: bad shape")
+                cells = tuple(0 if c is None else item_id(c, where) for row in rows for c in row)
+            else:
+                width, height = 0, 0
+                listed = recipe["ingredients"]
+                _require(isinstance(listed, list) and 1 <= len(listed) <= 9, f"{where}: bad ingredients")
+                cells = tuple(item_id(c, where) for c in listed)
+            _require(any(cells), f"{where}: the recipe needs nothing")
+            entries.append(RecipeEntry(product, count, width, height, cells))
     return tuple(entries)
 
 
@@ -353,6 +479,8 @@ def load_snapshot(directory: pathlib.Path) -> Snapshot:
     protocol_version, minecraft_version = _parse_version(_load_json(directory, "version.json"))
     blocks = _parse_blocks(_load_json(directory, "blocks.json"))
     entities = _parse_entities(_load_json(directory, "entities.json"))
+    items = _parse_items(_load_json(directory, "items.json"))
+    recipes = _parse_recipes(_load_json(directory, "recipes.json"), len(items))
     particles = _parse_particles(_load_json(directory, "particles.json"))
     protocol_raw = _load_json(directory, "protocol.json")
     _require(isinstance(protocol_raw, dict), "protocol.json: expected an object")
@@ -367,6 +495,8 @@ def load_snapshot(directory: pathlib.Path) -> Snapshot:
         minecraft_version=minecraft_version,
         blocks=blocks,
         entities=entities,
+        items=items,
+        recipes=recipes,
         particles=particles,
         protocol=protocol,
     )
@@ -1224,8 +1354,93 @@ def _render_entities(snapshot: Snapshot) -> str:
             f"id: {entity.id}u16, internal_id: {entity.internal_id}u16, "
             f"name_off: {off}u32, name_len: {length}u16 }},"
         )
+    lines += ["]", "", "/// What minecraft-data calls the entity's type."]
+    lines += [
+        f"pub const ENTITY_CLASS_{name.upper()}: u8 = {code}u8" for code, name in enumerate(ENTITY_CLASSES)
+    ]
+    lines += [
+        "",
+        "/// The bounding box and class of each entity type, indexed by type id.",
+        "@derive(Copy)",
+        "pub struct EntityBody {",
+        "    pub class: u8",
+        "    pub width: f64",
+        "    pub height: f64",
+        "}",
+        "",
+        f"pub const ENTITY_BODIES: [EntityBody; {len(entries)}] = [",
+    ]
+    for entity, _, _ in entries:
+        lines.append(
+            "    EntityBody { "
+            f"class: {ENTITY_CLASSES.index(entity.kind)}u8, "
+            f"width: {entity.width!r}f64, height: {entity.height!r}f64 }},"
+        )
     lines.append("]")
     lines.append("")
+    return "\n".join(lines)
+
+
+def _render_items(snapshot: Snapshot) -> str:
+    strings = _Strings()
+    for item in snapshot.items:
+        strings.add(item.name)
+    lines = _header(snapshot)
+    lines += [
+        f"pub const ITEM_COUNT: u32 = {len(snapshot.items)}u32",
+        "",
+        "/// Every item name in id order, one per line: line n names item n.",
+        f'pub const ITEM_NAMES: str = "{strings.literal()}"',
+        "",
+        "/// The largest stack of each item, indexed by item id.",
+        f"pub const ITEM_STACK_SIZES: [u8; {len(snapshot.items)}] = [",
+    ]
+    lines += _number_rows([item.stack_size for item in snapshot.items], "u8")
+    lines += ["]", ""]
+    return "\n".join(lines)
+
+
+def _number_rows(values: list[int], suffix: str) -> list[str]:
+    return [
+        "    " + " ".join(f"{value}{suffix}," for value in values[at : at + 16])
+        for at in range(0, len(values), 16)
+    ]
+
+
+def _render_recipes(snapshot: Snapshot) -> str:
+    cells: list[int] = []
+    rows: list[str] = []
+    for recipe in snapshot.recipes:
+        rows.append(
+            "    CraftingRecipe { "
+            f"result: {recipe.result}u16, count: {recipe.count}u8, "
+            f"width: {recipe.width}u8, height: {recipe.height}u8, "
+            f"cell_off: {len(cells)}u32, cell_len: {len(recipe.cells)}u8 }},"
+        )
+        cells.extend(recipe.cells)
+    lines = _header(snapshot)
+    lines += [
+        "/// One crafting-grid recipe. A shaped recipe lists `width * height` cells row",
+        "/// by row with item 0 for an empty cell; a shapeless one has width 0 and lists",
+        "/// its ingredients. Recipes are ordered by result id.",
+        "@derive(Copy)",
+        "pub struct CraftingRecipe {",
+        "    pub result: u16",
+        "    pub count: u8",
+        "    pub width: u8",
+        "    pub height: u8",
+        "    pub cell_off: u32",
+        "    pub cell_len: u8",
+        "}",
+        "",
+        f"pub const CRAFTING_RECIPES: [CraftingRecipe; {len(rows)}] = [",
+        *rows,
+        "]",
+        "",
+        f"pub const CRAFTING_CELLS: [u16; {len(cells)}] = [",
+    ]
+    lines += _number_rows(cells, "u16")
+    lines += ["]", ""]
     return "\n".join(lines)
 
 
@@ -1501,7 +1716,9 @@ def generate_snapshot(directory: pathlib.Path) -> SnapshotOutputs:
             "protocol.blood": _render_protocol(protocol),
             "blocks.blood": _render_blocks(snapshot),
             "entities.blood": _render_entities(snapshot),
+            "items.blood": _render_items(snapshot),
             "particles.blood": _render_particles(snapshot),
+            "recipes.blood": _render_recipes(snapshot),
         },
         snapshot=snapshot,
         protocol=protocol,

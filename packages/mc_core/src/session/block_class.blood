@@ -1,0 +1,88 @@
+namespace mc_core
+
+/// Vanilla blocks whose bounding box is empty: they stop no movement. Taken
+/// from the 26.1 block snapshot used by the generator; update it together with
+/// `tools/codegen/spec/26.1/blocks.json`.
+const NON_SOLID_BLOCKS: str = "air\noak_sapling\nspruce_sapling\nbirch_sapling\njungle_sapling\nacacia_sapling\ncherry_sapling\ndark_oak_sapling\npale_oak_sapling\nmangrove_propagule\nlava\npowered_rail\ndetector_rail\ncobweb\nshort_grass\nfern\ndead_bush\nbush\nshort_dry_grass\ntall_dry_grass\nmoving_piston\ndandelion\ngolden_dandelion\ntorchflower\npoppy\nblue_orchid\nallium\nazure_bluet\nred_tulip\norange_tulip\nwhite_tulip\npink_tulip\noxeye_daisy\ncornflower\nwither_rose\nlily_of_the_valley\nbrown_mushroom\nred_mushroom\ntorch\nwall_torch\nfire\nsoul_fire\nredstone_wire\nwheat\noak_sign\nspruce_sign\nbirch_sign\nacacia_sign\ncherry_sign\njungle_sign\ndark_oak_sign\npale_oak_sign\nmangrove_sign\nbamboo_sign\nrail\noak_wall_sign\nspruce_wall_sign\nbirch_wall_sign\nacacia_wall_sign\ncherry_wall_sign\njungle_wall_sign\ndark_oak_wall_sign\npale_oak_wall_sign\nmangrove_wall_sign\nbamboo_wall_sign\noak_hanging_sign\nspruce_hanging_sign\nbirch_hanging_sign\nacacia_hanging_sign\ncherry_hanging_sign\njungle_hanging_sign\ndark_oak_hanging_sign\npale_oak_hanging_sign\ncrimson_hanging_sign\nwarped_hanging_sign\nmangrove_hanging_sign\nbamboo_hanging_sign\nlever\nstone_pressure_plate\noak_pressure_plate\nspruce_pressure_plate\nbirch_pressure_plate\njungle_pressure_plate\nacacia_pressure_plate\ncherry_pressure_plate\ndark_oak_pressure_plate\npale_oak_pressure_plate\nmangrove_pressure_plate\nbamboo_pressure_plate\nredstone_torch\nredstone_wall_torch\nstone_button\nsnow\ncactus_flower\nsugar_cane\nsoul_torch\nsoul_wall_torch\ncopper_torch\ncopper_wall_torch\nnether_portal\nattached_pumpkin_stem\nattached_melon_stem\npumpkin_stem\nmelon_stem\nvine\nglow_lichen\nresin_clump\nnether_wart\nend_portal\ntripwire_hook\ntripwire\ncarrots\npotatoes\noak_button\nspruce_button\nbirch_button\njungle_button\nacacia_button\ncherry_button\ndark_oak_button\npale_oak_button\nmangrove_button\nbamboo_button\nlight_weighted_pressure_plate\nheavy_weighted_pressure_plate\nactivator_rail\nlight\nsunflower\nlilac\nrose_bush\npeony\ntall_grass\nlarge_fern\nwhite_banner\norange_banner\nmagenta_banner\nlight_blue_banner\nyellow_banner\nlime_banner\npink_banner\ngray_banner\nlight_gray_banner\ncyan_banner\npurple_banner\nblue_banner\nbrown_banner\ngreen_banner\nred_banner\nblack_banner\nwhite_wall_banner\norange_wall_banner\nmagenta_wall_banner\nlight_blue_wall_banner\nyellow_wall_banner\nlime_wall_banner\npink_wall_banner\ngray_wall_banner\nlight_gray_wall_banner\ncyan_wall_banner\npurple_wall_banner\nblue_wall_banner\nbrown_wall_banner\ngreen_wall_banner\nred_wall_banner\nblack_wall_banner\ntorchflower_crop\npitcher_plant\nbeetroots\nend_gateway\nstructure_void\ndead_tube_coral\ndead_brain_coral\ndead_bubble_coral\ndead_fire_coral\ndead_horn_coral\ntube_coral\nbrain_coral\nbubble_coral\nfire_coral\nhorn_coral\ndead_tube_coral_fan\ndead_brain_coral_fan\ndead_bubble_coral_fan\ndead_fire_coral_fan\ndead_horn_coral_fan\ntube_coral_fan\nbrain_coral_fan\nbubble_coral_fan\nfire_coral_fan\nhorn_coral_fan\ndead_tube_coral_wall_fan\ndead_brain_coral_wall_fan\ndead_bubble_coral_wall_fan\ndead_fire_coral_wall_fan\ndead_horn_coral_wall_fan\ntube_coral_wall_fan\nbrain_coral_wall_fan\nbubble_coral_wall_fan\nfire_coral_wall_fan\nhorn_coral_wall_fan\nbamboo_sapling\nvoid_air\ncave_air\nsweet_berry_bush\nwarped_fungus\nwarped_roots\nnether_sprouts\ncrimson_fungus\nweeping_vines\nweeping_vines_plant\ntwisting_vines\ntwisting_vines_plant\ncrimson_roots\ncrimson_pressure_plate\nwarped_pressure_plate\ncrimson_button\nwarped_button\ncrimson_sign\nwarped_sign\ncrimson_wall_sign\nwarped_wall_sign\npolished_blackstone_pressure_plate\npolished_blackstone_button\npowder_snow\nsculk_vein\ncave_vines\ncave_vines_plant\nspore_blossom\npink_petals\nwildflowers\nleaf_litter\nbig_dripleaf_stem\nsmall_dripleaf\nhanging_roots\nfrogspawn\npale_hanging_moss\nopen_eyeblossom\nclosed_eyeblossom\nfirefly_bush"
+
+/// Maps vanilla block-state ids (the ids chunk palettes and block change
+/// packets carry) onto the physics layer's small block vocabulary.
+pub struct BlockClass {
+    /// One entry per state id. Physics and route search ask for thousands of
+    /// cells a tick, so this is an index and not a map.
+    by_state: Vec<u32>,
+}
+
+/// The physics state one vanilla block name stands for. Fluid and special
+/// blocks are matched by name; everything whose vanilla bounding box is empty
+/// becomes air; the rest is a full stone cube. Slabs, stairs, fences and
+/// trapdoors have no per-state shape table here yet, so they fall into the
+/// full-cube approximation.
+fn classify_block(name: str, non_solid: Vec<str>) -> u32 {
+    if name == "water" || name == "bubble_column" || name == "kelp" || name == "kelp_plant"
+        || name == "seagrass" || name == "tall_seagrass" {
+        return physics.BLOCK_WATER
+    }
+    if name == "lava" {
+        return physics.BLOCK_LAVA
+    }
+    if name == "ice" {
+        return physics.BLOCK_ICE
+    }
+    if name == "packed_ice" {
+        return physics.BLOCK_PACKED_ICE
+    }
+    if name == "blue_ice" {
+        return physics.BLOCK_BLUE_ICE
+    }
+    if name == "slime_block" {
+        return physics.BLOCK_SLIME
+    }
+    if name == "soul_sand" {
+        return physics.BLOCK_SOUL_SAND
+    }
+    if name == "honey_block" {
+        return physics.BLOCK_HONEY
+    }
+    if name == "cobweb" {
+        return physics.BLOCK_COBWEB
+    }
+    let i = 0u64
+    while i < non_solid.len() {
+        if non_solid[i] == name {
+            return physics.BLOCK_AIR
+        }
+        i = i + 1u64
+    }
+    physics.BLOCK_STONE
+}
+
+/// Builds the vanilla-state to physics-state table once, from the generated
+/// block names and state ranges.
+pub fn BlockClass.new() -> BlockClass {
+    let non_solid = std.text.split(NON_SOLID_BLOCKS, "\n")
+    let kinds = [classify_block(name, non_solid) for name in std.text.split(mc_proto.BLOCK_NAMES, "\n")]
+    let states = 0u64
+    for range in mc_proto.BLOCK_STATE_RANGES {
+        let end = std.u16.to_u64(range.max_state) + 1u64
+        if end > states { states = end }
+    }
+    let by_state = Vec.with_capacity<u32>(states)
+    for _ in 0u64..states {
+        by_state.push(physics.BLOCK_STONE)
+    }
+    for range in mc_proto.BLOCK_STATE_RANGES {
+        let block = std.u16.to_u64(range.block)
+        let kind = if block < kinds.len() { kinds[block] } else { physics.BLOCK_STONE }
+        for state in std.u16.to_u64(range.min_state)..std.u16.to_u64(range.max_state) + 1u64 {
+            by_state[state] = kind
+        }
+    }
+    BlockClass { by_state: by_state }
+}
+
+/// The physics state for a vanilla block-state id; unknown ids read as stone.
+pub fn BlockClass.state_of(c: BlockClass, vanilla_state: u32) -> u32 {
+    let at = std.u32.to_u64(vanilla_state)
+    if at < c.by_state.len() { c.by_state[at] } else { physics.BLOCK_STONE }
+}

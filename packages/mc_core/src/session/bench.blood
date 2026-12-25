@@ -1,0 +1,198 @@
+namespace mc_core
+
+// Rerunnable costs of the parts of a session tick, without a server. Run with:
+//   blood bench -k bench_session
+// The whole tick on a live server is measured by benchmarks/tick_cpu.py.
+
+/// 5 x 5 chunk columns of rolling ground: stone below y = 64 and, on a quarter
+/// of the cells, one or two more blocks, which is about as uneven as a forest
+/// floor. The cell the search is sent to is walled in, so it never ends early.
+fn bench_world() -> WorldSession {
+    let world = WorldSession.new()
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Login {
+        dimension: 0u32, name: "minecraft:overworld", entity_id: 1i32,
+    })
+    let data: Vec<u8> = []
+    for section in 0u64..24u64 {
+        data.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, if section < 8u64 { 1u8 } else { 0u8 }, 0u8, 0u8])
+    }
+    for cx in -2i32..3i32 {
+        for cz in -2i32..3i32 {
+            let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Chunk(mc_proto.PlayMapChunk {
+                x: cx, z: cz,
+                heightmaps: Vec.new<mc_proto.PlayHeightmap>(),
+                chunk_data: data.clone(),
+                block_entities: Vec.new<mc_proto.PlayBlockEntity>(),
+                sky_light_mask: Vec.new<i64>(),
+                block_light_mask: Vec.new<i64>(),
+                empty_sky_light_mask: Vec.new<i64>(),
+                empty_block_light_mask: Vec.new<i64>(),
+                sky_light: Vec.new<Vec<u8>>(),
+                block_light: Vec.new<Vec<u8>>(),
+            }))
+        }
+    }
+    for x in -32i64..48i64 {
+        for z in -32i64..48i64 {
+            let roll = ((x * 73i64 + z * 151i64) ^ (x * z * 31i64)) & 15i64
+            if roll < 4i64 && (x != 0i64 || z != 0i64) {
+                set_block(mut world, x, 64i64, z, 1u32)
+                if roll == 0i64 { set_block(mut world, x, 65i64, z, 1u32) }
+            }
+        }
+    }
+    for x in 39i64..42i64 {
+        for z in 39i64..42i64 {
+            for y in 64i64..68i64 {
+                set_block(mut world, x, y, z, if x == 40i64 && z == 40i64 && y < 66i64 { 0u32 } else { 1u32 })
+            }
+        }
+    }
+    world
+}
+
+/// One tick's worth of route search over that ground.
+pub fn bench_session_search_slice(mut b: std.perf.Bencher) -> u64 {
+    let world = bench_world()
+    let cls = BlockClass.new()
+    let start = path.Pos.new(0i32, 64i32, 0i32)
+    let goal = path.Pos.new(40i32, 64i32, 40i32)
+    let search = path.Search.new(start, goal, walk_options())
+    let done = 0u64
+    provide { path.World = SessionPathWorld(world, cls) } {
+        while b.step() {
+            // Start over before the reachable ground runs out.
+            if path.Search.expanded(search) >= 4096u64 {
+                search = path.Search.new(start, goal, walk_options())
+            }
+            let _ = path.Search.run(mut search, WALK_SEARCH_BUDGET)
+            done = done + path.Search.expanded(search)
+        }
+    }
+    done
+}
+
+/// One tick of a body that stands on that ground: gravity and collision.
+pub fn bench_session_rest_tick(mut b: std.perf.Bencher) -> u64 {
+    let world = bench_world()
+    let cls = BlockClass.new()
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Position(mc_proto.PlayPosition {
+        teleport_id: 1u32, x: 0.5, y: 64.0, z: 0.5, dx: 0.0, dy: 0.0, dz: 0.0, yaw: 0.0, pitch: 0.0, flags: 0u32,
+    }))
+    let st = walk_state_new(WalkConfig.new(0.5, 64.0, 0.5))
+    walk_sync(mut st, world)
+    let sent = 0u64
+    while b.step() {
+        sent = sent + walk_rest(mut st, world, cls).len()
+    }
+    sent
+}
+
+/// One chunk column as a server sends it over natural ground: eight sections
+/// of stone mixes on a sixteen entry palette, four on a 5 bit one, and air.
+pub fn bench_session_chunk_decode(mut b: std.perf.Bencher) -> u64 {
+    let data: Vec<u8> = []
+    for section in 0u64..24u64 {
+        data.push_bytes([16u8, 0u8, 0u8, 0u8])
+        if section < 12u64 {
+            let bits = if section < 8u64 { 4u8 } else { 5u8 }
+            let entries = if section < 8u64 { 12u8 } else { 20u8 }
+            data.push_bytes([bits, entries])
+            for entry in 0u8..entries { data.push(entry) }
+            let words = if section < 8u64 { 256u64 } else { 342u64 }
+            for w in 0..words {
+                // Indices 0..=7 only, whatever the width.
+                for byte in 0u64..8u64 { data.push(if section < 8u64 { 0x53u8 } else { 0u8 }) }
+            }
+        } else {
+            data.push_bytes([0u8, 0u8])
+        }
+        data.push_bytes([0u8, 0u8])
+    }
+    let sections = 0u64
+    while b.step() {
+        let decoded: Result<Vec<world.Section>, world.ChunkDataError> = try {
+            Result.Ok { value: world.decode_chunk_data(data.view_of(), world.Dimension.Overworld)? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        match decoded {
+            Result.Ok { value: list } => { sections = sections + list.len() }
+            Result.Err { .. } => (),
+        }
+    }
+    sections
+}
+
+/// A 3 x 3 chunk overworld floor at y = 63 with a few emitting blocks near
+/// spawn: torches, a lit campfire, powered redstone and a nether portal.
+fn bench_ambient_world() -> WorldSession {
+    let world = WorldSession.new()
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Login {
+        dimension: 0u32, name: "minecraft:overworld", entity_id: 1i32,
+    })
+    let data: Vec<u8> = []
+    for section in 0u64..24u64 {
+        data.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    }
+    for cx in -1i32..2i32 {
+        for cz in -1i32..2i32 {
+            let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Chunk(mc_proto.PlayMapChunk {
+                x: cx, z: cz,
+                heightmaps: Vec.new<mc_proto.PlayHeightmap>(),
+                chunk_data: data.clone(),
+                block_entities: Vec.new<mc_proto.PlayBlockEntity>(),
+                sky_light_mask: Vec.new<i64>(),
+                block_light_mask: Vec.new<i64>(),
+                empty_sky_light_mask: Vec.new<i64>(),
+                empty_block_light_mask: Vec.new<i64>(),
+                sky_light: Vec.new<Vec<u8>>(),
+                block_light: Vec.new<Vec<u8>>(),
+            }))
+        }
+    }
+    for x in -16i64..16i64 {
+        for z in -16i64..16i64 {
+            set_block(mut world, x, 63i64, z, 1u32)
+        }
+    }
+    for i in -4i64..4i64 {
+        set_block(mut world, i * 3i64, 64i64, 4i64, 3370u32)
+    }
+    set_block(mut world, 4i64, 64i64, 8i64, 20880u32)
+    set_block(mut world, 6i64, 64i64, -6i64, 5180u32)
+    set_block(mut world, 0i64, 64i64, -10i64, 7017u32)
+    world
+}
+
+/// One full rebuild of the ambient block list around a fixed player position.
+pub fn bench_ambient_rebuild(mut b: std.perf.Bencher) -> u64 {
+    let world = bench_ambient_world()
+    let found = 0u64
+    let cache = AmbientCache.new()
+    let tick = 0u32
+    while b.step() {
+        tick = tick + AMBIENT_REFRESH_PERIOD
+        AmbientCache.refresh(mut cache, world, 0.5f64, 64.0f64, 0.5f64, particles.DEFAULT_AMBIENT_RADIUS, tick)
+        found = found + AmbientCache.len(cache)
+    }
+    found
+}
+
+/// One ordinary tick's ambient work when nothing changed: the refresh check
+/// plus the cached scan the synthesizer asks for, without a rebuild.
+pub fn bench_ambient_tick(mut b: std.perf.Bencher) -> u64 {
+    let world = bench_ambient_world()
+    let cache = AmbientCache.new()
+    AmbientCache.refresh(mut cache, world, 0.5f64, 64.0f64, 0.5f64, particles.DEFAULT_AMBIENT_RADIUS, 1u32)
+    let empty = particles.BlockSample {
+        x: 0i32, y: 0i32, z: 0i32, block: particles.BLOCK_UNKNOWN, flags: 0u8,
+    }
+    let out = [empty; 256]
+    let seen = 0u64
+    while b.step() {
+        AmbientCache.refresh(mut cache, world, 0.5f64, 64.0f64, 0.5f64, particles.DEFAULT_AMBIENT_RADIUS, 1u32)
+        seen = seen + AmbientCache.scan(cache, 0.5f64, 64.0f64, 0.5f64, particles.DEFAULT_AMBIENT_RADIUS, mut out)
+    }
+    seen
+}

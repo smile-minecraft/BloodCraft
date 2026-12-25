@@ -1,0 +1,550 @@
+namespace mc_core
+
+// Fake-server rehearsal harness for \`scripted.blood\`: an in-memory endpoint
+// pair with a fake server whose frames are chosen by the caller, so the
+// scripted engine and the CLI's diff-test comparison can be driven end to end
+// without a network or a real server. Only the memory transport is used.
+
+/// Heartbeat the rehearsal session waits for a server frame before ticking.
+const SCRIPT_FAKE_HEARTBEAT_NS: u64 = 60_000_000_000u64
+
+/// How long the fake server blocks on one read before looping again.
+const SCRIPT_FAKE_POLL_NS: u64 = 20_000_000u64
+
+/// The player window slot count a vanilla server sends for window 0.
+const SCRIPT_FAKE_WINDOW_SLOTS: u64 = 46u64
+
+/// One stack the fake server puts in the player's own window. Slots 9..44 are
+/// the player's 36 main and hotbar slots, as window items number them.
+@derive(Copy, Eq)
+pub struct ScriptFakeStack {
+    pub slot: u8
+    pub item: u32
+    pub count: u32
+}
+
+/// The particle kinds a fake server can burst. Each lands in a different
+/// snapshot kind so a diff can tell them apart.
+@derive(Copy, Eq)
+pub enum ScriptFakeParticle {
+    Flame
+    Smoke
+    Crit
+    Heart
+}
+
+/// What the fake server says and when: \`welcome\` frames right after the
+/// connection opens, then one batch of frames for the first packet of each
+/// kind the bot sends. \`hang_up_on_*\` closes the server end instead of
+/// replying, which the bot sees as a dropped connection.
+pub struct ScriptFakePlan {
+    pub welcome: Vec<Vec<u8>>
+    pub hang_up_on_welcome: bool
+    pub on_look: Vec<Vec<u8>>
+    pub hang_up_on_look: bool
+    pub on_dig: Vec<Vec<u8>>
+    pub hang_up_on_dig: bool
+    pub on_place: Vec<Vec<u8>>
+    pub hang_up_on_place: bool
+}
+
+/// A plan where the fake server says nothing and stays connected.
+pub fn ScriptFakePlan.new() -> ScriptFakePlan {
+    ScriptFakePlan {
+        welcome: Vec.new<Vec<u8>>(),
+        hang_up_on_welcome: false,
+        on_look: Vec.new<Vec<u8>>(),
+        hang_up_on_look: false,
+        on_dig: Vec.new<Vec<u8>>(),
+        hang_up_on_dig: false,
+        on_place: Vec.new<Vec<u8>>(),
+        hang_up_on_place: false,
+    }
+}
+
+/// Sets the frames sent as soon as the connection opens.
+pub fn ScriptFakePlan.welcome(move plan: ScriptFakePlan, move frames: Vec<Vec<u8>>) -> ScriptFakePlan {
+    plan.welcome = frames
+    plan
+}
+
+/// Sets the frames sent once the bot sends its first look packet.
+pub fn ScriptFakePlan.on_look(move plan: ScriptFakePlan, move frames: Vec<Vec<u8>>) -> ScriptFakePlan {
+    plan.on_look = frames
+    plan
+}
+
+/// Sets the frames sent once the bot starts digging.
+pub fn ScriptFakePlan.on_dig(move plan: ScriptFakePlan, move frames: Vec<Vec<u8>>) -> ScriptFakePlan {
+    plan.on_dig = frames
+    plan
+}
+
+/// Sets the frames sent once the bot uses an item on a block.
+pub fn ScriptFakePlan.on_place(move plan: ScriptFakePlan, move frames: Vec<Vec<u8>>) -> ScriptFakePlan {
+    plan.on_place = frames
+    plan
+}
+
+/// Drops the connection immediately after sending `welcome`.
+pub fn ScriptFakePlan.hang_up_on_welcome(move plan: ScriptFakePlan) -> ScriptFakePlan {
+    plan.hang_up_on_welcome = true
+    plan
+}
+
+/// Drops the connection instead of answering the first look packet.
+pub fn ScriptFakePlan.hang_up_on_look(move plan: ScriptFakePlan) -> ScriptFakePlan {
+    plan.hang_up_on_look = true
+    plan
+}
+
+/// Drops the connection instead of answering the first dig packet.
+pub fn ScriptFakePlan.hang_up_on_dig(move plan: ScriptFakePlan) -> ScriptFakePlan {
+    plan.hang_up_on_dig = true
+    plan
+}
+
+/// Drops the connection instead of answering the first use-item packet.
+pub fn ScriptFakePlan.hang_up_on_place(move plan: ScriptFakePlan) -> ScriptFakePlan {
+    plan.hang_up_on_place = true
+    plan
+}
+
+priv fn script_fake_framed(body: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let _ = mc_proto.put_frame(mut out, body.view_of())
+    out
+}
+
+priv fn script_fake_login_success() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes([25u8, 2u8, 160u8, 30u8, 56u8, 67u8, 229u8, 33u8, 57u8, 152u8, 149u8, 138u8, 244u8, 89u8, 128u8, 14u8, 77u8, 17u8, 6u8, 80u8, 108u8, 97u8, 121u8, 101u8, 114u8, 0u8])
+    out
+}
+
+priv fn script_fake_finish_configuration() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes([1u8, 3u8])
+    out
+}
+
+priv fn script_fake_play_login(name: str) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_LOGIN_ID))
+    let names = Vec.new<str>()
+    names.push(name.clone())
+    let written: Result<u64, mc_proto.PlayError> = try {
+        Result.Ok { value: mc_proto.put_play_login(mut body, mc_proto.PlayLogin {
+            entity_id: 1i32,
+            is_hardcore: false,
+            world_names: names,
+            max_players: 20u32,
+            view_distance: 10u32,
+            simulation_distance: 10u32,
+            reduced_debug_info: false,
+            enable_respawn_screen: true,
+            do_limited_crafting: false,
+            world_state: mc_proto.PlaySpawnInfo {
+                dimension: 0u32,
+                name: name.clone(),
+                hashed_seed: 0i64,
+                gamemode: mc_proto.PlayGamemode.Survival,
+                previous_gamemode: 255u8,
+                is_debug: false,
+                is_flat: false,
+                death: Option.None,
+                portal_cooldown: 0u32,
+                sea_level: 63u32,
+            },
+            enforces_secure_chat: false,
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match written {
+        Result.Ok { .. } => script_fake_framed(body),
+        Result.Err { .. } => Vec.new<u8>(),
+    }
+}
+
+priv fn script_fake_push_fill(mut out: Vec<u8>, state: u8) {
+    out.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, state, 0u8, 0u8])
+}
+
+/// A 24-section Overworld column: stone below y = 64, air above.
+priv fn script_fake_column() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let section = 0u64
+    while section < 24u64 {
+        if section <= 7u64 {
+            script_fake_push_fill(mut out, 1u8)
+        } else {
+            script_fake_push_fill(mut out, 0u8)
+        }
+        section = section + 1u64
+    }
+    out
+}
+
+priv fn script_fake_map_chunk(cx: i32, cz: i32, move data: Vec<u8>) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_MAP_CHUNK_ID))
+    let written: Result<u64, mc_proto.PlayError> = try {
+        Result.Ok { value: mc_proto.put_play_map_chunk(mut body, mc_proto.PlayMapChunk {
+            x: cx,
+            z: cz,
+            heightmaps: Vec.new<mc_proto.PlayHeightmap>(),
+            chunk_data: data,
+            block_entities: Vec.new<mc_proto.PlayBlockEntity>(),
+            sky_light_mask: Vec.new<i64>(),
+            block_light_mask: Vec.new<i64>(),
+            empty_sky_light_mask: Vec.new<i64>(),
+            empty_block_light_mask: Vec.new<i64>(),
+            sky_light: Vec.new<Vec<u8>>(),
+            block_light: Vec.new<Vec<u8>>(),
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match written {
+        Result.Ok { .. } => script_fake_framed(body),
+        Result.Err { .. } => Vec.new<u8>(),
+    }
+}
+
+/// \`position\` teleporting the player to (x, y, z) with teleport id 7.
+pub fn script_fake_position(x: f64, y: f64, z: f64) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_POSITION_ID))
+    let _ = mc_proto.put_play_position(mut body, mc_proto.PlayPosition {
+        teleport_id: 7u32,
+        x: x,
+        y: y,
+        z: z,
+        dx: 0.0,
+        dy: 0.0,
+        dz: 0.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        flags: 0u32,
+    })
+    script_fake_framed(body)
+}
+
+/// Login, configuration, join, one ground column and the spawn teleport: the
+/// frames a fake server sends to put a fullbot of one dimension in play.
+pub fn script_fake_login(x: f64, y: f64, z: f64) -> Vec<Vec<u8>> {
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(script_fake_login_success())
+    frames.push(script_fake_finish_configuration())
+    frames.push(script_fake_play_login("minecraft:overworld"))
+    frames.push(script_fake_map_chunk(0i32, 0i32, script_fake_column()))
+    frames.push(script_fake_position(x, y, z))
+    frames.push(script_fake_items(Vec.new<ScriptFakeStack>()))
+    frames
+}
+
+/// A \`block_change\` frame for one world coordinate.
+pub fn script_fake_block_change(x: i32, y: i32, z: i32, state: u32) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_BLOCK_CHANGE_ID))
+    let written: Result<u64, mc_proto.PlayError> = try {
+        Result.Ok { value: mc_proto.put_play_block_change(mut body, mc_proto.PlayBlockChange {
+            location: mc_proto.PlayBlockPos { x: x, y: y, z: z },
+            kind: state,
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match written {
+        Result.Ok { .. } => script_fake_framed(body),
+        Result.Err { .. } => Vec.new<u8>(),
+    }
+}
+
+/// A \`world_particles\` burst of \`amount\` particles at (x, y, z).
+pub fn script_fake_particles(x: f64, y: f64, z: f64, kind: ScriptFakeParticle, amount: i32) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_WORLD_PARTICLES_ID))
+    let particle = match kind {
+        ScriptFakeParticle.Flame => mc_proto.PlayParticle.Flame,
+        ScriptFakeParticle.Smoke => mc_proto.PlayParticle.Smoke,
+        ScriptFakeParticle.Crit => mc_proto.PlayParticle.Crit,
+        ScriptFakeParticle.Heart => mc_proto.PlayParticle.Heart,
+    }
+    let written: Result<u64, mc_proto.PlayError> = try {
+        Result.Ok { value: mc_proto.put_play_world_particles(mut body, mc_proto.PlayWorldParticles {
+            long_distance: false,
+            always_show: false,
+            x: x,
+            y: y,
+            z: z,
+            offset_x: 0.0f32,
+            offset_y: 0.0f32,
+            offset_z: 0.0f32,
+            velocity_offset: 0.0f32,
+            amount: amount,
+            particle: particle,
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match written {
+        Result.Ok { .. } => script_fake_framed(body),
+        Result.Err { .. } => Vec.new<u8>(),
+    }
+}
+
+/// A \`window_items\` frame for the player's own window holding \`stacks\`
+/// (and nothing else). Window slots are the numbers \`window_items\` uses.
+pub fn script_fake_items(stacks: Vec<ScriptFakeStack>) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_WINDOW_ITEMS_ID))
+    let items = Vec.new<mc_proto.Slot>()
+    let index = 0u64
+    while index < SCRIPT_FAKE_WINDOW_SLOTS {
+        items.push(mc_proto.Slot.empty())
+        index = index + 1u64
+    }
+    for stack in stacks {
+        let slot = std.u8.to_u64(stack.slot)
+        if slot < SCRIPT_FAKE_WINDOW_SLOTS {
+            items[slot] = mc_proto.Slot {
+                count: stack.count,
+                item_id: stack.item,
+                added: Vec.new<mc_proto.Component>(),
+                removed: Vec.new<u32>(),
+            }
+        }
+    }
+    let written: Result<u64, mc_proto.PlayError> = try {
+        Result.Ok { value: mc_proto.put_play_window_items(mut body, mc_proto.PlayWindowItems {
+            window_id: 0u32,
+            state_id: 1u32,
+            items: items,
+            carried_item: mc_proto.Slot.empty(),
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match written {
+        Result.Ok { .. } => script_fake_framed(body),
+        Result.Err { .. } => Vec.new<u8>(),
+    }
+}
+
+/// A \`kick_disconnect\` carrying \`reason\` as a text component.
+pub fn script_fake_kick(reason: str) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_KICK_DISCONNECT_ID))
+    let written: Result<u64, mc_proto.PlayError> = try {
+        Result.Ok { value: mc_proto.put_play_kick_disconnect(mut body, mc_proto.PlayKickDisconnect {
+            reason: mc_proto.Nbt.Text(reason.clone()),
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match written {
+        Result.Ok { .. } => script_fake_framed(body),
+        Result.Err { .. } => Vec.new<u8>(),
+    }
+}
+
+/// Closes a memory endpoint without the Wire service, for channel drains that
+/// only take a plain callback.
+priv fn script_fake_wire_close(move link: mc_proto.WireLink) -> () {
+    match link {
+        .Memory { tx, rx } => {
+            std.sync.Sink.close(tx)
+            std.sync.Sink.release(move tx)
+            std.sync.Receiver.release(move rx)
+        },
+        .Tcp { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let _leaked = raw
+        },
+    }
+}
+
+priv fn script_fake_send_all(link: mc_proto.WireLink, frames: Vec<Vec<u8>>) needs { mc_proto.Wire } {
+    let index = 0u64
+    while index < frames.len() {
+        let frame = frames[index]
+        let _ = mc_proto.Wire.send(link, frame.view_of())
+        index = index + 1u64
+    }
+}
+
+/// The packet id of one framed packet the bot wrote, or -1 when it does not
+/// parse as a play packet.
+priv fn script_fake_packet_id(bytes: Vec<u8>) -> i32 {
+    let decoded: Result<(mc_proto.PacketView, u64), mc_proto.Error> = try {
+        let (body, next) = mc_proto.get_frame(bytes.view_of(), 0u64, 2_000_000u64)?
+        let view = match mc_proto.packet_view(move body) {
+            Option.Some(p) => p,
+            Option.None => fail mc_proto.Error.Truncated { at: 0u64, need: 1u64, avail: 0u64 },
+        }
+        Result.Ok { value: (view, next) }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match decoded {
+        Result.Ok { value: (view, _next) } => std.u32.to_i32(view.id),
+        Result.Err { .. } => -1i32,
+    }
+}
+
+/// The plan and the server end a rehearsal hands to its serving task. A
+/// `fork` job borrows what it runs on, so the two travel as one struct whose
+/// fields the job takes rather than as two outer locals it may not move.
+priv struct ScriptFakeServing {
+    wire: mc_proto.WireLink
+    plan: ScriptFakePlan
+}
+
+/// Serves the plan on the fake server end until the bot closes its own end or
+/// the plan hangs up. Every reaction fires at most once.
+priv fn script_fake_serve(move server: mc_proto.WireLink, move plan: ScriptFakePlan) needs { mc_proto.Wire } {
+    let ScriptFakePlan {
+        welcome,
+        hang_up_on_welcome,
+        on_look,
+        hang_up_on_look,
+        on_dig,
+        hang_up_on_dig,
+        on_place,
+        hang_up_on_place,
+    } = plan
+    script_fake_send_all(server, welcome)
+    if !hang_up_on_welcome {
+        let look_armed = true
+        let dig_armed = true
+        let place_armed = true
+        let look_id = std.u16.to_u32(mc_proto.PACKET_PLAY_TO_SERVER_LOOK_ID)
+        let dig_id = std.u16.to_u32(mc_proto.PACKET_PLAY_TO_SERVER_BLOCK_DIG_ID)
+        let use_id = std.u16.to_u32(mc_proto.PACKET_PLAY_TO_SERVER_USE_ITEM_ID)
+        let place_id = std.u16.to_u32(mc_proto.PACKET_PLAY_TO_SERVER_BLOCK_PLACE_ID)
+        let serving = true
+        while serving {
+            let chunk = Vec.new<u8>()
+            match mc_proto.Wire.recv(server, SCRIPT_FAKE_POLL_NS, mut chunk) {
+                mc_proto.WireRecv.Data => {
+                    let id = script_fake_packet_id(chunk)
+                    if id == std.u32.to_i32(look_id) && look_armed {
+                        look_armed = false
+                        if hang_up_on_look {
+                            serving = false
+                        } else {
+                            script_fake_send_all(server, on_look)
+                        }
+                    } else if id == std.u32.to_i32(dig_id) && dig_armed {
+                        dig_armed = false
+                        if hang_up_on_dig {
+                            serving = false
+                        } else {
+                            script_fake_send_all(server, on_dig)
+                        }
+                    } else if (id == std.u32.to_i32(use_id) || id == std.u32.to_i32(place_id)) && place_armed {
+                        place_armed = false
+                        if hang_up_on_place {
+                            serving = false
+                        } else {
+                            script_fake_send_all(server, on_place)
+                        }
+                    }
+                },
+                mc_proto.WireRecv.Timeout => (),
+                _ => serving = false,
+            }
+        }
+    }
+    mc_proto.Wire.close(move server)
+}
+
+/// Runs one script on the client end against a plan with an optional session
+/// deadline in nanoseconds from now, closing the client end afterwards.
+pub fn script_fake_drive_deadline(
+    move link: mc_proto.WireLink, deadline_ns: Option<u64>, steps: [ScriptStep],
+) -> ScriptRecord
+    needs { mc_proto.Wire, std.tasks.Tasks, std.sys.Clock } {
+    let user = script_login_user(steps)
+    let deadline: Option<u64> = match deadline_ns {
+        Option.Some(ns) => Option.Some(std.sys.Clock.now() + ns),
+        Option.None => Option.None,
+    }
+    let answer: Result<ScriptRecord, ConnectFailure> = try {
+        Result.Ok { value: run_script_on_link(link, "localhost", 25565u16, user, SCRIPT_FAKE_HEARTBEAT_NS, deadline, steps)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    mc_proto.Wire.close(move link)
+    match answer {
+        Result.Ok { value: record } => record,
+        Result.Err { error } => ScriptRecord { ok: false, message: ConnectFailure.label(error), snapshots: Vec.new<ScriptSnapshot>() },
+    }
+}
+
+/// Runs one script on the client end against a plan, closing the client end
+/// afterwards. The caller has to serve the other end of `link`.
+pub fn script_fake_drive(move link: mc_proto.WireLink, steps: [ScriptStep]) -> ScriptRecord
+    needs { mc_proto.Wire, std.tasks.Tasks, std.sys.Clock } {
+    script_fake_drive_deadline(move link, Option.None, steps)
+}
+
+/// Hands the serving pair to the forked job. A `fork` job may not move an
+/// outer local, so the pair travels through a channel the job receives from.
+priv fn script_fake_hand_off(handoff: std.sync.Channel<ScriptFakeServing>, move job: ScriptFakeServing) {
+    match std.sync.Channel.try_send(handoff, move job) {
+        Result.Ok { .. } => (),
+        Result.Err { error } => match error {
+            std.sync.SendError.Full { item } => script_fake_drop_serving(move item),
+            std.sync.SendError.Closed { item } => script_fake_drop_serving(move item),
+        },
+    }
+}
+
+priv fn script_fake_drop_serving(move job: ScriptFakeServing) {
+    let ScriptFakeServing { wire, plan: _plan } = move job
+    script_fake_wire_close(move wire)
+}
+
+/// Serves a piece of work a forked job received from its handoff channel.
+priv fn script_fake_run_serving(move job: ScriptFakeServing) needs { mc_proto.Wire } {
+    let ScriptFakeServing { wire, plan } = move job
+    script_fake_serve(move wire, move plan)
+}
+
+/// Runs `steps` against the fake server described by `plan` over an in-memory
+/// connection with an optional session deadline in nanoseconds from now.
+pub fn script_fake_rehearse_deadline(
+    move plan: ScriptFakePlan, deadline_ns: Option<u64>, steps: [ScriptStep],
+) -> ScriptRecord
+    needs { std.sys.Clock, std.tasks.Tasks } {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        let handoff = std.sync.Channel.new<ScriptFakeServing>(1u64)
+        script_fake_hand_off(handoff, ScriptFakeServing { wire: server, plan: plan })
+        let record = scope {
+            let serving = fork {
+                match std.sync.Channel.try_recv(handoff) {
+                    Result.Ok { value: job } => script_fake_run_serving(move job),
+                    Result.Err { .. } => (),
+                }
+            }
+            let answered = script_fake_drive_deadline(move client, deadline_ns, steps)
+            std.tasks.Task.join_ok(move serving)
+            answered
+        }
+        std.sync.Channel.close_drain(move handoff) { move item => script_fake_drop_serving(move item) }
+        mc_proto.release_memory(move keep)
+        record
+    }
+}
+
+/// Runs `steps` against the fake server described by `plan` over an in-memory
+/// connection, with the server served on a pooled worker. Returns what the
+/// scripted session recorded.
+pub fn script_fake_rehearse(move plan: ScriptFakePlan, steps: [ScriptStep]) -> ScriptRecord
+    needs { std.sys.Clock, std.tasks.Tasks } {
+    script_fake_rehearse_deadline(move plan, Option.None, steps)
+}

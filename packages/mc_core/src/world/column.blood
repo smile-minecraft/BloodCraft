@@ -47,7 +47,7 @@ pub fn Column.max_y(c: Column) -> i64 {
 /// The (section index, block index) a world coordinate lands in, or `.None`
 /// when the point is outside this column or the dimension's build range.
 @inline
-fn resolve(c: Column, x: i64, y: i64, z: i64) -> Option<(u64, BlockIndex)> {
+fn resolve(c: view Column, x: i64, y: i64, z: i64) -> Option<(u64, BlockIndex)> {
     let .Some(si) = Dimension.section_of(c.dim, y) else { return .None }
     let cx: i64 = c.cx
     let cz: i64 = c.cz
@@ -62,7 +62,7 @@ fn resolve(c: Column, x: i64, y: i64, z: i64) -> Option<(u64, BlockIndex)> {
 
 /// The block state at a world coordinate. O(1), and nothing is allocated.
 @inline
-pub fn Column.block_at(c: Column, x: WorldCoord, y: WorldCoord, z: WorldCoord) -> Option<u32> {
+pub fn Column.block_at(c: view Column, x: WorldCoord, y: WorldCoord, z: WorldCoord) -> Option<u32> {
     let xv: i64 = x
     let yv: i64 = y
     let zv: i64 = z
@@ -130,4 +130,30 @@ pub fn Column.palette_kind_at(c: Column, y: i64) -> Option<PaletteKind> {
         return .None
     }
     .Some(Section.kind(c.sections[si]))
+}
+
+/// Every block of one section whose state is in the inclusive range
+/// `lo..=hi`, as world coordinates. A section whose palette names no such state
+/// is answered from the palette alone, which is what makes searching a whole
+/// view for one block affordable.
+pub fn Column.find_states(c: Column, section: u64, lo: u32, hi: u32) -> Vec<(i64, i64, i64)> {
+    let found: Vec<(i64, i64, i64)> = []
+    if section >= c.sections.len() || !Section.may_hold(c.sections[section], lo, hi) {
+        return found
+    }
+    let cx: i64 = c.cx
+    let cz: i64 = c.cz
+    let base = Dimension.min_y(c.dim) + section.to_i64() * 16i64
+    for raw in 0u64..SECTION_BLOCKS {
+        let i = BlockIndex(raw)
+        let state = Section.state_at(c.sections[section], i)
+        if state >= lo && state <= hi {
+            found.push((
+                cx * 16i64 + world.block_x(i).to_i64(),
+                base + world.block_y(i).to_i64(),
+                cz * 16i64 + world.block_z(i).to_i64(),
+            ))
+        }
+    }
+    found
 }

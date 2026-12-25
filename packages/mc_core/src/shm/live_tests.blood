@@ -1,0 +1,60 @@
+namespace mc_core
+
+test "nearest_attack_id ignores target_entity values above u32 range instead of truncating" {
+    let p = Pilot.new("GuardBot")
+    p.rig.walk.initialized = true
+    p.rig.walk.entity.x = 0.0
+    p.rig.walk.entity.y = 64.0
+    p.rig.walk.entity.z = 0.0
+    // Place mob 42 far away (outside 4.5 block fallback radius) so only an exact
+    // target_entity match could return 42.
+    let _ = Pilot.hear(mut p, mc_proto.PlayEvent.SpawnEntity {
+        entity_id: 42u32,
+        entity_type: 150u32,
+        x: 20.0,
+        y: 64.0,
+        z: 0.0,
+    })
+
+    // High bits set: low 32 bits equal 42, but value exceeds 0xFFFF_FFFF.
+    let bad = ModelAction { target_entity: 0x0000_0001_0000_002Au64, ..safe_model_action() }
+    bad.flags = 0u64
+    assert nearest_attack_id(p.rig, bad) == 0u64
+
+    // Exact u32-range target_entity matches mob 42.
+    let good = ModelAction { target_entity: 42u64, ..safe_model_action() }
+    good.flags = 0u64
+    assert nearest_attack_id(p.rig, good) == 42u64
+}
+
+test "apply_model_action guards non-finite yaw and pitch without looping or emitting NaN" {
+    let p = Pilot.new("LookBot")
+    p.rig.walk.initialized = true
+    p.rig.walk.entity.x = 0.5
+    p.rig.walk.entity.y = 64.0
+    p.rig.walk.entity.z = 0.5
+    p.rig.walk.entity.yaw = std.f64.NAN
+    p.rig.walk.entity.pitch = std.f64.NAN
+
+    let act = safe_model_action()
+    act.flags = 0u64
+    act.look_yaw = 15000i64
+    act.look_pitch = -5000i64
+    apply_model_action(mut p, act)
+    assert is_finite_f64(p.rig.walk.entity.yaw)
+    assert is_finite_f64(p.rig.walk.entity.pitch)
+    assert p.rig.walk.entity.yaw >= -180.0 && p.rig.walk.entity.yaw <= 180.0
+    assert p.rig.walk.entity.pitch >= -90.0 && p.rig.walk.entity.pitch <= 90.0
+
+    // Positive and negative infinity must not hang the yaw wrapping loop.
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    p.look = Option.None
+    p.rig.walk.entity.yaw = pos_inf
+    p.rig.walk.entity.pitch = neg_inf
+    apply_model_action(mut p, act)
+    assert is_finite_f64(p.rig.walk.entity.yaw)
+    assert is_finite_f64(p.rig.walk.entity.pitch)
+    assert p.rig.walk.entity.yaw >= -180.0 && p.rig.walk.entity.yaw <= 180.0
+    assert p.rig.walk.entity.pitch >= -90.0 && p.rig.walk.entity.pitch <= 90.0
+}

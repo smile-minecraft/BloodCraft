@@ -131,7 +131,7 @@ class FetchTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.scratch = _support.scratch_dir("fetch-")
         self.addCleanup(_support.cleanup, self.scratch)
-        self.config = _support.make_config(self.scratch, MCBOT_MANIFEST_URL=MANIFEST_URL)
+        self.config = _support.make_config(self.scratch, BLOODCRAFT_MANIFEST_URL=MANIFEST_URL)
 
     def fetch(self, remote: FakeRemote, **kwargs):
         messages: list[str] = []
@@ -281,7 +281,7 @@ class FetchRejectionTest(FetchTestCase):
     def test_version_outside_the_26_1_series_is_rejected(self) -> None:
         remote = build_remote(make_jar(version="1.21.4"), version="1.21.4", metadata_protocol=769)
         config = _support.make_config(
-            self.scratch, MCBOT_MANIFEST_URL=MANIFEST_URL, MCBOT_MC_VERSION="1.21.4"
+            self.scratch, BLOODCRAFT_MANIFEST_URL=MANIFEST_URL, BLOODCRAFT_MC_VERSION="1.21.4"
         )
         with self.assertRaises(ProtocolMismatch) as caught:
             fetch_jar(config, get_bytes=remote.get_bytes, open_stream=remote.open_stream)

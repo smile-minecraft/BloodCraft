@@ -193,6 +193,11 @@ fn run_placeholder() -> SessionOutcome {
         keep_alives_answered: 0u64,
         teleports_confirmed: 0u64,
         chunk_batches_answered: 0u64,
+        has_position: false,
+        final_x: 0.0,
+        final_y: 0.0,
+        final_z: 0.0,
+        pulls: 0u64,
     }
 }
 
@@ -505,7 +510,7 @@ test "a session refuses a column past the columns cap but accepts a replacement"
         id: 7u32, name: "minecraft:tiny", min_y: 0i64, height: 16i64,
     }) == mc_proto.PlayApply.Ok
     assert WorldSession.apply_event(mut s, mc_proto.PlayEvent.Login {
-        dimension: 7u32, name: "minecraft:tiny",
+        dimension: 7u32, name: "minecraft:tiny", entity_id: 42i32,
     }) == mc_proto.PlayApply.Ok
     let i = 0u64
     while i < MAX_COLUMNS {

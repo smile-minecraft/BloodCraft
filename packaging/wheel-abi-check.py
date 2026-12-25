@@ -2,16 +2,16 @@
 """Prove an installed wheel can call the C ABI, with no checkout in reach.
 
 This is the acceptance check the specification states for the wheel: a clean
-environment that never had Blood installs `mcbot_sdk` and calls the C ABI. It
+environment that never had Blood installs `bloodcraft_sdk` and calls the C ABI. It
 runs against whatever interpreter starts it, so the caller picks the environment
 (`python -m venv` on a scratch disk, a container, a user's machine).
 
 Three properties are asserted, and each one is reported separately so a partial
 run never reads as a pass:
 
-  1. **The library comes from the wheel.** `mcbot_sdk.default_library_path()`
+  1. **The library comes from the wheel.** `bloodcraft_sdk.default_library_path()`
      must resolve inside the installed package, not to a build directory and
-     not through `$MCBOT_LIBRARY`.
+     not through `$BLOODCRAFT_LIBRARY`.
   2. **The layout matches the headers.** Every geometry constant the SDK
      mirrors is compared with what the loaded library reports, so a wheel whose
      library and Python module came from different revisions fails here.
@@ -51,18 +51,18 @@ def main(argv: list[str] | None = None) -> int:
 
     import os
 
-    if os.environ.get("MCBOT_LIBRARY"):
+    if os.environ.get("BLOODCRAFT_LIBRARY"):
         print(
-            "wheel-abi: refused - MCBOT_LIBRARY is set, so the wheel's own library would not be used",
+            "wheel-abi: refused - BLOODCRAFT_LIBRARY is set, so the wheel's own library would not be used",
             file=sys.stderr,
         )
         return 2
 
-    import mcbot_sdk
-    from mcbot_sdk import abi
+    import bloodcraft_sdk
+    from bloodcraft_sdk import abi
 
-    package_root = pathlib.Path(mcbot_sdk.__file__).resolve().parent
-    library_path = mcbot_sdk.default_library_path()
+    package_root = pathlib.Path(bloodcraft_sdk.__file__).resolve().parent
+    library_path = bloodcraft_sdk.default_library_path()
     inside_package = package_root in library_path.resolve().parents
     if args.require_packaged and not inside_package:
         print(
@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     if not report("the library resolves inside the installed package", inside_package, str(library_path)):
         failures += 1
 
-    library = mcbot_sdk.load_library()
+    library = bloodcraft_sdk.load_library()
 
     # 2. Every header-mirrored constant against the loaded library.
     geometry = {

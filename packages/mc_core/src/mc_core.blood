@@ -12,7 +12,7 @@ namespace mc_core
 /// consumes act and is the only writer of the control block; a handle from
 /// open does the reverse, and ffi-thin refuses the wrong role rather than
 /// letting a caller corrupt a ring.
-extern service Shm {
+shareable extern service Shm {
     fn create(token: u64, obs_slots: u64, act_slots: u64) -> u64 = "mcbot_shm_create";
     fn open(token: u64) -> u64 = "mcbot_shm_open";
     fn destroy(channel: u64) -> i32 = "mcbot_shm_destroy";

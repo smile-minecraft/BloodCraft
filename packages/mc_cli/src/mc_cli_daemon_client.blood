@@ -1,0 +1,143 @@
+namespace mc_cli
+
+// ── control clients ─────────────────────────────────────────────────────────
+// Every descriptor here is non-blocking and every client has its own buffers,
+// so nothing a client does, or stops doing, is waited for: half a line sits in
+// its inbox, a reply it does not read sits in its outbox, and its deadline ends
+// both.
+
+/// The longest request line, newline excluded.
+pub const CONTROL_MAX_LINE: u64 = 2048u64
+
+/// Clients served at once. One more is told so and let go.
+pub const CONTROL_MAX_CLIENTS: u64 = 32u64
+
+/// How long a client may go without finishing a line or taking a reply.
+pub const CLIENT_IDLE_NS: u64 = 3_000_000_000u64
+
+/// How much one read takes.
+const READ_CHUNK: u64 = 4096u64
+
+/// Unread replies a client may pile up before its further requests wait.
+const OUTBOX_LIMIT: u64 = 65_536u64
+
+/// One control connection. The descriptor is held raw because a list of
+/// clients cannot hold linear values and be edited in place; [[Client.close]]
+/// is the one thing that closes it.
+pub struct Client {
+    pub fd: i32,
+    pub inbox: std.bytes.Bytes,
+    pub outbox: std.bytes.Bytes,
+    pub deadline_ns: u64,
+    /// Nothing more is read; the client is done once the outbox is empty.
+    pub leaving: bool,
+    /// Nothing more is read or written, and the loop closes the connection.
+    pub done: bool,
+    pub interest: std.sys.Interest,
+}
+
+/// What the front of a client's inbox holds.
+pub enum NextLine {
+    /// A whole line, without its newline.
+    Line { bytes: std.Vec<u8> },
+    /// The line has not ended yet.
+    Partial,
+    /// The line is past [[CONTROL_MAX_LINE]], ended or not.
+    TooLong,
+}
+
+/// Takes the next line off the front of an inbox.
+pub fn take_line(mut inbox: std.bytes.Bytes) -> NextLine {
+    match std.bytes.find_byte_opt(inbox, 10u8) {
+        .Some(at) if at <= CONTROL_MAX_LINE => {
+            let line = inbox.view_of()[0u64..at].to_vec()
+            inbox.consume(at + 1u64)
+            .Line(move line)
+        },
+        .Some(_) => .TooLong,
+        .None => if inbox.len() > CONTROL_MAX_LINE { .TooLong } else { .Partial },
+    }
+}
+
+/// A client on a connection that was just accepted.
+pub fn Client.of(move fd: std.os.Fd, now_ns: u64) -> Client {
+    Client {
+        fd: std.os.into_raw(move fd),
+        inbox: std.bytes.Bytes.new(),
+        outbox: std.bytes.Bytes.new(),
+        deadline_ns: now_ns + CLIENT_IDLE_NS,
+        leaving: false,
+        done: false,
+        interest: std.sys.Interest.of(.Readable),
+    }
+}
+
+/// Whether the client may have another request answered now.
+pub fn Client.ready_for_more(client: Client) -> bool {
+    !client.done && !client.leaving && client.outbox.len() < OUTBOX_LIMIT
+}
+
+/// Queues one reply and gives the client a fresh deadline to take it.
+pub fn Client.answer(mut client: Client, reply: Reply, now_ns: u64) {
+    client.outbox.push_str(reply_line(reply))
+    client.deadline_ns = now_ns + CLIENT_IDLE_NS
+}
+
+/// Reads what the client sent, once. The end of its stream does not end the
+/// connection: a client that sent its request and shut its side down still
+/// gets the reply.
+pub fn Client.read(mut client: Client) needs { std.sys.Net } {
+    if !client.ready_for_more() {
+        return
+    }
+    let fd = std.os.from_raw(client.fd)
+    let got: std.Option<u64> = try {
+        .Some(std.sys.Net.recv_upto(fd, mut client.inbox, READ_CHUNK)?)
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => .None,
+        std.sys.IoError { .. } => .Some(0u64)
+    }
+    let _ = std.os.into_raw(move fd)
+    if got is .Some(0u64) {
+        client.leaving = true
+    }
+}
+
+/// Writes as much of the outbox as the client takes now.
+pub fn Client.flush(mut client: Client, now_ns: u64) needs { std.sys.Net } {
+    let fd = std.os.from_raw(client.fd)
+    let broken = false
+    while !broken && !client.done && client.outbox.len() > 0u64 {
+        let sent: std.Option<u64> = try {
+            .Some(std.sys.Net.send_from(fd, client.outbox, 0u64)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .Some(0u64),
+            std.sys.IoError { .. } => .None
+        }
+        match sent {
+            .Some(0u64) => break,
+            .Some(n) => {
+                client.outbox.consume(n)
+                client.deadline_ns = now_ns + CLIENT_IDLE_NS
+            },
+            .None => { broken = true },
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if broken || (client.leaving && client.outbox.len() == 0u64) {
+        client.done = true
+    }
+}
+
+/// Closes the connection; the client's descriptor is spent.
+pub fn Client.close(move client: Client) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(client.fd))
+}
+
+/// What the client's descriptor should wake the loop for. A client that is
+/// leaving, or owes too many reads, is not read from: its descriptor would
+/// report the same unread bytes every round.
+pub fn Client.wanted_interest(client: Client) -> std.sys.Interest {
+    let interest = if client.ready_for_more() { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+    if client.outbox.len() > 0u64 { interest.with(.Writable) } else { interest }
+}

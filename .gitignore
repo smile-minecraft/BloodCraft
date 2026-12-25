@@ -1,12 +1,3 @@
-# Internal development documents and specifications (never commit or push)
-.project-doc/
-
-# Local agent and workflow state
-.smilework/
-.ultrawork/
-.workbee/
-.honeycomb/
-
 # Blood local build store and caches
 .blood/
 # ffi-thin archives copied next to the packages that link them

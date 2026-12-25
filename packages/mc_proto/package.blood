@@ -2,5 +2,13 @@ Package {
     name: "mc_proto"
     version: "0.1.0"
     src: "src"
+    deps: []
+    ffi: Ffi {
+        symbols: ["mcbot_crypto_*", "mcbot_tls_*"]
+        common: Link {
+            libs: ["mcbot"]
+            lib_dirs: ["native"]
+        }
+    }
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

@@ -1,0 +1,763 @@
+namespace mc_core
+
+// The wire trace: everything a replay needs to re-drive one real session
+// without a socket, and nothing a replay would have to decode its way out of.
+//
+// What is recorded is what the session loop was handed and what it wrote:
+//
+//   - one record per frame as it arrived, in the order the loop read it, with
+//     the bytes exactly as they came off the wire (still compressed, still
+//     framed), so a replay re-runs the same decompression and framing checks;
+//   - a tick record between two frames, so the loop re-runs a tick exactly
+//     where it ran one live;
+//   - the settings that steered the run (user, host, tick rate, budgets), so a
+//     replay does not need to be told them again;
+//   - the state hash of every tick, which is the assertion the replay checks.
+//
+// Nothing decoded ever reaches the file: a replay that decoded nothing would
+// still pass if the hash only covered what was decoded twice.
+
+/// File magic, "BCTR" little-endian as bytes.
+pub const TRACE_MAGIC0: u8 = 66u8
+pub const TRACE_MAGIC1: u8 = 67u8
+pub const TRACE_MAGIC2: u8 = 84u8
+pub const TRACE_MAGIC3: u8 = 82u8
+
+/// The layout this build writes. A file of another version is refused by name
+/// rather than read on a guess: a v1 file made by an older build has a different
+/// header and a different record layout, and reading it as v2 would either
+/// mis-parse it or silently replay a different run.
+pub const TRACE_VERSION: u32 = 3u32
+
+/// Bytes of the fixed header: magic (4), version (4), then a CRC-32 of the
+/// whole body (4) and a reserved word (4) so the header stays 16 bytes.
+pub const TRACE_HEADER_BYTES: u64 = 16u64
+
+/// A record's tag, one byte, then a little-endian u32 body length.
+pub const TRACE_RECORD_TAG_BYTES: u64 = 1u64
+pub const TRACE_RECORD_LEN_BYTES: u64 = 4u64
+pub const TRACE_RECORD_HEAD_BYTES: u64 = 5u64
+
+/// Record tags. Anything else is a corrupt file, not a record to skip.
+pub const TRACE_TAG_SETUP: u8 = 1u8
+pub const TRACE_TAG_FRAME: u8 = 2u8
+pub const TRACE_TAG_TICK: u8 = 3u8
+pub const TRACE_TAG_HASH: u8 = 4u8
+pub const TRACE_TAG_END: u8 = 5u8
+
+/// The payload ceilings of each record. A frame is bounded by the protocol's
+/// own packet cap; the others are a handful of words. A declared length above
+/// its ceiling is refused before a byte of the body is read, so a corrupt
+/// record head can never make the reader allocate.
+///
+/// Each ceiling is what the record's own writer produces: a tick is its index
+/// plus nine 64-bit hashes, a setup holds two length-prefixed strings, and an
+/// end record holds two counts.
+pub const TRACE_FRAME_MAX_BYTES: u64 = mc_proto.PACKET_MAX_BYTES + 8u64
+pub const TRACE_SETUP_MAX_BYTES: u64 = 1024u64
+pub const TRACE_TICK_MAX_BYTES: u64 = 76u64
+pub const TRACE_HASH_MAX_BYTES: u64 = 128u64
+pub const TRACE_END_MAX_BYTES: u64 = 8u64
+/// Bytes an end record's payload holds: the frame count and the tick count.
+pub const TRACE_END_PAYLOAD_BYTES: u64 = 8u64
+
+/// The whole file's ceiling: 64 MiB holds a 60 second recording many times
+/// over (about 200 KB a minute of an idle server) and still bounds a hostile
+/// file long before the reader would exhaust memory on it.
+pub const TRACE_FILE_MAX_BYTES: u64 = 67108864u64
+
+/// Refusal codes. Zero is the only success; every other one names what the
+/// reader refused, so the caller can say which check failed instead of
+/// reporting a file that "could not be read".
+pub const TRACE_OK: u8 = 0u8
+/// The file is empty.
+pub const TRACE_EMPTY: u8 = 1u8
+/// The file ends inside the header.
+pub const TRACE_TRUNCATED_HEADER: u8 = 2u8
+/// The magic is not this format's.
+pub const TRACE_BAD_MAGIC: u8 = 3u8
+/// The version is not one this build reads.
+pub const TRACE_BAD_VERSION: u8 = 4u8
+/// The file is past the file-size ceiling.
+pub const TRACE_TOO_LARGE: u8 = 5u8
+/// A record head ends inside the file, or declares more bytes than are left.
+pub const TRACE_TRUNCATED_RECORD: u8 = 6u8
+/// A record tag this format does not define.
+pub const TRACE_BAD_TAG: u8 = 7u8
+/// A record declares a payload outside its own ceiling.
+pub const TRACE_RECORD_TOO_LARGE: u8 = 8u8
+/// The body's CRC-32 disagrees with the header's.
+pub const TRACE_BAD_CHECKSUM: u8 = 9u8
+/// A record's payload is shorter or longer than its tag defines.
+pub const TRACE_BAD_PAYLOAD: u8 = 10u8
+/// The setup record is missing, or a frame arrived before it.
+pub const TRACE_NO_SETUP: u8 = 11u8
+/// The setup names a wire layout this build does not drive.
+pub const TRACE_BAD_SETUP: u8 = 12u8
+/// The file ends without an end record, so a whole tail is missing.
+pub const TRACE_NO_END: u8 = 13u8
+/// The end record disagrees with the records before it.
+pub const TRACE_END_MISMATCH: u8 = 14u8
+/// The file holds no tick and no hash, so there is nothing to replay.
+pub const TRACE_EMPTY_RUN: u8 = 15u8
+/// Byte counts that cannot all be true at once overflow the arithmetic.
+pub const TRACE_OVERFLOW: u8 = 16u8
+/// A tick's stored fold is not the fold of its own parts, so the record was
+/// edited without its hashes being recomputed.
+pub const TRACE_TICK_INCONSISTENT: u8 = 17u8
+/// The recording could not be written, and the part that had been written was
+/// taken away again so nothing is left that opens and then fails to read.
+pub const TRACE_NOT_WRITTEN: u8 = 18u8
+
+/// The wire layout the setup record names. A recording of another transport or
+/// another compression setting would re-drive frames the replay cannot read.
+pub const TRACE_WIRE_TCP: u8 = 1u8
+pub const TRACE_WIRE_MEMORY: u8 = 2u8
+
+/// What one recording was made of, and how. These are the inputs a replay needs
+/// to be told nothing else: the decisions that made the run depend on all of them.
+pub struct TraceSetup {
+    /// The transport the frames came off. Recorded so a replay can tell a
+    /// socket trace from a memory-pair one, and refuse to mix them.
+    pub wire: u8
+    /// Ticks per second the live loop ran its hook at.
+    pub tick_hz: u32
+    /// The wait the loop set on one frame read.
+    pub heartbeat_ns: u64
+    /// The username sent at login, which is also what offline UUIDs derive from.
+    pub user: str
+    /// The host string the handshake carried.
+    pub host: str
+    /// The port the handshake carried.
+    pub port: u16
+    /// The seed of the world, when the transport had one. Zero for a live
+    /// socket trace: a real server's world is not seeded by the client.
+    pub seed: u64
+    /// The tick limit the run itself was given. A run that ends on its own
+    /// deadline ends because of this number, so a replay that did not read it
+    /// would replay a different run: zero means no limit.
+    pub limit_ticks: u32
+}
+
+/// One recording read back whole.
+pub struct TraceBody {
+    pub setup: TraceSetup
+    /// One entry per frame the loop read, in the order it read them, holding
+    /// the frame's position in the tick sequence and its bytes.
+    pub frames: Vec<TraceFrame>
+    /// One entry per tick the loop ran, in order: the tick's index and its hash.
+    pub ticks: Vec<TraceTick>
+}
+
+/// One recorded frame: the bytes off the wire, and how many ticks had run when
+/// they arrived. `ticks_before` is what puts a frame between two ticks; a frame
+/// that arrived before the first tick has 0.
+pub struct TraceFrame {
+    pub ticks_before: u32
+    pub bytes: Vec<u8>
+}
+
+/// One recorded tick: its index and the hashes of the state it left behind.
+///
+/// The eight part hashes are kept apart as well as folded, so a replay that
+/// disagrees says which part of the state disagreed instead of handing back two
+/// numbers that are both opaque. `hash` is the fold of all of them.
+@derive(Copy)
+pub struct TraceTick {
+    pub tick: u32
+    pub hash: u64
+    pub position: u64
+    pub look: u64
+    pub vitals: u64
+    pub inventory: u64
+    pub window: u64
+    pub particles: u64
+    pub packets: u64
+    pub plan: u64
+}
+
+/// Bytes one tick record's payload holds: the index, then the fold and the eight
+/// parts. The record's ceiling is exactly this.
+pub const TRACE_TICK_PAYLOAD_BYTES: u64 = 76u64
+
+/// The answer of reading a recording. On a refusal the byte counts the reader
+/// disagreed with are kept, so the caller can name them.
+pub struct TraceLoad {
+    pub code: u8
+    /// Where in the file the refusal happened, for the truncated and
+    /// checksum cases; 0 when the refusal is not about a position.
+    pub at: u64
+    pub found_version: u32
+    pub found_bytes: u64
+    pub expected_bytes: u64
+    pub found_tag: u8
+    pub body: TraceBody
+}
+
+/// An empty setup, for the refusals that carry no recording.
+pub fn trace_setup_empty() -> TraceSetup {
+    TraceSetup {
+        wire: 0u8,
+        tick_hz: 0u32,
+        heartbeat_ns: 0u64,
+        user: "",
+        host: "",
+        port: 0u16,
+        seed: 0u64,
+        limit_ticks: 0u32,
+    }
+}
+
+/// An empty body, for the refusals that carry no recording.
+pub fn trace_body_empty() -> TraceBody {
+    TraceBody {
+        setup: trace_setup_empty(),
+        frames: Vec.new<TraceFrame>(),
+        ticks: Vec.new<TraceTick>(),
+    }
+}
+
+fn trace_refusal(code: u8, at: u64, found_version: u32, found_bytes: u64, expected_bytes: u64, found_tag: u8) -> TraceLoad {
+    TraceLoad {
+        code: code,
+        at: at,
+        found_version: found_version,
+        found_bytes: found_bytes,
+        expected_bytes: expected_bytes,
+        found_tag: found_tag,
+        body: trace_body_empty(),
+    }
+}
+
+// ── writing ────────────────────────────────────────────────────────────────
+
+/// The refusal code a setup reading error becomes.
+fn setup_error_code(why: TracePayloadError) -> u8 {
+    match why {
+        .Bad => TRACE_BAD_PAYLOAD,
+        .Wire => TRACE_BAD_SETUP,
+    }
+}
+
+fn put_u16_at_most(mut out: Vec<u8>, value: u16) {
+    out.push((value & 0xFFu16).to_u8())
+    out.push(((value >> 8u16) & 0xFFu16).to_u8())
+}
+
+fn put_u32_le(mut out: Vec<u8>, value: u32) {
+    let b = 0u32
+    while b < 4u32 {
+        out.push(((value >> (b * 8u32)) & 0xFFu32).to_u8())
+        b = b + 1u32
+    }
+}
+
+fn put_u64_le(mut out: Vec<u8>, value: u64) {
+    let b = 0u64
+    while b < 8u64 {
+        out.push(((value >> (b * 8u64)) & 0xFFu64).to_u8())
+        b = b + 1u64
+    }
+}
+
+fn get_u16_at_most(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8u16)
+}
+
+fn get_u32_le(bytes: [u8], at: u64) -> u32 {
+    let value = 0u64
+    let b = 0u64
+    while b < 4u64 {
+        value = value | (bytes[at + b].to_u64() << (b * 8u64))
+        b = b + 1u64
+    }
+    value.to_u32()
+}
+
+fn get_u64_le(bytes: [u8], at: u64) -> u64 {
+    let value = 0u64
+    let b = 0u64
+    while b < 8u64 {
+        value = value | (bytes[at + b].to_u64() << (b * 8u64))
+        b = b + 1u64
+    }
+    value
+}
+
+/// How long the setup payload is for this setup, so the writer can declare the
+/// length before the bytes exist.
+fn setup_payload_len(s: TraceSetup) -> u64 {
+    // wire (1), tick_hz (4), heartbeat_ns (8), port (2), seed (8),
+    // limit_ticks (4), then the user and the host, each a u16 byte length and
+    // its bytes.
+    27u64 + 2u64 + s.user.len() + 2u64 + s.host.len()
+}
+
+fn put_setup(mut out: Vec<u8>, s: TraceSetup) {
+    out.push(s.wire)
+    put_u32_le(mut out, s.tick_hz)
+    put_u64_le(mut out, s.heartbeat_ns)
+    put_u16_at_most(mut out, s.port)
+    put_u64_le(mut out, s.seed)
+    put_u32_le(mut out, s.limit_ticks)
+    put_u16_at_most(mut out, s.user.len().to_u16())
+    out.push_bytes(std.bytes.of_str(s.user).view_of())
+    put_u16_at_most(mut out, s.host.len().to_u16())
+    out.push_bytes(std.bytes.of_str(s.host).view_of())
+}
+
+/// Why a setup payload could not be read. Two codes only: the bytes do not add
+/// up, or they name a wire layout this build does not drive.
+@derive(Copy, Eq)
+pub enum TracePayloadError {
+    Bad
+    Wire
+}
+
+/// Reads a UTF-8 string the way `put_setup` wrote it: a byte length, then that
+/// many bytes, which must be valid UTF-8.
+fn get_setup_str(bytes: [u8], at: u64, end: u64) -> Result<(str, u64), TracePayloadError> {
+    let read = try {
+        if at + 2u64 > end {
+            fail TracePayloadError.Bad
+        }
+        let len = std.u16.to_u64(get_u16_at_most(bytes, at))
+        let start = at + 2u64
+        if start + len > end {
+            fail TracePayloadError.Bad
+        }
+        let text = try {
+            std.text.from_utf8_slice(bytes[start..start + len])?
+        } catch {
+            _ => fail TracePayloadError.Bad
+        }
+        Result.Ok { value: (text, start + len) }
+    } catch {
+        code => Result.Err { error: code }
+    }
+    read
+}
+
+fn parse_setup(payload: [u8]) -> Result<TraceSetup, TracePayloadError> {
+    let parsed = try {
+        let end = payload.len()
+        if end < 27u64 {
+            fail TracePayloadError.Bad
+        }
+        let wire = payload[0]
+        let tick_hz = get_u32_le(payload, 1u64)
+        let heartbeat_ns = get_u64_le(payload, 5u64)
+        let port = get_u16_at_most(payload, 13u64)
+        let seed = get_u64_le(payload, 15u64)
+        let limit_ticks = get_u32_le(payload, 23u64)
+        let (user, after_user) = get_setup_str(payload, 27u64, end)?
+        let (host, after_host) = get_setup_str(payload, after_user, end)?
+        if after_host != end {
+            fail TracePayloadError.Bad
+        }
+        if wire != TRACE_WIRE_TCP && wire != TRACE_WIRE_MEMORY {
+            fail TracePayloadError.Wire
+        }
+        Result.Ok { value: TraceSetup {
+            wire: wire,
+            tick_hz: tick_hz,
+            heartbeat_ns: heartbeat_ns,
+            user: user,
+            host: host,
+            port: port,
+            seed: seed,
+            limit_ticks: limit_ticks,
+        } }
+    } catch {
+        code => Result.Err { error: code }
+    }
+    parsed
+}
+
+/// Writes a whole recording: header, then one record per entry.
+///
+/// The body's CRC-32 goes in the header, so a byte flipped anywhere in the
+/// body is refused before a record is interpreted. A record that would be
+/// written past the file ceiling is not written at all and a zero-length vector
+/// comes back, which is what keeps a half-written file from looking whole.
+pub fn encode_trace(setup: TraceSetup, frames: [TraceFrame], ticks: [TraceTick]) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    // The setup record.
+    body.push(TRACE_TAG_SETUP)
+    put_u32_le(mut body, setup_payload_len(setup).to_u32())
+    put_setup(mut body, setup)
+    // The frames and the ticks, interleaved in the order they happened: a
+    // frame's `ticks_before` says how many ticks had run when it arrived.
+    let next_tick = 0u64
+    let next_frame = 0u64
+    while next_tick < ticks.len() || next_frame < frames.len() {
+        // Frames up to and including the ticks that have already run.
+        let run = if next_tick < ticks.len() { ticks[next_tick].tick.to_u64() } else { 0xFFFFFFFFFFFFFFFFu64 }
+        while next_frame < frames.len() && frames[next_frame].ticks_before.to_u64() <= run {
+            let frame = frames[next_frame]
+            body.push(TRACE_TAG_FRAME)
+            put_u32_le(mut body, (6u64 + frame.bytes.len()).to_u32())
+            put_u32_le(mut body, frame.ticks_before)
+            put_u16_at_most(mut body, 0u16)
+            body.push_bytes(frame.bytes)
+            next_frame = next_frame + 1u64
+        }
+        if next_tick < ticks.len() {
+            let tick = ticks[next_tick]
+            body.push(TRACE_TAG_TICK)
+            put_u32_le(mut body, TRACE_TICK_PAYLOAD_BYTES.to_u32())
+            put_u32_le(mut body, tick.tick)
+            put_u64_le(mut body, tick.hash)
+            put_u64_le(mut body, tick.position)
+            put_u64_le(mut body, tick.look)
+            put_u64_le(mut body, tick.vitals)
+            put_u64_le(mut body, tick.inventory)
+            put_u64_le(mut body, tick.window)
+            put_u64_le(mut body, tick.particles)
+            put_u64_le(mut body, tick.packets)
+            put_u64_le(mut body, tick.plan)
+            next_tick = next_tick + 1u64
+        }
+    }
+    // The end record: the counts, so a truncated tail is caught as missing
+    // rather than read as a shorter run.
+    body.push(TRACE_TAG_END)
+    put_u32_le(mut body, TRACE_END_PAYLOAD_BYTES.to_u32())
+    put_u32_le(mut body, frames.len().to_u32())
+    put_u32_le(mut body, ticks.len().to_u32())
+    let total = TRACE_HEADER_BYTES + body.len()
+    if total > TRACE_FILE_MAX_BYTES || body.len() > 0xFFFFFFFFu64 {
+        return Vec.new<u8>()
+    }
+    let out = Vec.with_capacity<u8>(total)
+    out.push(TRACE_MAGIC0)
+    out.push(TRACE_MAGIC1)
+    out.push(TRACE_MAGIC2)
+    out.push(TRACE_MAGIC3)
+    out.push((TRACE_VERSION & 0xFFu32).to_u8())
+    out.push(((TRACE_VERSION >> 8u32) & 0xFFu32).to_u8())
+    out.push(((TRACE_VERSION >> 16u32) & 0xFFu32).to_u8())
+    out.push(((TRACE_VERSION >> 24u32) & 0xFFu32).to_u8())
+    put_u32_le(mut out, trace_crc32(body.view_of(), 0u32))
+    put_u32_le(mut out, 0u32)
+    out.push_bytes(body.view_of())
+    out
+}
+
+// ── reading ────────────────────────────────────────────────────────────────
+
+/// Reads a recording back, checking every length before it is trusted.
+///
+/// The order of the checks is the order of increasing cost: the file ceiling,
+/// then the header, then the magic, then the version, then the body checksum,
+/// and only then the records. A file that fails any of them comes back with a
+/// code naming the check and no recording at all.
+pub fn decode_trace(bytes: [u8]) -> TraceLoad {
+    let found = bytes.len()
+    if found == 0u64 {
+        return trace_refusal(TRACE_EMPTY, 0u64, 0u32, found, TRACE_HEADER_BYTES, 0u8)
+    }
+    if found < TRACE_HEADER_BYTES {
+        return trace_refusal(TRACE_TRUNCATED_HEADER, found, 0u32, found, TRACE_HEADER_BYTES, 0u8)
+    }
+    if found > TRACE_FILE_MAX_BYTES {
+        return trace_refusal(TRACE_TOO_LARGE, 0u64, 0u32, found, TRACE_FILE_MAX_BYTES, 0u8)
+    }
+    if bytes[0] != TRACE_MAGIC0 || bytes[1] != TRACE_MAGIC1 || bytes[2] != TRACE_MAGIC2
+        || bytes[3] != TRACE_MAGIC3 {
+        return trace_refusal(TRACE_BAD_MAGIC, 0u64, 0u32, found, TRACE_HEADER_BYTES, 0u8)
+    }
+    let version = get_u32_le(bytes, 4u64)
+    if version != TRACE_VERSION {
+        return trace_refusal(TRACE_BAD_VERSION, 4u64, version, found, TRACE_HEADER_BYTES, 0u8)
+    }
+    let recorded_crc = get_u32_le(bytes, 8u64)
+    let body = bytes[TRACE_HEADER_BYTES..found]
+    if trace_crc32(body, 0u32) != recorded_crc {
+        return trace_refusal(TRACE_BAD_CHECKSUM, TRACE_HEADER_BYTES, version, found, TRACE_HEADER_BYTES, 0u8)
+    }
+    return read_records(body, version, found)
+}
+
+/// Reads the record stream a whole body holds. Every record's declared length is
+/// compared with what is left in the file before it is sliced out, so a corrupt
+/// length ends the read with a code instead of reading past the buffer.
+fn read_records(body: [u8], version: u32, found: u64) -> TraceLoad {
+    let at = 0u64
+    let end = body.len()
+    let setup: Option<TraceSetup> = Option.None
+    let frames = Vec.new<TraceFrame>()
+    let ticks = Vec.new<TraceTick>()
+    let saw_end = false
+    let seen_frames = 0u32
+    let seen_ticks = 0u32
+    // A tick's number is the session's own tick count, so a recording's first
+    // tick is whatever the tick of the run that wrote it was (1 for a run whose
+    // ticks are counted as they run). What matters is that they follow each
+    // other: a gap is a lost record.
+    let last_tick: Option<u32> = Option.None
+    while at < end {
+        if at + TRACE_RECORD_HEAD_BYTES > end {
+            return trace_refusal(TRACE_TRUNCATED_RECORD, TRACE_HEADER_BYTES + at, version, found, TRACE_HEADER_BYTES + at + TRACE_RECORD_HEAD_BYTES, 0u8)
+        }
+        let tag = body[at]
+        let len = std.u32.to_u64(get_u32_le(body, at + TRACE_RECORD_TAG_BYTES))
+        let payload_at = at + TRACE_RECORD_HEAD_BYTES
+        let ceiling = match tag {
+            TRACE_TAG_SETUP => TRACE_SETUP_MAX_BYTES,
+            TRACE_TAG_FRAME => TRACE_FRAME_MAX_BYTES,
+            TRACE_TAG_TICK => TRACE_TICK_MAX_BYTES,
+            TRACE_TAG_HASH => TRACE_HASH_MAX_BYTES,
+            TRACE_TAG_END => TRACE_END_MAX_BYTES,
+            _ => return trace_refusal(TRACE_BAD_TAG, TRACE_HEADER_BYTES + at, version, found, TRACE_RECORD_HEAD_BYTES, tag),
+        }
+        // Both comparisons are done before the addition, so a corrupt length
+        // cannot wrap the offset it is checked with.
+        if len > ceiling {
+            return trace_refusal(TRACE_RECORD_TOO_LARGE, TRACE_HEADER_BYTES + at, version, found, TRACE_RECORD_HEAD_BYTES + ceiling, tag)
+        }
+        if len > end - payload_at {
+            return trace_refusal(
+                TRACE_TRUNCATED_RECORD, TRACE_HEADER_BYTES + at, version, found,
+                TRACE_HEADER_BYTES + payload_at + len, tag,
+            )
+        }
+        let payload = body[payload_at..payload_at + len]
+        if tag == TRACE_TAG_SETUP {
+            if setup is .Some(_) {
+                return trace_refusal(TRACE_BAD_PAYLOAD, TRACE_HEADER_BYTES + at, version, found, TRACE_RECORD_HEAD_BYTES + len, tag)
+            }
+            let parsed = try { parse_setup(payload)? } catch {
+                why => return trace_refusal(setup_error_code(why), TRACE_HEADER_BYTES + at, version, found, TRACE_RECORD_HEAD_BYTES + len, tag)
+            }
+            setup = Option.Some(parsed)
+        } else if tag == TRACE_TAG_FRAME {
+            if setup is .None {
+                return trace_refusal(TRACE_NO_SETUP, TRACE_HEADER_BYTES + at, version, found, TRACE_RECORD_HEAD_BYTES + len, tag)
+            }
+            if len < 6u64 {
+                return trace_refusal(TRACE_BAD_PAYLOAD, TRACE_HEADER_BYTES + at, version, found, TRACE_RECORD_HEAD_BYTES + 6u64, tag)
+            }
+            let ticks_before = get_u32_le(payload, 0u64)
+            let body_at = 6u64
+            let data = Vec.with_capacity<u8>(len - body_at)
+            data.push_bytes(payload[body_at..len])
+            frames.push(TraceFrame { ticks_before: ticks_before, bytes: data })
+            seen_frames = seen_frames + 1u32
+        } else if tag == TRACE_TAG_TICK {
+            if setup is .None {
+                return trace_refusal(TRACE_NO_SETUP, TRACE_HEADER_BYTES + at, version, found, TRACE_RECORD_HEAD_BYTES + len, tag)
+            }
+            if len != TRACE_TICK_PAYLOAD_BYTES {
+                return trace_refusal(TRACE_BAD_PAYLOAD, TRACE_HEADER_BYTES + at, version, found, TRACE_RECORD_HEAD_BYTES + TRACE_TICK_PAYLOAD_BYTES, tag)
+            }
+            let index = get_u32_le(payload, 0u64)
+            // Ticks arrive in order and without a gap: a recording whose tick
+            // numbers skip is a file that lost a record, and the hash of the
+            // lost tick is not something a replay can reconstruct.
+            match last_tick {
+                Option.Some(prev) => {
+                    if prev >= 0xFFFFFFFFu32 || index != prev + 1u32 {
+                        return trace_refusal(TRACE_BAD_PAYLOAD, TRACE_HEADER_BYTES + at, version, found, TRACE_RECORD_HEAD_BYTES + TRACE_TICK_PAYLOAD_BYTES, tag)
+                    }
+                },
+                Option.None => (),
+            }
+            let held = TraceTick {
+                tick: index,
+                hash: get_u64_le(payload, 4u64),
+                position: get_u64_le(payload, 12u64),
+                look: get_u64_le(payload, 20u64),
+                vitals: get_u64_le(payload, 28u64),
+                inventory: get_u64_le(payload, 36u64),
+                window: get_u64_le(payload, 44u64),
+                particles: get_u64_le(payload, 52u64),
+                packets: get_u64_le(payload, 60u64),
+                plan: get_u64_le(payload, 68u64),
+            }
+            // The stored fold must be the fold of the parts beside it. A record
+            // whose hashes were edited apart from each other is a file that
+            // cannot mean anything, so it is refused as inconsistent rather
+            // than replayed against hashes that never described a state.
+            if StateParts.hash(TraceTick.parts(held)) != held.hash {
+                return trace_refusal(TRACE_TICK_INCONSISTENT, TRACE_HEADER_BYTES + at, version, found, TRACE_RECORD_HEAD_BYTES + TRACE_TICK_PAYLOAD_BYTES, tag)
+            }
+            ticks.push(held)
+            last_tick = Option.Some(index)
+            seen_ticks = seen_ticks + 1u32
+        } else if tag == TRACE_TAG_HASH {
+            return trace_refusal(TRACE_BAD_PAYLOAD, TRACE_HEADER_BYTES + at, version, found, TRACE_RECORD_HEAD_BYTES + len, tag)
+        } else {
+            // The end record: its counts must match what was read, so a lost
+            // tail is a refusal and not a shorter run.
+            if len != TRACE_END_PAYLOAD_BYTES {
+                return trace_refusal(TRACE_BAD_PAYLOAD, TRACE_HEADER_BYTES + at, version, found, TRACE_RECORD_HEAD_BYTES + TRACE_END_PAYLOAD_BYTES, tag)
+            }
+            if get_u32_le(payload, 0u64) != seen_frames || get_u32_le(payload, 4u64) != seen_ticks {
+                return trace_refusal(TRACE_END_MISMATCH, TRACE_HEADER_BYTES + at, version, found, TRACE_RECORD_HEAD_BYTES + TRACE_END_PAYLOAD_BYTES, tag)
+            }
+            saw_end = true
+            at = payload_at + len
+            break
+        }
+        at = payload_at + len
+    }
+    let .Some(read_setup) = setup else {
+        return trace_refusal(TRACE_NO_SETUP, TRACE_HEADER_BYTES + at, version, found, TRACE_HEADER_BYTES, 0u8)
+    }
+    if !saw_end {
+        return trace_refusal(TRACE_NO_END, TRACE_HEADER_BYTES + at, version, found, TRACE_HEADER_BYTES + end, 0u8)
+    }
+    if at != end {
+        return trace_refusal(TRACE_TRUNCATED_RECORD, TRACE_HEADER_BYTES + at, version, found, TRACE_HEADER_BYTES + end, 0u8)
+    }
+    if ticks.len() == 0u64 {
+        return trace_refusal(TRACE_EMPTY_RUN, TRACE_HEADER_BYTES, version, found, TRACE_HEADER_BYTES + end, 0u8)
+    }
+    TraceLoad {
+        code: TRACE_OK,
+        at: 0u64,
+        found_version: version,
+        found_bytes: found,
+        expected_bytes: found,
+        found_tag: 0u8,
+        body: TraceBody { setup: read_setup, frames: frames, ticks: ticks },
+    }
+}
+
+/// CRC-32 (the reflected IEEE polynomial), which is what catches a flipped byte
+/// inside a record whose own length still adds up.
+pub fn trace_crc32(bytes: [u8], seed: u32) -> u32 {
+    let crc = seed ^ 0xFFFFFFFFu32
+    let i = 0u64
+    while i < bytes.len() {
+        crc = trace_crc32_byte(crc, bytes[i])
+        i = i + 1u64
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+fn trace_crc32_byte(crc: u32, byte: u8) -> u32 {
+    let value = crc ^ byte.to_u32()
+    let bit = 0u32
+    while bit < 8u32 {
+        if (value & 1u32) != 0u32 {
+            value = 0xEDB88320u32 ^ (value >> 1u32)
+        } else {
+            value = value >> 1u32
+        }
+        bit = bit + 1u32
+    }
+    value
+}
+
+/// A recorded tick's hashes in the shape the fold reads them.
+pub fn TraceTick.parts(t: TraceTick) -> StateParts {
+    StateParts {
+        tick: t.tick,
+        position: t.position,
+        look: t.look,
+        vitals: t.vitals,
+        inventory: t.inventory,
+        window: t.window,
+        particles: t.particles,
+        packets: t.packets,
+        plan: t.plan,
+    }
+}
+
+/// One byte flipped, which is the edit a tampered recording carries.
+pub fn trace_flip_byte(bytes: Vec<u8>, at: u64, mask: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        if i == at {
+            out.push(bytes[i] ^ mask)
+        } else {
+            out.push(bytes[i])
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Why a file is too large to read as a trace, or "" when its size is one a
+/// trace may have.
+///
+/// A caller checks this before it reads the file: a path that names a gigabyte
+/// is refused before the read would have allocated it. The reader checks the
+/// length again once the bytes are in hand, so a file that grows between the
+/// two is still refused.
+pub fn trace_size_problem(found: u64, path: str) -> str {
+    if found > TRACE_FILE_MAX_BYTES {
+        return "trace '${path}' is ${found} bytes, past the ${TRACE_FILE_MAX_BYTES} byte limit"
+    }
+    ""
+}
+
+/// Why a recording could not be written, or "" when it can be.
+pub fn record_problem(code: u8, path: str) -> str {
+    if code == TRACE_EMPTY_RUN {
+        return "trace '${path}' was not written: the run recorded no tick to replay against"
+    }
+    if code == TRACE_TOO_LARGE {
+        return "trace '${path}' was not written: the recording is larger than a trace file may be"
+    }
+    "trace '${path}' could not be written"
+}
+
+/// Why a recording was refused, naming the numbers the reader disagreed with.
+pub fn trace_problem(load: TraceLoad, path: str) -> str {
+    if load.code == TRACE_EMPTY {
+        return "trace '${path}' is empty"
+    }
+    if load.code == TRACE_TRUNCATED_HEADER {
+        return "trace '${path}' ends inside its header: ${load.found_bytes} bytes, ${load.expected_bytes} needed"
+    }
+    if load.code == TRACE_BAD_MAGIC {
+        return "trace '${path}' is not a wire trace (bad magic)"
+    }
+    if load.code == TRACE_BAD_VERSION {
+        return "trace '${path}' is version ${load.found_version}; this build writes and reads version ${TRACE_VERSION}"
+    }
+    if load.code == TRACE_TOO_LARGE {
+        return "trace '${path}' is ${load.found_bytes} bytes, past the ${load.expected_bytes} byte limit"
+    }
+    if load.code == TRACE_TRUNCATED_RECORD {
+        return "trace '${path}' ends inside a record at byte ${load.at}: ${load.found_bytes} bytes, ${load.expected_bytes} needed"
+    }
+    if load.code == TRACE_BAD_TAG {
+        return "trace '${path}' holds record tag ${load.found_tag} at byte ${load.at}, which this format does not define"
+    }
+    if load.code == TRACE_RECORD_TOO_LARGE {
+        return "trace '${path}' declares a record longer than its tag allows at byte ${load.at} (${load.expected_bytes} bytes is the ceiling)"
+    }
+    if load.code == TRACE_BAD_CHECKSUM {
+        return "trace '${path}' fails its body checksum at byte ${load.at}: the file was changed after it was written"
+    }
+    if load.code == TRACE_BAD_PAYLOAD {
+        return "trace '${path}' holds a record whose payload does not match its tag at byte ${load.at}"
+    }
+    if load.code == TRACE_NO_SETUP {
+        return "trace '${path}' holds no setup record"
+    }
+    if load.code == TRACE_BAD_SETUP {
+        return "trace '${path}' names a wire layout this build does not drive"
+    }
+    if load.code == TRACE_NO_END {
+        return "trace '${path}' has no end record: its tail is missing"
+    }
+    if load.code == TRACE_END_MISMATCH {
+        return "trace '${path}' ends by declaring a different number of records than it holds, at byte ${load.at}"
+    }
+    if load.code == TRACE_EMPTY_RUN {
+        return "trace '${path}' holds no tick to replay"
+    }
+    if load.code == TRACE_OVERFLOW {
+        return "trace '${path}' declares byte counts that cannot all be true"
+    }
+    if load.code == TRACE_TICK_INCONSISTENT {
+        return "trace '${path}' holds a tick at byte ${load.at} whose hash disagrees with its own parts: the file was edited"
+    }
+    ""
+}

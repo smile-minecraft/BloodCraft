@@ -1,0 +1,339 @@
+namespace mc_core
+
+// The recording format's own checks: a file is read back exactly as it was
+// written, and every way a file can be wrong is refused by name instead of
+// being read on a guess.
+//
+// A recording is untrusted input — it is a file on disk that anything can
+// rewrite — so the reader's checks are the subject here, not a side note.
+
+fn sample_setup() -> TraceSetup {
+    TraceSetup {
+        wire: TRACE_WIRE_TCP,
+        tick_hz: 20u32,
+        heartbeat_ns: 50_000_000u64,
+        user: "Player",
+        host: "127.0.0.1",
+        port: 25565u16,
+        seed: 42u64,
+        limit_ticks: 2400u32,
+    }
+}
+
+/// A tick whose stored fold agrees with its own parts, which is what the reader
+/// refuses a file for when it does not.
+fn sample_tick(index: u32, salt: u64) -> TraceTick {
+    let parts = StateParts {
+        tick: index,
+        position: 0x2000u64 + salt,
+        look: 0x3000u64 + salt,
+        vitals: 0x4000u64 + salt,
+        inventory: 0x5000u64 + salt,
+        window: 0x6000u64 + salt,
+        particles: 0x7000u64 + salt,
+        packets: 0x8000u64 + salt,
+        plan: 0x9000u64 + salt,
+    }
+    recording_tick(parts)
+}
+
+fn sample_trace() -> Vec<u8> {
+    let frames = Vec.new<TraceFrame>()
+    frames.push(TraceFrame { ticks_before: 0u32, bytes: [1u8, 2u8, 3u8] })
+    frames.push(TraceFrame { ticks_before: 2u32, bytes: [4u8, 5u8] })
+    frames.push(TraceFrame { ticks_before: 2u32, bytes: [6u8, 7u8, 8u8, 9u8] })
+    let ticks = Vec.new<TraceTick>()
+    ticks.push(sample_tick(0u32, 10u64))
+    ticks.push(sample_tick(1u32, 20u64))
+    ticks.push(sample_tick(2u32, 30u64))
+    encode_trace(sample_setup(), frames.view_of(), ticks.view_of())
+}
+
+test "a recording reads back exactly as it was written" {
+    let bytes = sample_trace()
+    let loaded = decode_trace(bytes.view_of())
+    assert loaded.code == TRACE_OK
+    let body = loaded.body
+    assert body.setup.wire == TRACE_WIRE_TCP
+    assert body.setup.tick_hz == 20u32
+    assert body.setup.heartbeat_ns == 50_000_000u64
+    assert body.setup.user == "Player"
+    assert body.setup.host == "127.0.0.1"
+    assert body.setup.port == 25565u16
+    assert body.setup.seed == 42u64
+    assert body.frames.len() == 3u64
+    assert body.frames[0u64].bytes.len() == 3u64
+    assert body.frames[0u64].bytes[2u64] == 3u8
+    assert body.frames[0u64].ticks_before == 0u32
+    assert body.frames[1u64].ticks_before == 2u32
+    assert body.frames[2u64].bytes[3u64] == 9u8
+    assert body.ticks.len() == 3u64
+    assert body.ticks[1u64].hash == sample_tick(1u32, 20u64).hash
+    assert body.ticks[2u64].plan == 0x9000u64 + 30u64
+}
+
+test "the same recording encodes to the same bytes twice" {
+    assert sample_trace().view_of() == sample_trace().view_of()
+}
+
+test "an empty file is refused as empty" {
+    let loaded = decode_trace(Vec.new<u8>().view_of())
+    assert loaded.code == TRACE_EMPTY
+    assert trace_problem(loaded, "t.trace").len() > 0u64
+}
+
+test "a header that ends early is refused as truncated" {
+    let bytes = sample_trace()
+    let short = Vec.new<u8>()
+    short.push_bytes(bytes.view_of()[0u64..8u64])
+    let loaded = decode_trace(short.view_of())
+    assert loaded.code == TRACE_TRUNCATED_HEADER
+    assert loaded.found_bytes == 8u64
+    assert loaded.expected_bytes == TRACE_HEADER_BYTES
+}
+
+test "another format's magic is refused" {
+    let bytes = trace_flip_byte(sample_trace(), 0u64, 0xFFu8)
+    let loaded = decode_trace(bytes.view_of())
+    assert loaded.code == TRACE_BAD_MAGIC
+}
+
+test "a file of another version is refused by number" {
+    // Version 1: an older build's layout, which this one must not read.
+    let bytes = trace_flip_byte(sample_trace(), 4u64, 0x01u8)
+    let loaded = decode_trace(bytes.view_of())
+    assert loaded.code == TRACE_BAD_VERSION
+    assert loaded.found_version == 2u32
+    let said = trace_problem(loaded, "t.trace")
+    assert said == "trace 't.trace' is version 2; this build writes and reads version 3"
+}
+
+test "a file past the size ceiling is refused before its body is read" {
+    let bytes = Vec.with_capacity<u8>(TRACE_FILE_MAX_BYTES + 1u64)
+    let i = 0u64
+    while i < TRACE_FILE_MAX_BYTES + 1u64 {
+        bytes.push(0u8)
+        i = i + 1u64
+    }
+    // Give it a valid header so only the size check can refuse it.
+    bytes[0u64] = TRACE_MAGIC0
+    bytes[1u64] = TRACE_MAGIC1
+    bytes[2u64] = TRACE_MAGIC2
+    bytes[3u64] = TRACE_MAGIC3
+    let loaded = decode_trace(bytes.view_of())
+    assert loaded.code == TRACE_TOO_LARGE
+    assert loaded.found_bytes == TRACE_FILE_MAX_BYTES + 1u64
+}
+
+test "one flipped byte in the body fails the checksum" {
+    let bytes = sample_trace()
+    // Past the header, inside the setup record.
+    let flipped = trace_flip_byte(bytes, TRACE_HEADER_BYTES + 7u64, 0x01u8)
+    let loaded = decode_trace(flipped.view_of())
+    assert loaded.code == TRACE_BAD_CHECKSUM
+    assert loaded.at == TRACE_HEADER_BYTES
+}
+
+test "a flipped byte in every body position is caught" {
+    // Every byte of the body, not just a sampled one: a checksum that misses a
+    // position is a checksum that does not cover it.
+    let bytes = sample_trace()
+    assert bytes.len() > TRACE_HEADER_BYTES
+    let at = TRACE_HEADER_BYTES
+    while at < bytes.len() {
+        let flipped = trace_flip_byte(bytes, at, 0x01u8)
+        let loaded = decode_trace(flipped.view_of())
+        assert loaded.code != TRACE_OK
+        at = at + 1u64
+    }
+    assert at == bytes.len()
+}
+
+test "a lost tail is refused as a missing end record" {
+    let bytes = sample_trace()
+    let cut = Vec.new<u8>()
+    cut.push_bytes(bytes.view_of()[0u64..bytes.len() - 6u64])
+    let loaded = decode_trace(cut.view_of())
+    assert loaded.code != TRACE_OK
+}
+
+test "a truncated file is refused at the record it ends inside" {
+    let bytes = sample_trace()
+    let cut = Vec.new<u8>()
+    cut.push_bytes(bytes.view_of()[0u64..bytes.len() - 20u64])
+    let loaded = decode_trace(cut.view_of())
+    // The checksum covers the body, so a shorter file fails there first; a file
+    // whose head was rewritten to match still has to fail the record checks.
+    assert loaded.code == TRACE_BAD_CHECKSUM
+}
+
+test "a record tag this format does not define is refused by number" {
+    let bytes = sample_trace()
+    // The setup record's tag is the first body byte.
+    let bad = trace_flip_byte(bytes, TRACE_HEADER_BYTES, 0x7Fu8)
+    let loaded = decode_trace(bad.view_of())
+    assert loaded.code == TRACE_BAD_CHECKSUM
+
+    // Same edit with the header's checksum recomputed, so only the tag can be
+    // what refuses it.
+    let rebuilt = reseal(bad)
+    let again = decode_trace(rebuilt.view_of())
+    assert again.code == TRACE_BAD_TAG
+    assert again.found_tag == 0x7Eu8
+}
+
+/// Recomputes the header's checksum after a body edit, which is what a file that
+/// was edited on purpose looks like.
+fn reseal(bytes: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bytes.len())
+    out.push_bytes(bytes.view_of()[0u64..TRACE_HEADER_BYTES])
+    let body = bytes.view_of()[TRACE_HEADER_BYTES..bytes.len()]
+    let crc = trace_crc32(body, 0u32)
+    out[8u64] = (crc & 0xFFu32).to_u8()
+    out[9u64] = ((crc >> 8u32) & 0xFFu32).to_u8()
+    out[10u64] = ((crc >> 16u32) & 0xFFu32).to_u8()
+    out[11u64] = ((crc >> 24u32) & 0xFFu32).to_u8()
+    out.push_bytes(body)
+    out
+}
+
+test "a record declaring more bytes than it holds is refused" {
+    let bytes = sample_trace()
+    // A setup record 500 bytes long: inside its own ceiling, past the file.
+    let bad = set_u32_at(bytes, TRACE_HEADER_BYTES + 1u64, 500u32)
+    let rebuilt = reseal(bad)
+    let loaded = decode_trace(rebuilt.view_of())
+    assert loaded.code == TRACE_TRUNCATED_RECORD
+    assert loaded.at == TRACE_HEADER_BYTES
+}
+
+test "a record declaring more bytes than its tag allows is refused" {
+    let bytes = sample_trace()
+    // A tick record's ceiling is 76 bytes; set its length to 200.
+    let tick_at = find_tick_record(bytes.view_of())
+    assert tick_at > 0u64
+    let bad = set_u32_at(bytes, tick_at + 1u64, 200u32)
+    let rebuilt = reseal(bad)
+    let loaded = decode_trace(rebuilt.view_of())
+    assert loaded.code == TRACE_RECORD_TOO_LARGE
+    assert loaded.found_tag == TRACE_TAG_TICK
+}
+
+/// The file offset of the first tick record.
+fn find_tick_record(bytes: [u8]) -> u64 {
+    let at = TRACE_HEADER_BYTES
+    while at < bytes.len() {
+        if bytes[at] == TRACE_TAG_TICK {
+            return at
+        }
+        let len = std.u32.to_u64(read_u32(bytes, at + 1u64))
+        at = at + TRACE_RECORD_HEAD_BYTES + len
+    }
+    0u64
+}
+
+fn read_u32(bytes: [u8], at: u64) -> u32 {
+    let value = 0u64
+    let b = 0u64
+    while b < 4u64 {
+        value = value | (bytes[at + b].to_u64() << (b * 8u64))
+        b = b + 1u64
+    }
+    value.to_u32()
+}
+
+fn set_u32_at(bytes: Vec<u8>, at: u64, value: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        if i >= at && i < at + 4u64 {
+            out.push(((value >> ((i - at) * 8u64).to_u32()) & 0xFFu32).to_u8())
+        } else {
+            out.push(bytes[i])
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+test "a recording with no tick is refused: there is nothing to replay" {
+    let frames = Vec.new<TraceFrame>()
+    frames.push(TraceFrame { ticks_before: 0u32, bytes: [1u8] })
+    let ticks = Vec.new<TraceTick>()
+    let bytes = encode_trace(sample_setup(), frames.view_of(), ticks.view_of())
+    let loaded = decode_trace(bytes.view_of())
+    assert loaded.code == TRACE_EMPTY_RUN
+}
+
+test "ticks that skip a number are refused: a lost record is a lost hash" {
+    let frames = Vec.new<TraceFrame>()
+    frames.push(TraceFrame { ticks_before: 0u32, bytes: [1u8] })
+    let ticks = Vec.new<TraceTick>()
+    ticks.push(sample_tick(0u32, 1u64))
+    // Index 2, not 1: a file that lost the tick in between.
+    ticks.push(sample_tick(2u32, 2u64))
+    let bytes = encode_trace(sample_setup(), frames.view_of(), ticks.view_of())
+    let loaded = decode_trace(bytes.view_of())
+    assert loaded.code == TRACE_BAD_PAYLOAD
+}
+
+test "an end record declaring the wrong counts is refused" {
+    let bytes = sample_trace()
+    // The end record is last: its two count fields follow its tag and length.
+    let end_at = bytes.len() - TRACE_END_PAYLOAD_BYTES
+    let bad = set_u32_at(bytes, end_at, 99u32)
+    let rebuilt = reseal(bad)
+    let loaded = decode_trace(rebuilt.view_of())
+    assert loaded.code == TRACE_END_MISMATCH
+}
+
+test "a setup record naming an unknown wire is refused" {
+    let bytes = sample_trace()
+    // The setup payload's first byte is the wire, right after its head.
+    let bad = trace_flip_byte(bytes, TRACE_HEADER_BYTES + TRACE_RECORD_HEAD_BYTES, 0x77u8)
+    let rebuilt = reseal(bad)
+    let loaded = decode_trace(rebuilt.view_of())
+    assert loaded.code == TRACE_BAD_SETUP
+}
+
+test "a user name that is not UTF-8 is refused instead of being read" {
+    let bytes = sample_trace()
+    // The user length sits 27 bytes into the setup payload, then the bytes.
+    let name_at = TRACE_HEADER_BYTES + TRACE_RECORD_HEAD_BYTES + 27u64
+    let bad = trace_flip_byte(bytes, name_at, 0xFFu8)
+    let rebuilt = reseal(bad)
+    let loaded = decode_trace(rebuilt.view_of())
+    assert loaded.code == TRACE_BAD_PAYLOAD
+}
+
+test "the refusal names the check that failed" {
+    let empty = trace_problem(decode_trace(Vec.new<u8>().view_of()), "a.trace")
+    assert empty == "trace 'a.trace' is empty"
+    let magic = trace_problem(decode_trace(trace_flip_byte(sample_trace(), 0u64, 0xFFu8).view_of()), "b.trace")
+    assert magic == "trace 'b.trace' is not a wire trace (bad magic)"
+    let crc_load = decode_trace(trace_flip_byte(sample_trace(), TRACE_HEADER_BYTES + 2u64, 0x01u8).view_of())
+    let crc = trace_problem(crc_load, "c.trace")
+    assert crc.len() > 0u64
+}
+
+test "a recording writes nothing at all when it would pass the size ceiling" {
+    // Frames at the frame ceiling, more of them than the file ceiling holds.
+    let frames = Vec.new<TraceFrame>()
+    let big = Vec.with_capacity<u8>(TRACE_FRAME_MAX_BYTES)
+    let j = 0u64
+    while j < TRACE_FRAME_MAX_BYTES {
+        big.push(0u8)
+        j = j + 1u64
+    }
+    let i = 0u64
+    while i < 40u64 {
+        frames.push(TraceFrame { ticks_before: 0u32, bytes: big.clone() })
+        i = i + 1u64
+    }
+    let ticks = Vec.new<TraceTick>()
+    ticks.push(sample_tick(0u32, 1u64))
+    let bytes = encode_trace(sample_setup(), frames.view_of(), ticks.view_of())
+    // Nothing is written: a file that cannot hold the whole recording is not
+    // written at all, so no half file ever looks complete.
+    assert bytes.len() == 0u64
+}

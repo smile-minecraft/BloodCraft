@@ -1,0 +1,503 @@
+namespace mc_proto
+
+// The HTTP code against a scripted connection: what goes on the wire, what is
+// accepted back, and what is cleared either way. The real TLS underneath is tested
+// from outside, by tests/auth.
+
+/// How the scripted peer behaves once everything it had to say has been read.
+@derive(Copy, Eq)
+enum Ending {
+    /// Ends the stream properly.
+    Finishes
+    /// Goes away.
+    Cuts
+    /// Stays, and says nothing more.
+    Stalls
+}
+
+struct Peer {
+    /// What it sends, in the pieces a read returns.
+    pieces: Vec<str>
+    ending: Ending
+    /// The refusal `open` or `write` answers with instead of working.
+    refuse_open: Option<AuthError>
+    refuse_write: Option<AuthError>
+}
+
+struct LinkRecord {
+    opened: Vec<str>
+    written: Vec<Vec<u8>>
+    next: u64
+    closed: u64
+}
+
+service LinkControl {
+    fn opened() -> Vec<str>
+    fn written() -> Vec<Vec<u8>>
+    /// How many of the pieces have been read.
+    fn pieces_read() -> u64
+    fn closed() -> u64
+}
+
+layer TlsLink.Scripted(peer: Peer): TlsLink, LinkControl {
+    let state: std.sync.Shared<std.sync.Mutex<LinkRecord>> = std.sync.Shared.new_mutex<LinkRecord>(
+        LinkRecord { opened: Vec.new<str>(), written: Vec.new<Vec<u8>>(), next: 0u64, closed: 0u64 },
+    )
+
+    fn refusal() -> i32 {
+        0i32
+    }
+
+    fn open(host: str, port: u16, options: TlsOptions) -> Result<TlsConnection, AuthError> {
+        let line = "${host} ${port} ${options.ca_file} ${options.request_limit_ms}"
+        std.sync.Shared.with_mutex(state, { mut record => record.opened.push(move line) })
+        match peer.refuse_open {
+            Option.Some(error) => Result.Err { error: error },
+            Option.None => Result.Ok { value: TlsConnection { handle: 1i64 } },
+        }
+    }
+
+    fn write(link: TlsConnection, bytes: [u8]) -> Result<(), AuthError> {
+        let _handle = link.handle
+        let copy = bytes.to_vec()
+        std.sync.Shared.with_mutex(state, { mut record => record.written.push(move copy) })
+        match peer.refuse_write {
+            Option.Some(error) => Result.Err { error: error },
+            Option.None => Result.Ok { value: () },
+        }
+    }
+
+    fn read(link: TlsConnection, mut into: [u8]) -> Result<u64, AuthError> {
+        let _handle = link.handle
+        let at = std.sync.Shared.with_mutex(state, { mut record =>
+            let index = record.next
+            record.next = index + 1u64
+            index
+        })
+        if at >= peer.pieces.len() {
+            return match peer.ending {
+                Ending.Finishes => Result.Ok { value: 0u64 },
+                Ending.Cuts => Result.Err { error: AuthError.ConnectionClosed },
+                Ending.Stalls => Result.Err { error: AuthError.Timeout },
+            }
+        }
+        let piece = std.bytes.of_str(peer.pieces[at])
+        // The scripts below keep every piece within one read.
+        assert piece.len() <= into.len()
+        let i = 0u64
+        while i < piece.len() {
+            into[i] = piece[i]
+            i = i + 1u64
+        }
+        Result.Ok { value: piece.len() }
+    }
+
+    fn close(move link: TlsConnection) -> () {
+        let TlsConnection { .. } = link
+        std.sync.Shared.with_mutex(state, { mut record => record.closed = record.closed + 1u64 })
+    }
+
+    fn opened() -> Vec<str> {
+        std.sync.Shared.with_mutex(state, { mut record => record.opened.clone() })
+    }
+
+    fn written() -> Vec<Vec<u8>> {
+        std.sync.Shared.with_mutex(state, { mut record => record.written.clone() })
+    }
+
+    fn pieces_read() -> u64 {
+        std.sync.Shared.with_mutex(state, { mut record => record.next })
+    }
+
+    fn closed() -> u64 {
+        std.sync.Shared.with_mutex(state, { mut record => record.closed })
+    }
+}
+
+fn peer_saying(pieces: Vec<str>, ending: Ending) -> Peer {
+    Peer { pieces: pieces.clone(), ending: ending, refuse_open: Option.None, refuse_write: Option.None }
+}
+
+fn options() -> TlsOptions {
+    TlsOptions { ca_file: "/roots.pem", request_limit_ms: 1234u64 }
+}
+
+fn post(url: str, body: str) -> Request {
+    request_with(url, Option.None, body)
+}
+
+fn request_with(url: str, move authorization: Option<Secret>, body: str) -> Request {
+    Request {
+        method: Method.Post,
+        url: url.clone(),
+        authorization: authorization,
+        content_type: "text/plain",
+        body: secret_of(body),
+    }
+}
+
+/// What one exchange came to: the status and body, or the refusal.
+@derive(Eq)
+enum Outcome {
+    Answer { status: u16, body: str }
+    Refused(AuthError)
+}
+
+/// Sends one request through the real `exchange`, so that what is cleared includes
+/// what the login itself clears around the transport.
+fn ask(move request: Request) -> Outcome needs { Http, KeyWiper } {
+    let ledger = WipeLedger.open()
+    let out = match exchange(move request, mut ledger) {
+        Result.Ok { value: reply } => {
+            let text = Secret.with_bytes(reply.body, { bytes => std.text.from_utf8_lossy(bytes) })
+            let status = reply.status
+            Reply.wipe(move reply, mut ledger)
+            Outcome.Answer { status: status, body: text }
+        },
+        Result.Err { error } => Outcome.Refused(error),
+    }
+    let _verdict = WipeLedger.close(move ledger)
+    out
+}
+
+/// The outcome of a plain request to a peer that says this and then ends properly.
+fn answer_to(pieces: Vec<str>) -> Outcome {
+    outcome_with(peer_saying(pieces, Ending.Finishes))
+}
+
+fn outcome_with(peer: Peer) -> Outcome {
+    let out = Outcome.Refused(AuthError.MalformedResponse)
+    let closed = 0u64
+    provide { KeyWiper.Recording, TlsLink.Scripted(peer), Http.Tls(options()) } {
+        out = ask(post("https://api.test/path", "payload"))
+        closed = LinkControl.closed()
+    }
+    // Whatever happened, the connection was closed exactly once.
+    assert closed == 1u64
+    out
+}
+
+fn refused(error: AuthError) -> Outcome {
+    Outcome.Refused(error)
+}
+
+fn answer(status: u16, body: str) -> Outcome {
+    Outcome.Answer { status: status, body: body.clone() }
+}
+
+/// `text`, one byte per read: every boundary a reader could get wrong.
+fn byte_by_byte(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let at = 0u64
+    while at < text.len() {
+        out.push(text[at..at + 1u64].clone())
+        at = at + 1u64
+    }
+    out
+}
+
+// --- the request ---------------------------------------------------------
+
+test "a request is framed completely, in one write, to the host in its URL" {
+    provide { KeyWiper.Recording, TlsLink.Scripted(peer_saying(["HTTP/1.1 204 No Content\r\n\r\n"], Ending.Finishes)), Http.Tls(options()) } {
+        let request = request_with("https://api.test:8443/a/b?c=d", Option.Some(secret_of("Bearer tok")), "pay\"load")
+        assert ask(move request) == answer(204u16, "")
+        assert LinkControl.opened() == ["api.test 8443 /roots.pem 1234"]
+        let written = LinkControl.written()
+        assert written.len() == 1u64
+        assert std.text.from_utf8_lossy(written[0u64]) == "POST /a/b?c=d HTTP/1.1\r\nHost: api.test:8443\r\nUser-Agent: mcbot\r\nAccept: application/json\r\nConnection: close\r\nAuthorization: Bearer tok\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\npay\"load"
+    }
+    provide { KeyWiper.Recording, TlsLink.Scripted(peer_saying(["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"], Ending.Finishes)), Http.Tls(options()) } {
+        let request = Request {
+            method: Method.Get,
+            url: "https://api.test",
+            authorization: Option.None,
+            content_type: "",
+            body: Secret.with_room(0u64),
+        }
+        assert ask(move request) == answer(200u16, "")
+        assert std.text.from_utf8_lossy(LinkControl.written()[0u64]) == "GET / HTTP/1.1\r\nHost: api.test\r\nUser-Agent: mcbot\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        assert LinkControl.opened() == ["api.test 443 /roots.pem 1234"]
+    }
+}
+
+test "every endpoint of the login has a URL the transport accepts" {
+    for url in [
+        MICROSOFT_DEVICE_CODE_URL, MICROSOFT_TOKEN_URL, XBOX_LIVE_USER_URL, XSTS_URL, MINECRAFT_LOGIN_URL,
+        MINECRAFT_PROFILE_URL, SESSION_JOIN_URL, SESSION_HAS_JOINED_URL,
+    ] {
+        match Target.parse(url) {
+            Option.Some(target) => {
+                assert target.port == 443u16
+                assert "https://${target.host}${target.path}" == url
+            },
+            Option.None => assert false,
+        }
+    }
+}
+
+test "only a plain https URL is ever connected to" {
+    for url in [
+        "http://api.test/", "HTTPS://api.test/", "https:/api.test/", "api.test/", "", "https://", "https:///x",
+        "https://user@api.test/", "https://user:pw@api.test/", "https://api.test:/", "https://api.test:0/",
+        "https://api.test:65536/", "https://api.test:80:80/", "https://:443/", "https://api.test:+1/", "https://[::1]/",
+        "https://api.test/a b", "https://api.test/\r\nHost: x", "https://api.test/#x", "https://api test/",
+        "https://api.test?x=/", "https://api.test/\u{e9}", "https://api.test:18446744073709551617/",
+    ] {
+        provide { KeyWiper.Recording, TlsLink.Scripted(peer_saying(Vec.new<str>(), Ending.Finishes)), Http.Tls(options()) } {
+            assert ask(post(url, "payload")) == refused(AuthError.SendFailed)
+            assert LinkControl.opened().len() == 0u64
+        }
+    }
+}
+
+test "a header value that would start another header is not sent" {
+    for value in ["Bearer a\r\nX: y", "Bearer a\nb", "Bearer \u{0}", "Bearer \u{7f}"] {
+        provide { KeyWiper.Recording, TlsLink.Scripted(peer_saying(Vec.new<str>(), Ending.Finishes)), Http.Tls(options()) } {
+            let request = request_with("https://api.test/", Option.Some(secret_of(value)), "payload")
+            assert ask(move request) == refused(AuthError.SendFailed)
+            assert LinkControl.written().len() == 0u64
+            assert LinkControl.closed() == 1u64
+        }
+    }
+}
+
+// --- the answers that are accepted ---------------------------------------
+
+test "a sized answer and a chunked one arrive whole however they are cut up" {
+    let sized = "HTTP/1.1 200 OK\r\nServer: x\r\ncOnTent-lEngth: \t5 \r\nX-Empty:\r\n\r\nhello"
+    let chunked = "HTTP/1.1 200\r\nTransfer-Encoding: Chunked\r\n\r\n3\r\nhel\r\n0002;name=\"v\"\r\nlo\r\n0\r\nTrailer: x\r\n\r\n"
+    for text in [sized, chunked] {
+        assert answer_to([text.clone()]) == answer(200u16, "hello")
+        assert answer_to(byte_by_byte(text)) == answer(200u16, "hello")
+    }
+}
+
+test "nothing is read past the end of an answer" {
+    // The peer keeps the connection open: waiting for more would be a timeout.
+    for text in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok and more",
+    ] {
+        assert outcome_with(peer_saying([text.clone()], Ending.Stalls)) == answer(200u16, "ok")
+    }
+    assert outcome_with(peer_saying(["HTTP/1.1 204 No Content\r\n\r\n"], Ending.Stalls)) == answer(204u16, "")
+}
+
+test "a redirect is an answer like any other, and nothing follows it" {
+    for status in [301u16, 302u16, 303u16, 307u16, 308u16] {
+        let text = "HTTP/1.1 ${status} Moved\r\nLocation: https://elsewhere.test/\r\nContent-Length: 0\r\n\r\n"
+        provide { KeyWiper.Recording, TlsLink.Scripted(peer_saying([text.clone()], Ending.Finishes)), Http.Tls(options()) } {
+            assert ask(post("https://api.test/", "payload")) == answer(status, "")
+            assert LinkControl.opened() == ["api.test 443 /roots.pem 1234"]
+            assert LinkControl.written().len() == 1u64
+        }
+    }
+}
+
+test "an answer of exactly the largest size is accepted" {
+    // 64 KiB in pieces of 4 KiB, sized and chunked.
+    let piece = repeated("0123456789abcdef", 256u64)
+    let sized: Vec<str> = ["HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n"]
+    let chunked: Vec<str> = ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"]
+    let at = 0u64
+    while at < 16u64 {
+        sized.push(piece.clone())
+        chunked.push("1000\r\n")
+        chunked.push(piece.clone())
+        chunked.push("\r\n")
+        at = at + 1u64
+    }
+    chunked.push("0\r\n\r\n")
+    let whole = repeated(piece, 16u64)
+    assert answer_to(sized) == answer(200u16, whole)
+    assert answer_to(chunked) == answer(200u16, whole)
+}
+
+// --- the answers that are refused ----------------------------------------
+
+test "an answer whose length is missing, repeated or contradictory is refused" {
+    for fields in [
+        "", "Content-Length: 5\r\nContent-Length: 5\r\n", "Content-Length: 5\r\nContent-Length: 6\r\n",
+        "Content-Length: 5, 5\r\n", "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+        "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+        "Transfer-Encoding: gzip, chunked\r\n", "Transfer-Encoding: identity\r\n", "Transfer-Encoding:\r\n", "Content-Length:\r\n",
+        "Content-Length: -5\r\n", "Content-Length: +5\r\n", "Content-Length: 0x5\r\n", "Content-Length: 5 5\r\n",
+        "Content-Length : 5\r\n", " Content-Length: 5\r\n", "X: y\r\n Content-Length: 5\r\n",
+    ] {
+        assert answer_to(["HTTP/1.1 200 OK\r\n${fields}\r\n5\r\nhello\r\n0\r\n\r\n"]) == refused(AuthError.MalformedResponse)
+    }
+}
+
+test "a header section that is not exactly HTTP/1.1 is refused" {
+    let length = "Content-Length: 0\r\n\r\n"
+    for text in [
+        "HTTP/1.0 200 OK\r\n${length}", "HTTP/2 200\r\n${length}", "http/1.1 200 OK\r\n${length}", "HTTP/1.1 20 OK\r\n${length}",
+        "HTTP/1.1 2000 OK\r\n${length}", "HTTP/1.1  200 OK\r\n${length}", "HTTP/1.1 2x0 OK\r\n${length}", "HTTP/1.1 600 OK\r\n${length}",
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n${length}", "HTTP/1.1 101 Switching\r\n${length}", "\r\n\r\n",
+        "\r\nHTTP/1.1 200 OK\r\n${length}", "HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n", "HTTP/1.1 200 OK\r\nX: a\rb\r\n${length}",
+        "HTTP/1.1 200 OK\r\nX: a\u{0}b\r\n${length}", "HTTP/1.1 200 OK\r\nno colon\r\n${length}", "HTTP/1.1 200 OK\r\n: x\r\n${length}",
+        "HTTP/1.1 200 OK\r\nna me: x\r\n${length}", "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\nhello",
+        "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    ] {
+        assert answer_to([text.clone()]) == refused(AuthError.MalformedResponse)
+    }
+}
+
+test "a chunked body that is not exactly framed is refused" {
+    for body in [
+        "\r\n\r\n", "x\r\n", ";ext\r\n", "-1\r\n", "5 \r\nhello\r\n0\r\n\r\n", "5\nhello\r\n0\r\n\r\n", "5\rhello", "5\r\nhelloX\r\n",
+        "5\r\nhello\rX", "3\r\nhello\r\n0\r\n\r\n", "0\r\nTrailer: a\nb\r\n\r\n", "1;a\u{0}\r\nx\r\n0\r\n\r\n", "1;${repeated("a", 300u64)}\r\nx\r\n0\r\n\r\n",
+    ] {
+        assert answer_to(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", body.clone()]) == refused(AuthError.MalformedResponse)
+    }
+}
+
+test "an answer that is too large is refused before it is read" {
+    for text in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999999\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10001\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffffff\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n10000\r\n",
+    ] {
+        provide { KeyWiper.Recording, TlsLink.Scripted(peer_saying([text.clone(), "never read"], Ending.Finishes)), Http.Tls(options()) } {
+            assert ask(post("https://api.test/", "payload")) == refused(AuthError.ResponseTooLarge)
+            assert LinkControl.pieces_read() == 1u64
+        }
+    }
+}
+
+test "a header or a trailer without an end is cut off at the limit" {
+    let filler = "X-Filler: ${repeated("a", 1000u64)}\r\n"
+    let header: Vec<str> = ["HTTP/1.1 200 OK\r\n"]
+    let trailer: Vec<str> = ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"]
+    let at = 0u64
+    while at < 40u64 {
+        header.push(filler.clone())
+        trailer.push(filler.clone())
+        at = at + 1u64
+    }
+    for pieces in [header, trailer] {
+        provide { KeyWiper.Recording, TlsLink.Scripted(peer_saying(pieces, Ending.Stalls)), Http.Tls(options()) } {
+            assert ask(post("https://api.test/", "payload")) == refused(AuthError.ResponseTooLarge)
+            assert LinkControl.pieces_read() <= 18u64
+        }
+    }
+}
+
+test "an answer cut short at any byte is never taken for a whole one" {
+    let sized = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    let endings = [(Ending.Finishes, AuthError.ConnectionClosed), (Ending.Cuts, AuthError.ConnectionClosed), (Ending.Stalls, AuthError.Timeout)]
+    let cuts = 0u64
+    for text in [sized.clone(), chunked.clone()] {
+        let at = 0u64
+        while at < text.len() {
+            // A read of nothing is how the end is reported, so an empty beginning is
+            // no piece at all.
+            let sent = Vec.new<str>()
+            if at > 0u64 {
+                sent.push(text[0u64..at].clone())
+            }
+            for (ending, error) in endings {
+                assert outcome_with(peer_saying(sent, ending)) == refused(error)
+                cuts = cuts + 1u64
+            }
+            at = at + 1u64
+        }
+    }
+    assert cuts == 3u64 * (sized.len() + chunked.len())
+}
+
+// --- what is cleared -----------------------------------------------------
+
+/// The buffers the transport clears for itself, told apart by what only they hold.
+/// `piece` and `header` are the last read and the header section; `None` for the
+/// ones that must not have existed.
+fn check_transport_wipes(frame: Option<str>, header: Option<str>, piece: Option<str>, body: str) needs { KeyWiperControl } {
+    let wiped = KeyWiperControl.entries()
+    let expected = Vec.new<str>()
+    // The request itself, which `exchange` owns.
+    expected.push("Bearer tok")
+    expected.push("payload")
+    if frame is .Some(text) {
+        expected.push(text.clone())
+    }
+    if header is .Some(text) {
+        expected.push(text.clone())
+    }
+    if piece is .Some(text) {
+        // Cleared at its full width, so nothing an earlier read left behind it
+        // survives either.
+        expected.push("${text}${repeated("\u{0}", PIECE_BYTES - text.len())}")
+    }
+    if body.len() > 0u64 {
+        expected.push(body.clone())
+    }
+    assert same_buffers(wiped, expected)
+}
+
+fn credential_request() -> Request {
+    request_with("https://api.test/", Option.Some(secret_of("Bearer tok")), "payload")
+}
+
+const FRAMED: str = "POST / HTTP/1.1\r\nHost: api.test\r\nUser-Agent: mcbot\r\nAccept: application/json\r\nConnection: close\r\nAuthorization: Bearer tok\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\npayload"
+
+test "every copy the transport makes is cleared, whichever way the exchange ends" {
+    let ok = "HTTP/1.1 200 OK\r\nSet-Cookie: c\r\nContent-Length: 6\r\n\r\n"
+    let cases: Vec<(Peer, Outcome, Option<str>, Option<str>, Option<str>, str)> = [
+        // Success.
+        (peer_saying(["${ok}secret"], Ending.Finishes), answer(200u16, "secret"), Option.Some(FRAMED), Option.Some(ok.clone()), Option.Some("${ok}secret"), "secret"),
+        // A peer that failed verification: no copy was even made.
+        (
+            Peer { pieces: Vec.new<str>(), ending: Ending.Finishes, refuse_open: Option.Some(AuthError.CertificateName), refuse_write: Option.None },
+            refused(AuthError.CertificateName), Option.None, Option.None, Option.None, "",
+        ),
+        // A request that may have been sent in part.
+        (
+            Peer { pieces: Vec.new<str>(), ending: Ending.Finishes, refuse_open: Option.None, refuse_write: Option.Some(AuthError.ConnectionClosed) },
+            refused(AuthError.ConnectionClosed), Option.Some(FRAMED), Option.None, Option.None, "",
+        ),
+        // No answer, half a header, half a body.
+        (peer_saying(Vec.new<str>(), Ending.Stalls), refused(AuthError.Timeout), Option.Some(FRAMED), Option.None, Option.Some(""), ""),
+        (peer_saying(["HTTP/1.1 200 O"], Ending.Cuts), refused(AuthError.ConnectionClosed), Option.Some(FRAMED), Option.Some("HTTP/1.1 200 O"), Option.Some("HTTP/1.1 200 O"), ""),
+        (peer_saying(["${ok}sec"], Ending.Cuts), refused(AuthError.ConnectionClosed), Option.Some(FRAMED), Option.Some(ok.clone()), Option.Some("${ok}sec"), "sec"),
+        // A malformed one.
+        (peer_saying(["HTTP/1.1 200 OK\r\n\r\nsecret"], Ending.Finishes), refused(AuthError.MalformedResponse), Option.Some(FRAMED), Option.Some("HTTP/1.1 200 OK\r\n\r\n"), Option.Some("HTTP/1.1 200 OK\r\n\r\nsecret"), ""),
+    ]
+    for (peer, expected, frame, header, piece, body) in cases {
+        let wipes = 0u64
+        provide { KeyWiper.Recording, TlsLink.Scripted(peer), Http.Tls(options()) } {
+            assert ask(credential_request()) == expected
+            check_transport_wipes(frame, header, piece, body)
+            wipes = KeyWiperControl.entries().len()
+        }
+        // The same again with each single wipe refused. Whichever one it is, the
+        // operation does not report success or its own error, but the wipe.
+        let refused_at = 0u64
+        while refused_at < wipes {
+            provide { KeyWiper.Recording, TlsLink.Scripted(peer), Http.Tls(options()) } {
+                KeyWiperControl.refuse_at(refused_at)
+                let ledger = WipeLedger.open()
+                match exchange(credential_request(), mut ledger) {
+                    Result.Ok { value } => Reply.wipe(move value, mut ledger),
+                    Result.Err { .. } => (),
+                }
+                assert WipeLedger.close(move ledger).is_err()
+            }
+            refused_at = refused_at + 1u64
+        }
+    }
+}
+
+test "the codes of the TLS boundary keep their meaning" {
+    let codes = [
+        (-1i64, AuthError.TlsUnavailable), (-2i64, AuthError.ConnectFailed), (-3i64, AuthError.SendFailed),
+        (-4i64, AuthError.ConnectFailed), (-5i64, AuthError.TrustRootsMissing), (-6i64, AuthError.ConnectFailed),
+        (-7i64, AuthError.ConnectFailed), (-8i64, AuthError.Timeout), (-9i64, AuthError.CertificateDates),
+        (-10i64, AuthError.CertificateName), (-11i64, AuthError.CertificateUntrusted), (-12i64, AuthError.HandshakeFailed),
+        (-13i64, AuthError.ConnectionClosed),
+    ]
+    for (code, error) in codes {
+        assert tls_error(code) == error
+    }
+}

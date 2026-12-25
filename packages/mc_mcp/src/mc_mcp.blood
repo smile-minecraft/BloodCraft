@@ -1,7 +1,7 @@
 namespace mc_mcp
 
 /// Name this server reports in initialize.
-pub const SERVER_NAME: str = "mcbot"
+pub const SERVER_NAME: str = "bloodcraft"
 
 /// Version this server reports in initialize; keep in step with package.blood.
 pub const SERVER_VERSION: str = "0.1.0"
@@ -9,7 +9,7 @@ pub const SERVER_VERSION: str = "0.1.0"
 /// Newest MCP protocol revision this server implements.
 pub const MCP_PROTOCOL: str = "2025-06-18"
 
-/// Phase 0 hand-rolled JSON-RPC envelope types, still used by the CLI smoke
+/// Minimal JSON-RPC envelope types, still used by the CLI smoke
 /// tests. The live tool seam is handle/handle_with/handle_id in server.blood;
 /// Blood's jsonrpc package replaces this envelope once the transport lands.
 @derive(std.Json)

@@ -282,8 +282,50 @@ priv fn tool_success(tool: str, payload: std.json.Value) -> std.json.Value {
     let structured = std.json.object()
     structured.push("ok", jbool(true))
     structured.push("tool", jstr(tool))
-    structured.push("result", payload)
-    tool_result(structured.finish(), false)
+    structured.push("result", without_image(payload))
+    let result = tool_result(structured.finish(), false)
+    if std.json.Value.get_view(payload, IMAGE_MEMBER) is .Some(image) {
+        with_image(result, image)
+    } else {
+        result
+    }
+}
+
+/// The member a backend puts a base64 PNG in. It leaves as MCP image content,
+/// which a client can show, instead of as text in the structured result.
+pub const IMAGE_MEMBER: str = "image_png_base64"
+
+priv fn without_image(payload: std.json.Value) -> std.json.Value {
+    if std.json.Value.get_view(payload, IMAGE_MEMBER) is .None {
+        return payload.clone()
+    }
+    let o = std.json.object()
+    for key in object_keys(payload) {
+        if key != IMAGE_MEMBER {
+            o.push(key, member(payload, key))
+        }
+    }
+    o.finish()
+}
+
+/// The same tool result with a PNG in front of its text.
+priv fn with_image(result: std.json.Value, image: std.json.Value) -> std.json.Value {
+    let picture = std.json.object()
+    picture.push("type", jstr("image"))
+    picture.push("data", image)
+    picture.push("mimeType", jstr("image/png"))
+    let items = std.buf.new<std.json.Value>()
+    items.push(picture.finish())
+    if member(result, "content") is .List { items: texts } {
+        for text in std.buf.view_of(texts) {
+            items.push(text.clone())
+        }
+    }
+    let o = std.json.object()
+    o.push("content", std.json.Value.List { items: items })
+    o.push("structuredContent", member(result, "structuredContent"))
+    o.push("isError", member(result, "isError"))
+    o.finish()
 }
 
 /// Wraps an execution failure in the MCP tools/call result shape with

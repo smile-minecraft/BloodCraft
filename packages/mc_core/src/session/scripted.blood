@@ -1,0 +1,806 @@
+namespace mc_core
+
+// ── scripted sessions ───────────────────────────────────────────────────────
+//
+// `bloodcraft diff-test` asks two servers to do the same things at the same time and
+// compares what came back. One `ScriptRun` is one connection replaying a
+// scenario's steps over the same `Rig` the survival chain drives, and answers
+// one snapshot per step.
+//
+// Coordinates. A scenario's coordinates are offsets from the join anchor: the
+// bot's feet when the join step answered, and that position's block cell for
+// break and place. Two servers may spawn their bot in different places, so an
+// absolute coordinate would report the spawn as a difference on every step
+// while an offset from the bot's own anchor is comparable. Positions, block
+// cells and particle cells in a snapshot are all in that frame.
+//
+// Particles. What is compared is the kind, the count and the block cell the
+// bursts came from. A burst's scatter offset is random per server, and ambient
+// particles are not part of the scenario, so a burst only counts when it lands
+// within SCRIPT_PARTICLE_RADIUS of a cell the scenario names, and a kind
+// reports the lowest such cell rather than every random spot inside it.
+//
+// Entities are never sampled: entity ids differ between servers by
+// construction, so they cannot be a difference.
+
+/// Ticks a step may take before it is failed with "timeout". The rig has its
+/// own, shorter limits for the orders that have one; this is the cap for a step
+/// that waits for something else or for an order that never answers.
+const SCRIPT_JOIN_TICKS: u32 = 600u32
+const SCRIPT_LOOK_TICKS: u32 = 8u32
+const SCRIPT_OBSERVE_TICKS: u32 = 8u32
+const SCRIPT_WALK_TICKS: u32 = 1300u32
+const SCRIPT_DIG_TICKS: u32 = 400u32
+const SCRIPT_PLACE_TICKS: u32 = 200u32
+const SCRIPT_WAIT_SLACK_TICKS: u32 = 100u32
+
+/// Ticks a whole run may take over what its steps alone would allow.
+const SCRIPT_SLACK_TICKS: u64 = 400u64
+
+/// One tick of the game loop, in milliseconds.
+const SCRIPT_TICK_MS: u64 = LIVE_TICK_NS / 1_000_000u64
+
+/// How many block samples one snapshot may carry. A snapshot that would carry
+/// more says how many it dropped: a shortened map is never passed off as the
+/// whole one.
+pub const SCRIPT_BLOCK_CAP: u64 = 128u64
+
+/// How far, in blocks, a particle burst may land from a cell the scenario
+/// names and still be counted as the scenario's.
+const SCRIPT_PARTICLE_RADIUS: f64 = 8.0f64
+
+/// What a step asks a server to do.
+@derive(Copy, Eq)
+pub enum ScriptAction {
+    Join
+    Move
+    Look
+    Break
+    Place
+    Wait
+    Observe
+}
+
+/// One step as a session runs it. The CLI's scenario step converts to this; the
+/// session never sees the scenario file's keywords.
+pub struct ScriptStep {
+    pub action: ScriptAction
+    /// The name a join step logs in with; empty on every other action.
+    pub user: str
+    /// A move offset from the join anchor, in blocks.
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// The view a look step sends.
+    pub yaw: f64
+    pub pitch: f64
+    /// A break or place offset from the join anchor's block cell.
+    pub block_x: i32
+    pub block_y: i32
+    pub block_z: i32
+    /// The block state a place step asks for.
+    pub block: u32
+    /// How many ticks a wait step waits.
+    pub ticks: u64
+}
+
+/// A step with the action it asks for and every other field zero.
+pub fn ScriptStep.blank(action: ScriptAction) -> ScriptStep {
+    ScriptStep {
+        action: action,
+        user: "",
+        x: 0.0f64,
+        y: 0.0f64,
+        z: 0.0f64,
+        yaw: 0.0f64,
+        pitch: 0.0f64,
+        block_x: 0i32,
+        block_y: 0i32,
+        block_z: 0i32,
+        block: 0u32,
+        ticks: 0u64,
+    }
+}
+
+/// One sampled cell of the world, in the join anchor's frame.
+@derive(Copy, Eq)
+pub struct ScriptBlock {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    /// The block state id. Wide enough for a state no 16-bit field could hold.
+    pub block: u32
+}
+
+/// One occupied bag slot.
+@derive(Copy, Eq)
+pub struct ScriptStack {
+    /// The slot index in the player's own window, as the server numbers it.
+    pub slot: u8
+    pub item: u32
+    pub count: u32
+}
+
+/// What one particle kind came to during a step.
+@derive(Copy, Eq)
+pub struct ScriptParticle {
+    pub kind: u16
+    pub count: u32
+    /// The lowest block cell the kind's bursts came from, in the anchor frame.
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// What one step left behind.
+pub struct ScriptSnapshot {
+    /// The bot's feet, relative to the join anchor.
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// The view a look step last sent, and 0 before any step sent one.
+    pub yaw: f64
+    pub pitch: f64
+    pub blocks: Vec<ScriptBlock>
+    pub inventory: Vec<ScriptStack>
+    pub particles: Vec<ScriptParticle>
+    /// Whether the step did what the scenario asked on this server.
+    pub ok: bool
+    /// Why the step failed; empty when it did not.
+    pub reason: str
+    /// How many blocks the snapshot cap dropped, so truncation is stated.
+    pub blocks_dropped: u64
+}
+
+/// Everything one scripted session came to.
+pub struct ScriptRecord {
+    /// True when every step answered.
+    pub ok: bool
+    /// Why the run stopped early: a broken link, a kick, the deadline. Empty
+    /// when every step answered.
+    pub message: str
+    pub snapshots: Vec<ScriptSnapshot>
+}
+
+/// A block cell, absolute.
+@derive(Copy, Eq, Ord)
+priv struct ScriptCell {
+    x: i32
+    y: i32
+    z: i32
+}
+
+/// The particle count of one kind within one step.
+@derive(Copy, Eq)
+priv struct ScriptKind {
+    kind: u16
+    count: u64
+    cell: ScriptCell
+}
+
+/// What a place step found in the bag.
+@derive(Copy)
+priv struct ScriptPlace {
+    want: StateRange
+    hotbar: inventory.HotbarSlot
+    /// True when the item sits in the main inventory and one click has to move
+    /// it to the hotbar first.
+    bring: bool
+    /// The window slot the item sits in when it has to be moved.
+    slot: inventory.WindowSlot
+}
+
+/// One connection's script state.
+priv struct ScriptRun {
+    rig: Rig
+    steps: [ScriptStep]
+    /// The step being answered.
+    at: u64
+    anchor: bool
+    ax: f64
+    ay: f64
+    az: f64
+    acx: i32
+    acy: i32
+    acz: i32
+    /// The absolute cells the scenario names, for the particle reach.
+    cells: Vec<ScriptCell>
+    look_yaw: f64
+    look_pitch: f64
+    /// True while an order is under way and its verdict is still owed.
+    pending: bool
+    /// True while a place step's first click is moving an item to the hotbar.
+    bringing: bool
+    bring_ground: interact.BlockPos
+    bring_hotbar: inventory.HotbarSlot
+    bring_want: StateRange
+    step_ticks: u32
+    step_limit: u32
+    /// Every cell this connection saw change since the scenario began.
+    edits: Vec<ScriptCell>
+    /// The particle counts of the step under way.
+    kinds: Vec<ScriptKind>
+    pbuf: particles.ParticleBuffer
+    snapshots: Vec<ScriptSnapshot>
+    over: bool
+    message: str
+}
+
+/// The name the join step logs in with: the first join step names it, and a
+/// scenario without one logs in as "bloodcraft".
+pub fn script_login_user(steps: [ScriptStep]) -> str {
+    for step in steps {
+        if step.action == ScriptAction.Join && step.user != "" {
+            return step.user.clone()
+        }
+    }
+    "bloodcraft"
+}
+
+/// Milliseconds a whole script may take: every step's own limit plus slack.
+fn script_budget_ms(steps: [ScriptStep]) -> u64 {
+    let ticks = SCRIPT_SLACK_TICKS
+    for step in steps {
+        ticks = ticks + script_limit(step).to_u64()
+    }
+    ticks * SCRIPT_TICK_MS
+}
+
+fn script_limit(step: ScriptStep) -> u32 {
+    match step.action {
+        ScriptAction.Join => SCRIPT_JOIN_TICKS,
+        ScriptAction.Move => SCRIPT_WALK_TICKS,
+        ScriptAction.Look => SCRIPT_LOOK_TICKS,
+        ScriptAction.Break => SCRIPT_DIG_TICKS,
+        ScriptAction.Place => SCRIPT_PLACE_TICKS,
+        ScriptAction.Wait => script_wait_limit(step.ticks),
+        ScriptAction.Observe => SCRIPT_OBSERVE_TICKS,
+    }
+}
+
+fn script_wait_limit(ticks: u64) -> u32 {
+    let capped = if ticks > 1_000_000u64 { 1_000_000u64 } else { ticks }
+    (capped + SCRIPT_WAIT_SLACK_TICKS.to_u64()).to_u32()
+}
+
+/// The block cell a coordinate falls in, floored so negative offsets floor the
+/// way a block boundary does.
+fn script_cell(v: f64) -> i32 {
+    std.f64.floor(v).to_i32()
+}
+
+fn script_run_new(steps: [ScriptStep]) -> ScriptRun {
+    let limit = if steps.len() > 0u64 { script_limit(steps[0u64]) } else { SCRIPT_JOIN_TICKS }
+    ScriptRun {
+        rig: Rig.new(),
+        steps: steps,
+        at: 0u64,
+        anchor: false,
+        ax: 0.0f64,
+        ay: 0.0f64,
+        az: 0.0f64,
+        acx: 0i32,
+        acy: 0i32,
+        acz: 0i32,
+        cells: Vec.new<ScriptCell>(),
+        look_yaw: 0.0f64,
+        look_pitch: 0.0f64,
+        pending: false,
+        bringing: false,
+        bring_ground: interact.BlockPos.new(0i32, 0i32, 0i32),
+        bring_hotbar: inventory.HotbarSlot(0u64),
+        bring_want: StateRange { min: 0u32, max: 0u32 },
+        step_ticks: 0u32,
+        step_limit: limit,
+        edits: Vec.new<ScriptCell>(),
+        kinds: Vec.new<ScriptKind>(),
+        pbuf: particles.ParticleBuffer.new(),
+        snapshots: Vec.new<ScriptSnapshot>(),
+        over: false,
+        message: "",
+    }
+}
+
+/// Locks the anchor the whole run is measured from and the cells the scenario
+/// names, once the server has put the bot somewhere.
+fn script_set_anchor(mut s: ScriptRun) {
+    let feet = Rig.feet(s.rig)
+    s.ax = feet.x
+    s.ay = feet.y
+    s.az = feet.z
+    s.acx = script_cell(feet.x)
+    s.acy = script_cell(feet.y)
+    s.acz = script_cell(feet.z)
+    s.anchor = true
+    s.cells = script_named_cells(s)
+}
+
+/// The absolute cells the scenario names: every break and place cell and the
+/// cell each move target falls in.
+fn script_named_cells(s: ScriptRun) -> Vec<ScriptCell> {
+    let cells: Vec<ScriptCell> = []
+    for step in s.steps {
+        match step.action {
+            ScriptAction.Move => cells.push(ScriptCell {
+                x: script_cell(s.ax + step.x),
+                y: script_cell(s.ay + step.y),
+                z: script_cell(s.az + step.z),
+            }),
+            ScriptAction.Break => cells.push(ScriptCell {
+                x: s.acx + step.block_x,
+                y: s.acy + step.block_y,
+                z: s.acz + step.block_z,
+            }),
+            ScriptAction.Place => cells.push(ScriptCell {
+                x: s.acx + step.block_x,
+                y: s.acy + step.block_y,
+                z: s.acz + step.block_z,
+            }),
+            _ => (),
+        }
+    }
+    cells
+}
+
+/// True when a point is within reach of a cell the scenario names.
+fn script_near(s: ScriptRun, x: f64, y: f64, z: f64) -> bool {
+    for cell in s.cells {
+        let dx = x - (std.i32.to_f64(cell.x) + 0.5)
+        let dy = y - (std.i32.to_f64(cell.y) + 0.5)
+        let dz = z - (std.i32.to_f64(cell.z) + 0.5)
+        if dx * dx + dy * dy + dz * dz <= SCRIPT_PARTICLE_RADIUS * SCRIPT_PARTICLE_RADIUS {
+            return true
+        }
+    }
+    false
+}
+
+fn script_cell_min(a: ScriptCell, b: ScriptCell) -> ScriptCell {
+    if b < a { b } else { a }
+}
+
+/// Counts one particle burst of a kind against the step under way, keeping the
+/// lowest cell it came from.
+fn script_note_kind(mut s: ScriptRun, kind: u16, added: u64, cell: ScriptCell) {
+    let i = 0u64
+    while i < s.kinds.len() {
+        let entry = s.kinds[i]
+        if entry.kind == kind {
+            s.kinds[i] = ScriptKind {
+                kind: entry.kind,
+                count: entry.count + added,
+                cell: script_cell_min(entry.cell, cell),
+            }
+            return
+        }
+        i = i + 1u64
+    }
+    s.kinds.push(ScriptKind { kind: kind, count: added, cell: cell })
+}
+
+/// One particle burst: counted when it landed where the scenario is, and
+/// counted with the engine's own level-particle rule so the number is the one
+/// the rest of the engine sees.
+fn script_see_particles(mut s: ScriptRun, burst: mc_proto.PlayWorldParticles) {
+    if !s.anchor || !script_near(s, burst.x, burst.y, burst.z) {
+        return
+    }
+    let seed = particle_seed(burst.particle)
+    let ev = particles.LevelParticles {
+        kind: seed.kind,
+        long_distance: burst.long_distance,
+        always_show: burst.always_show,
+        x: burst.x,
+        y: burst.y,
+        z: burst.z,
+        offset_x: burst.offset_x,
+        offset_y: burst.offset_y,
+        offset_z: burst.offset_z,
+        velocity_offset: burst.velocity_offset,
+        amount: burst.amount,
+        data: seed.data,
+    }
+    let added = particles.apply_level_particles(mut s.pbuf, ev, s.rig.tick)
+    script_note_kind(mut s, seed.kind, added, ScriptCell {
+        x: script_cell(burst.x),
+        y: script_cell(burst.y),
+        z: script_cell(burst.z),
+    })
+}
+
+/// Watches what the snapshot needs and hands the event to the rig, which
+/// applies it to the world, the windows and the particle buffer.
+fn script_hear(mut s: ScriptRun, event: mc_proto.PlayEvent) -> mc_proto.PlayApply {
+    if Rig.hear(mut s.rig, event) == mc_proto.PlayApply.BadChunk {
+        return mc_proto.PlayApply.BadChunk
+    }
+    match event {
+        mc_proto.PlayEvent.BlockChange(change) => {
+            s.edits.push(ScriptCell {
+                x: change.location.x,
+                y: change.location.y,
+                z: change.location.z,
+            })
+        },
+        mc_proto.PlayEvent.MultiBlockChange(change) => {
+            for record in change.records {
+                let edit = section_edit(change.chunk, record)
+                s.edits.push(ScriptCell {
+                    x: edit.x.to_i32(),
+                    y: edit.y.to_i32(),
+                    z: edit.z.to_i32(),
+                })
+            }
+        },
+        mc_proto.PlayEvent.WorldParticles(burst) => script_see_particles(mut s, burst),
+        _ => (),
+    }
+    mc_proto.PlayApply.Ok
+}
+
+/// The occupied slots of the player's own window, as the server numbers them.
+fn script_inventory(s: ScriptRun) -> Vec<ScriptStack> {
+    let out: Vec<ScriptStack> = []
+    let window = s.rig.bag.own
+    for i in OWN_FIRST..OWN_END {
+        let held = window.slots[i]
+        if !inventory.is_empty(held) {
+            out.push(ScriptStack { slot: i.to_u8(), item: held.id, count: held.count })
+        }
+    }
+    out
+}
+
+/// The sorted, deduplicated cells a snapshot reports: every cell this
+/// connection saw change since the scenario began, plus every cell the
+/// scenario names, each with the state the world holds now. Cells the world
+/// has no chunk for are left out: there is no state to report.
+fn script_blocks(s: ScriptRun) -> (Vec<ScriptBlock>, u64) {
+    let cells: Vec<ScriptCell> = []
+    for cell in s.edits {
+        cells.push(cell)
+    }
+    for step in s.steps {
+        if step.action == ScriptAction.Break || step.action == ScriptAction.Place {
+            cells.push(ScriptCell {
+                x: s.acx + step.block_x,
+                y: s.acy + step.block_y,
+                z: s.acz + step.block_z,
+            })
+        }
+    }
+    cells.sort()
+    let out: Vec<ScriptBlock> = []
+    let dropped = 0u64
+    let previous = ScriptCell { x: 0i32, y: 0i32, z: 0i32 }
+    let seen_any = false
+    for cell in cells {
+        if seen_any && cell == previous {
+            // The sort put a repeat right behind its first copy.
+        } else {
+            previous = cell
+            seen_any = true
+            match script_state(s, cell) {
+                Option.Some(state) => {
+                    if out.len() < SCRIPT_BLOCK_CAP {
+                        out.push(ScriptBlock {
+                            x: cell.x - s.acx,
+                            y: cell.y - s.acy,
+                            z: cell.z - s.acz,
+                            block: state,
+                        })
+                    } else {
+                        dropped = dropped + 1u64
+                    }
+                },
+                Option.None => (),
+            }
+        }
+    }
+    (move out, dropped)
+}
+
+/// The state the world holds at a cell, or None when it has no chunk there.
+fn script_state(s: ScriptRun, cell: ScriptCell) -> Option<u32> {
+    WorldSession.block_at(s.rig.world, std.i32.to_i64(cell.x), std.i32.to_i64(cell.y), std.i32.to_i64(cell.z))
+}
+
+/// The particle kinds of the step under way, in the anchor frame.
+fn script_particle_summary(s: ScriptRun) -> Vec<ScriptParticle> {
+    let out: Vec<ScriptParticle> = []
+    for entry in s.kinds {
+        out.push(ScriptParticle {
+            kind: entry.kind,
+            count: script_count_u32(entry.count),
+            x: std.i32.to_f64(entry.cell.x - s.acx),
+            y: std.i32.to_f64(entry.cell.y - s.acy),
+            z: std.i32.to_f64(entry.cell.z - s.acz),
+        })
+    }
+    out
+}
+
+/// A particle count as a report field. Reaching the cap would take a million
+/// bursts in one step; a count that large saturates instead of wrapping.
+fn script_count_u32(count: u64) -> u32 {
+    if count > 0xffff_ffffu64 { 0xffff_ffffu32 } else { count.to_u32() }
+}
+
+fn script_snapshot(s: ScriptRun, ok: bool, reason: str) -> ScriptSnapshot {
+    let (blocks, dropped) = script_blocks(s)
+    ScriptSnapshot {
+        x: s.rig.walk.entity.x - s.ax,
+        y: s.rig.walk.entity.y - s.ay,
+        z: s.rig.walk.entity.z - s.az,
+        yaw: s.look_yaw,
+        pitch: s.look_pitch,
+        blocks: move blocks,
+        inventory: script_inventory(s),
+        particles: script_particle_summary(s),
+        ok: ok,
+        reason: reason.clone(),
+        blocks_dropped: dropped,
+    }
+}
+
+/// Arms the step at `s.at`: its tick limit, and a clean per-step slate.
+fn script_arm(mut s: ScriptRun) {
+    s.step_ticks = 0u32
+    s.kinds = Vec.new<ScriptKind>()
+    if s.at < s.steps.len() {
+        s.step_limit = script_limit(s.steps[s.at])
+    }
+}
+
+/// Closes the step under way: one snapshot, then the next step. A failed step
+/// is an observation, not the end of the run, so the run goes on.
+fn script_finish(mut s: ScriptRun, ok: bool, reason: str) {
+    let snapshot = script_snapshot(s, ok, reason)
+    s.snapshots.push(snapshot)
+    s.pending = false
+    s.bringing = false
+    s.at = s.at + 1u64
+    if s.at >= s.steps.len() {
+        s.over = true
+    }
+    script_arm(mut s)
+}
+
+/// The item in the bag that places a block state, and where to place it from.
+/// Item and block names are one table in this build, so an item that places a
+/// block has the block's state range under its own name.
+fn script_place_item(bag: Bag, state: u32) -> Option<ScriptPlace> {
+    for i in OWN_FIRST..OWN_END {
+        let held = bag.own.slots[i]
+        if !inventory.is_empty(held) {
+            let name = item_name(held.id)
+            if name != "" {
+                if block_states(name) is .Some(range) {
+                    if StateRange.holds(range, state) {
+                        return script_place_from(bag, held.id, range)
+                    }
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+fn script_place_from(bag: Bag, item: u32, want: StateRange) -> Option<ScriptPlace> {
+    if Bag.hotbar_of(bag, item) is .Some(hotbar) {
+        return Option.Some(ScriptPlace {
+            want: want,
+            hotbar: hotbar,
+            bring: false,
+            slot: inventory.WindowSlot(0u64),
+        })
+    }
+    if player_slot_of(bag.own, item) is .Some(slot) {
+        return Option.Some(ScriptPlace {
+            want: want,
+            hotbar: inventory.HotbarSlot(0u64),
+            bring: true,
+            slot: slot,
+        })
+    }
+    Option.None
+}
+
+/// Begins the step at `s.at`: sends what the step sends, starts its order, or
+/// answers it at once when the step waits for neither.
+fn script_start(mut s: ScriptRun, mut out: Vec<Vec<u8>>) {
+    if s.over {
+        return
+    }
+    let step = s.steps[s.at]
+    match step.action {
+        ScriptAction.Join => {
+            if Rig.ready(s.rig) {
+                if !s.anchor {
+                    script_set_anchor(mut s)
+                }
+                script_finish(mut s, true, "")
+            }
+        },
+        ScriptAction.Look => {
+            let on_ground = if s.rig.walk.entity.on_ground { 1u8 } else { 0u8 }
+            out.push(mc_proto.encode_play_look(step.yaw.to_f32(), step.pitch.to_f32(), on_ground))
+            s.look_yaw = step.yaw
+            s.look_pitch = step.pitch
+            script_finish(mut s, true, "")
+        },
+        ScriptAction.Observe => script_finish(mut s, true, ""),
+        ScriptAction.Wait => {
+            s.pending = true
+            Rig.begin(mut s.rig, Order.Rest(script_wait_ticks(step.ticks)))
+        },
+        ScriptAction.Move => {
+            s.pending = true
+            Rig.begin(mut s.rig, Order.WalkTo(interact.BlockPos.new(
+                script_cell(s.ax + step.x),
+                script_cell(s.ay + step.y),
+                script_cell(s.az + step.z),
+            )))
+        },
+        ScriptAction.Break => {
+            s.pending = true
+            Rig.begin(mut s.rig, Order.Dig(interact.BlockPos.new(
+                s.acx + step.block_x,
+                s.acy + step.block_y,
+                s.acz + step.block_z,
+            )))
+        },
+        ScriptAction.Place => script_start_place(mut s, step.block, step.block_x, step.block_y, step.block_z),
+    }
+}
+
+fn script_start_place(mut s: ScriptRun, block: u32, bx: i32, by: i32, bz: i32) {
+    match script_place_item(s.rig.bag, block) {
+        Option.Some(found) => {
+            let ground = interact.BlockPos.new(s.acx + bx, s.acy + by - 1i32, s.acz + bz)
+            s.pending = true
+            if found.bring {
+                s.bringing = true
+                s.bring_ground = ground
+                s.bring_hotbar = found.hotbar
+                s.bring_want = found.want
+                Rig.begin(mut s.rig, Order.Click(SlotClick {
+                    slot: found.slot,
+                    how: inventory.Click.Number(found.hotbar),
+                }))
+            } else {
+                Rig.begin(mut s.rig, Order.Place { ground: ground, hotbar: found.hotbar, want: found.want })
+            }
+        },
+        Option.None => script_finish(mut s, false, "missing_item"),
+    }
+}
+
+fn script_wait_ticks(ticks: u64) -> u32 {
+    if ticks > 1_000_000u64 { 1_000_000u32 } else { ticks.to_u32() }
+}
+
+/// One tick: settle the order that answered, begin the step that is due, and
+/// let the rig send its own packets for the tick.
+fn script_tick(mut s: ScriptRun) -> mc_proto.PlayReply needs { std.sys.Clock } {
+    if s.over {
+        return mc_proto.PlayReply.Done
+    }
+    s.rig.tick = s.rig.tick + 1u32
+    if !s.rig.walk.initialized {
+        // Nothing may be sent before the server has placed the player, and the
+        // ticks still count so a join step gives up on a server that never does.
+        s.step_ticks = s.step_ticks + 1u32
+        if s.step_ticks > s.step_limit {
+            script_finish(mut s, false, "timeout")
+        }
+        return mc_proto.PlayReply.Ok
+    }
+    let out: Vec<Vec<u8>> = []
+    if s.pending && !s.rig.busy {
+        let verdict = s.rig.verdict
+        s.rig.verdict = Verdict.Fresh
+        if s.bringing {
+            s.bringing = false
+            match verdict {
+                Verdict.Done => {
+                    s.pending = true
+                    s.step_limit = s.step_ticks + SCRIPT_PLACE_TICKS
+                    Rig.begin(mut s.rig, Order.Place {
+                        ground: s.bring_ground,
+                        hotbar: s.bring_hotbar,
+                        want: s.bring_want,
+                    })
+                },
+                Verdict.Failed(fault) => script_finish(mut s, false, Fault.label(fault)),
+                _ => script_finish(mut s, false, "click_refused"),
+            }
+        } else {
+            s.pending = false
+            match verdict {
+                Verdict.Failed(fault) => script_finish(mut s, false, Fault.label(fault)),
+                _ => script_finish(mut s, true, ""),
+            }
+        }
+    }
+    if s.over {
+        return mc_proto.PlayReply.SendAll(move out)
+    }
+    if !s.pending {
+        script_start(mut s, mut out)
+    }
+    if s.over {
+        return mc_proto.PlayReply.SendAll(move out)
+    }
+    Rig.work(mut s.rig, mut out)
+    s.step_ticks = s.step_ticks + 1u32
+    if s.step_ticks > s.step_limit {
+        script_finish(mut s, false, "timeout")
+    }
+    mc_proto.PlayReply.SendAll(move out)
+}
+
+fn script_input(mut s: ScriptRun, input: mc_proto.PlayInput) -> mc_proto.PlayReply needs { std.sys.Clock } {
+    match input {
+        .Event(event) => {
+            if script_hear(mut s, event) == mc_proto.PlayApply.BadChunk {
+                return mc_proto.PlayReply.BadChunk
+            }
+            mc_proto.PlayReply.Ok
+        },
+        .Tick => script_tick(mut s),
+    }
+}
+
+/// Turns a finished run into its record: a link that broke or a session that
+/// ended before the last step answered says why.
+fn script_record(move s: ScriptRun, ended: Result<mc_proto.SessionReport, ConnectFailure>) -> ScriptRecord {
+    let ok = s.over
+    let message = if s.over { "" } else { script_stop_message(ended) }
+    ScriptRecord { ok: ok, message: message, snapshots: move s.snapshots }
+}
+
+fn script_stop_message(ended: Result<mc_proto.SessionReport, ConnectFailure>) -> str {
+    match ended {
+        Result.Err { error } => ConnectFailure.label(error),
+        Result.Ok { value: report } => {
+            if reached_play(report) { "deadline" } else { "not_in_play" }
+        },
+    }
+}
+
+/// Runs a script over an already connected link: the caller keeps the link.
+pub fn run_script_on_link(
+    link: mc_proto.WireLink, host: str, port: u16, user: str, heartbeat_ns: u64, deadline: Option<u64>,
+    steps: [ScriptStep],
+) -> ScriptRecord needs { mc_proto.Wire, std.tasks.Tasks, std.sys.Clock } fails { ConnectFailure } {
+    let s = script_run_new(steps)
+    let ended: Result<mc_proto.SessionReport, ConnectFailure> = try {
+        Result.Ok { value: mc_proto.run_session_loop(
+            link, host, port, user, heartbeat_ns, deadline, Option.None, LIVE_TICK_NS,
+            { |input| script_input(mut s, input) }
+        )? }
+    } catch {
+        e => Result.Err { error: from_session_error(e) }
+    }
+    script_record(move s, ended)
+}
+
+/// Opens an offline-mode connection and runs the whole script in it.
+pub fn connect_script_offline(host: str, port: u16, user: str, steps: [ScriptStep]) -> ScriptRecord
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ConnectFailure } {
+    provide { mc_proto.Wire = mc_proto.Wire.Tcp } {
+        let born = std.sys.Clock.now()
+        let deadline = Option.Some(born + script_budget_ms(steps) * 1_000_000u64)
+        let s = script_run_new(steps)
+        let ended: Result<mc_proto.SessionReport, ConnectFailure> = try {
+            Result.Ok { value: mc_proto.run_offline_loop(
+                host, port, user, HEARTBEAT_NS, deadline, Option.None, LIVE_TICK_NS,
+                { |input| script_input(mut s, input) }
+            )? }
+        } catch {
+            e => Result.Err { error: from_session_error(e) }
+        }
+        script_record(move s, ended)
+    }
+}

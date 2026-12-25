@@ -1,0 +1,661 @@
+namespace mc_core
+
+// The survival chain on a live connection: one session, one tick loop. This is
+// where the plan's directives meet the rig that carries them out, and where the
+// run is timed and written down.
+
+/// Ticks the server gets to place the player and list its inventory.
+const JOIN_TICKS: u32 = 600u32
+/// Directives one tick may work through. A step that ends hands straight over to
+/// the next, and every one of those either orders something or waits.
+const DIRECTIVES_PER_TICK: u32 = 32u32
+/// What the session itself may add to the run's own time limit: the login and
+/// the last packets.
+const SESSION_SLACK_MS: u64 = 40_000u64
+
+/// One step as it went.
+pub struct StepReport {
+    pub name: str
+    pub ok: bool
+    pub ticks: u32
+    pub ms: u64
+    /// Refusals and dead ends the step recovered from.
+    pub retries: u32
+    /// What the server showed for it. Empty when the step failed.
+    pub detail: str
+    /// Why it failed. Empty when it did not.
+    pub reason: str
+    /// CPU cycles of the whole process while the step ran.
+    pub cycles: u64
+}
+
+/// One whole run.
+pub struct SurvivalReport {
+    pub ok: bool
+    pub steps: Vec<StepReport>
+    pub failed_step: str
+    pub reason: str
+    pub dimension: str
+    pub loaded_chunks: u64
+    pub mobs: u64
+    pub particles: u64
+    pub ticks: u32
+    pub elapsed_ms: u64
+    pub frames_sent: u64
+    pub frames_received: u64
+    pub pulls: u64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// Process CPU cycles from one tick to the next: every frame decoded, every
+    /// event applied, the plan, the physics, the clustering and the sends in
+    /// between, waiting for the socket included. Empty where the machine has no
+    /// readable cycle counter.
+    pub tick_cycles: Vec<u64>
+    /// Wall-clock nanoseconds of each clustering pass; one runs every tick.
+    pub cluster_ns: Vec<u64>
+}
+
+/// A run in progress.
+priv struct Survivor {
+    rig: Rig
+    plan: Plan
+    steps: Vec<StepReport>
+    limit: u32
+    over: bool
+    won: bool
+    failed_step: str
+    reason: str
+    born_ns: u64
+    /// When and at which tick and cycle count the current step began.
+    step_ns: u64
+    step_tick: u32
+    step_cycles: u64
+    cycles: Option<u64>
+    tick_cycles: Vec<u64>
+    cluster_ns: Vec<u64>
+}
+
+fn survivor_new(move plan: Plan, limit: u32, now: u64) -> Survivor {
+    Survivor {
+        rig: Rig.new(),
+        plan: plan,
+        steps: Vec.new<StepReport>(),
+        limit: limit,
+        over: false,
+        won: false,
+        failed_step: "",
+        reason: "",
+        born_ns: now,
+        step_ns: now,
+        step_tick: 0u32,
+        step_cycles: 0u64,
+        cycles: Option.None,
+        tick_cycles: Vec.with_capacity<u64>(4096u64),
+        cluster_ns: Vec.with_capacity<u64>(4096u64),
+    }
+}
+
+/// Writes the current step down and starts the clock of the next one.
+fn close_step(mut s: Survivor, ok: bool, move detail: str, move reason: str, now: u64) {
+    let cycles = s.cycles ?? 0u64
+    s.steps.push(StepReport {
+        name: s.plan.step.label(),
+        ok: ok,
+        ticks: s.rig.tick - s.step_tick,
+        ms: (now - s.step_ns) / 1_000_000u64,
+        retries: s.plan.retries,
+        detail: detail,
+        reason: reason,
+        cycles: cycles - s.step_cycles,
+    })
+    s.step_ns = now
+    s.step_tick = s.rig.tick
+    s.step_cycles = cycles
+}
+
+fn lose(mut s: Survivor, fault: Fault, now: u64) {
+    s.failed_step = s.plan.step.label()
+    s.reason = fault.label()
+    s.over = true
+    close_step(mut s, false, "", fault.label(), now)
+}
+
+/// What ends a run no matter which step it is on.
+fn doom(s: Survivor) -> Option<Fault> {
+    if s.rig.health is .Some(health) {
+        if health <= 0.0f32 {
+            return Option.Some(Fault.Died)
+        }
+    }
+    if s.rig.bag.unreadable is .Some(_) {
+        return Option.Some(Fault.WindowUnreadable)
+    }
+    if s.rig.tick > s.limit {
+        return Option.Some(Fault.Deadline)
+    }
+    if !Rig.ready(s.rig) && s.rig.tick > JOIN_TICKS {
+        return Option.Some(Fault.NoSession)
+    }
+    Option.None
+}
+
+/// Asks the plan until an order is under way, there is nothing to do this tick,
+/// or the run is over.
+fn decide(mut s: Survivor, now: u64) {
+    for _ in 0u32..DIRECTIVES_PER_TICK {
+        if s.rig.busy || s.over {
+            return
+        }
+        let last = s.rig.verdict
+        s.rig.verdict = Verdict.Fresh
+        match Plan.next(mut s.plan, s.rig, last) {
+            Directive.Do(order) => Rig.begin(mut s.rig, order),
+            Directive.Wait => return,
+            Directive.StepDone(detail) => {
+                close_step(mut s, true, detail, "", now)
+                Plan.advance(mut s.plan)
+                if s.plan.step == Step.Finished {
+                    s.over = true
+                    s.won = true
+                }
+            },
+            Directive.StepFailed(fault) => lose(mut s, fault, now),
+        }
+    }
+}
+
+fn survive_tick(mut s: Survivor, cycles: Option<u64>) -> mc_proto.PlayReply needs { std.sys.Clock } {
+    if s.over {
+        return mc_proto.PlayReply.Done
+    }
+    s.rig.tick = s.rig.tick + 1u32
+    s.rig.seen_particles.tick = s.rig.tick
+    if cycles is .Some(total) {
+        if s.cycles is .Some(before) {
+            s.tick_cycles.push(total - before)
+        }
+    }
+    s.cycles = cycles
+    let now = std.sys.Clock.now()
+    let _ = particles.cluster_tick(mut s.rig.clusters, s.rig.particles, s.rig.tick)
+    s.cluster_ns.push(std.sys.Clock.now() - now)
+    if doom(s) is .Some(fault) {
+        lose(mut s, fault, now)
+        return mc_proto.PlayReply.Done
+    }
+    if !s.rig.walk.initialized {
+        return mc_proto.PlayReply.Ok
+    }
+    if Rig.ready(s.rig) {
+        decide(mut s, now)
+    }
+    let out: Vec<Vec<u8>> = []
+    Rig.work(mut s.rig, mut out)
+    mc_proto.PlayReply.SendAll(move out)
+}
+
+fn survive_input(mut s: Survivor, counters: std.perf.HwCounters, input: mc_proto.PlayInput) -> mc_proto.PlayReply needs { std.sys.Clock } {
+    match input {
+        .Event(event) => {
+            if Rig.hear(mut s.rig, event) == mc_proto.PlayApply.BadChunk {
+                return mc_proto.PlayReply.BadChunk
+            }
+            mc_proto.PlayReply.Ok
+        },
+        .Tick => survive_tick(mut s, std.perf.HwCounters.read(counters).cycles),
+    }
+}
+
+/// The same hook with no CPU counters.
+///
+/// The counters are a host effect, and they only ever feed the per-tick samples
+/// a report prints: nothing a tick decides is read from them. A test driving
+/// the loop in the simulated engine cannot open them, and a replay has no
+/// report to fill, so both use this one.
+fn survive_input_plain(mut s: Survivor, input: mc_proto.PlayInput) -> mc_proto.PlayReply needs { std.sys.Clock } {
+    match input {
+        .Event(event) => {
+            if Rig.hear(mut s.rig, event) == mc_proto.PlayApply.BadChunk {
+                return mc_proto.PlayReply.BadChunk
+            }
+            mc_proto.PlayReply.Ok
+        },
+        .Tick => survive_tick(mut s, Option.None),
+    }
+}
+
+/// Turns a finished run into its report. A connection that broke down fails the
+/// step it broke in; a session that ended on its own deadline before the plan
+/// noticed fails it too.
+fn survival_report(
+    move s: Survivor, link: Result<mc_proto.SessionReport, ConnectFailure>, now: u64
+) -> SurvivalReport {
+    if !s.over {
+        if link is .Err(broken) {
+            let why = ConnectFailure.label(broken)
+            s.failed_step = s.plan.step.label()
+            s.reason = why.clone()
+            close_step(mut s, false, "", why, now)
+        } else {
+            lose(mut s, Fault.Deadline, now)
+        }
+    }
+    let (sent, received) = match link {
+        Result.Ok { value: report } => (report.frames_sent, report.frames_received),
+        Result.Err { .. } => (0u64, 0u64),
+    }
+    SurvivalReport {
+        ok: s.won,
+        failed_step: s.failed_step.clone(),
+        reason: s.reason.clone(),
+        dimension: WorldSession.dimension_name(s.rig.world),
+        loaded_chunks: WorldSession.loaded_chunks(s.rig.world),
+        mobs: Mobs.count(s.rig.mobs),
+        particles: s.rig.seen_particles.captured,
+        ticks: s.rig.tick,
+        elapsed_ms: (now - s.born_ns) / 1_000_000u64,
+        frames_sent: sent,
+        frames_received: received,
+        pulls: WorldSession.pulls(s.rig.world),
+        x: s.rig.walk.entity.x,
+        y: s.rig.walk.entity.y,
+        z: s.rig.walk.entity.z,
+        steps: s.steps,
+        tick_cycles: s.tick_cycles,
+        cluster_ns: s.cluster_ns,
+    }
+}
+
+/// Ticks a time limit allows, saturated so an absurd limit cannot wrap.
+fn limit_ticks(limit_ms: u64) -> u32 {
+    let ticks = limit_ms / 50u64
+    if ticks > 0xffff_ffffu64 { 0xffff_ffffu32 } else { ticks.to_u32() }
+}
+
+/// Runs the chain over an already connected link: the caller keeps the link.
+pub fn run_survival_on_link(
+    link: mc_proto.WireLink, host: str, port: u16, user: str, heartbeat_ns: u64, limit_ms: u64
+) -> SurvivalReport needs { mc_proto.Wire, std.tasks.Tasks, std.sys.Clock } fails { ConnectFailure } {
+    let planned = Plan.new()
+    let .Some(plan) = move planned else { fail ConnectFailure.Protocol }
+    let born = std.sys.Clock.now()
+    let s = survivor_new(move plan, limit_ticks(limit_ms), born)
+    let counters = std.perf.HwCounters.open()
+    let deadline = Option.Some(born + (limit_ms + SESSION_SLACK_MS) * 1_000_000u64)
+    let ended: Result<mc_proto.SessionReport, ConnectFailure> = try {
+        Result.Ok { value: mc_proto.run_session_loop(
+            link, host, port, user, heartbeat_ns, deadline, Option.None, LIVE_TICK_NS,
+            { |input| survive_input(mut s, counters, input) }
+        )? }
+    } catch {
+        e => Result.Err { error: from_session_error(e) }
+    }
+    std.perf.HwCounters.close(move counters)
+    survival_report(move s, ended, std.sys.Clock.now())
+}
+
+/// Opens an offline-mode connection and runs the whole chain in it. A failure
+/// before the game starts is still a report: it says which step never began.
+pub fn connect_survival_offline(host: str, port: u16, user: str, limit_ms: u64) -> SurvivalReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ConnectFailure } {
+    let planned = Plan.new()
+    let .Some(plan) = move planned else { fail ConnectFailure.Protocol }
+    provide { mc_proto.Wire = mc_proto.Wire.Tcp } {
+        let born = std.sys.Clock.now()
+        let s = survivor_new(move plan, limit_ticks(limit_ms), born)
+        let counters = std.perf.HwCounters.open()
+        let deadline = Option.Some(born + (limit_ms + SESSION_SLACK_MS) * 1_000_000u64)
+        let ended: Result<mc_proto.SessionReport, ConnectFailure> = try {
+            Result.Ok { value: mc_proto.run_offline_loop(
+                host, port, user, HEARTBEAT_NS, deadline, Option.None, LIVE_TICK_NS,
+                { |input| survive_input(mut s, counters, input) }
+            )? }
+        } catch {
+            e => Result.Err { error: from_session_error(e) }
+        }
+        std.perf.HwCounters.close(move counters)
+        survival_report(move s, ended, std.sys.Clock.now())
+    }
+}
+
+// ── recording and replaying a real run ──────────────────────────────────────
+//
+// Both of these drive the same survivor through the same session loop the live
+// runs use. A recording differs from a live run only in that its frames and its
+// ticks are tapped on the way past; a replay differs only in where the frames
+// and the time come from.
+
+/// What a recording run captured, and how the run itself went.
+pub struct RecordedRun {
+    pub report: SurvivalReport
+    /// The frames and ticks the session loop tapped, in order.
+    pub records: Vec<mc_proto.TapRecord>
+    /// One state hash per tick the run recorded.
+    pub ticks: Vec<TraceTick>
+    /// What the run was made of, for the replay to be told nothing else.
+    pub setup: TraceSetup
+}
+
+/// Runs the survival chain and records everything a replay needs, over an
+/// already connected link. The caller keeps the link.
+pub fn record_survival_on_link(
+    link: mc_proto.WireLink, host: str, port: u16, user: str, heartbeat_ns: u64, limit_ms: u64
+) -> RecordedRun needs { mc_proto.Wire, std.tasks.Tasks, std.sys.Clock } fails { ConnectFailure } {
+    let planned = Plan.new()
+    let .Some(plan) = move planned else { fail ConnectFailure.Protocol }
+    let born = std.sys.Clock.now()
+    let s = survivor_new(move plan, limit_ticks(limit_ms), born)
+    let counters = std.perf.HwCounters.open()
+    let log = tick_log_new()
+    let tapped: Vec<mc_proto.TapRecord> = Vec.new<mc_proto.TapRecord>()
+    let deadline = Option.Some(born + (limit_ms + SESSION_SLACK_MS) * 1_000_000u64)
+    let ended: Result<mc_proto.SessionReport, ConnectFailure> = try {
+        Result.Ok { value: provide { mc_proto.Tap = mc_proto.Tap.Capture } {
+            let report = mc_proto.run_session_loop_tapped(
+                link, host, port, user, heartbeat_ns, deadline, Option.None, LIVE_TICK_NS,
+                { |input| record_input(mut s, counters, log, input) }
+            )?
+            // Read the log while the capturing layer is still provided: it is
+            // the layer that holds it.
+            tapped = mc_proto.Tap.taken()
+            report
+        } }
+    } catch {
+        e => Result.Err { error: from_session_error(e) }
+    }
+    std.perf.HwCounters.close(move counters)
+    let records = tapped
+    let ticks = tick_log_take(log)
+    tick_log_release(move log)
+    RecordedRun {
+        report: survival_report(move s, ended, std.sys.Clock.now()),
+        records: records,
+        ticks: ticks,
+        setup: TraceSetup {
+            wire: TRACE_WIRE_TCP,
+            tick_hz: LIVE_TICK_HZ,
+            heartbeat_ns: heartbeat_ns,
+            user: user.clone(),
+            host: host.clone(),
+            port: port,
+            seed: 0u64,
+            limit_ticks: limit_ticks(limit_ms),
+        },
+    }
+}
+
+/// One hook call during a recording: the survivor handles it, and every tick's
+/// state is hashed right after its work ran, so the hash covers what the tick
+/// left behind and what it sent.
+fn record_input(
+    mut s: Survivor, counters: std.perf.HwCounters, log: TickLog, input: mc_proto.PlayInput
+) -> mc_proto.PlayReply needs { std.sys.Clock } {
+    // A run that was already over when the tick came has nothing left to say,
+    // and the tick that ends it is the one worth keeping: the tick that won is
+    // recorded, and the hook call after it (which only answers Done) is not.
+    let was_over = s.over
+    let reply = survive_input(mut s, counters, input)
+    match input {
+        .Tick => {
+            if was_over {
+                return reply
+            }
+            let packets = reply_packets(reply)
+            tick_log_push(log, hash_tick(s.rig, s.plan, packets.view_of()))
+            reply
+        },
+        .Event(_) => reply,
+    }
+}
+
+/// The packet bodies a reply carries, which is what a tick decided to send.
+fn reply_packets(reply: mc_proto.PlayReply) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    match reply {
+        .SendAll(bodies) => {
+            for body in bodies {
+                out.push(body.clone())
+            }
+        },
+        .Send(body) => out.push(body.clone()),
+        _ => (),
+    }
+    out
+}
+
+/// Runs a recording and compares every tick against it.
+///
+/// The transport is the recording, the clock is virtual, and the hook is the
+/// same survivor a live run uses, so a replay exercises the plan, the physics
+/// and the particles exactly as the live run did.
+pub fn replay_trace(body: TraceBody) -> ReplayReport needs { std.tasks.Tasks, std.sys.Clock } {
+    provide {
+        ReplayState = ReplayState.Memory,
+        std.sys.Clock = std.sys.Clock.Replay,
+        mc_proto.Wire = Wire.Replay,
+        mc_proto.Tap = mc_proto.Tap.Off,
+    } {
+        replay_trace_provided(body)
+    }
+}
+
+fn replay_trace_provided(body: TraceBody) -> ReplayReport
+    needs { std.tasks.Tasks, ReplayState, std.sys.Clock, mc_proto.Wire } {
+    let ticks_recorded = body.ticks.len()
+    let frames_recorded = body.frames.len()
+    let plain = body.setup
+    if plain.wire != TRACE_WIRE_TCP && plain.wire != TRACE_WIRE_MEMORY {
+        return replay_report(
+            replay_outcome(REPLAY_BAD_WIRE, 0u32, 0u32, PART_NONE, 0u64, 0u64, frames_recorded),
+            ticks_recorded, frames_recorded, 0u64, 0u64, 0u64,
+        )
+    }
+    let planned = Plan.new()
+    let .Some(plan) = move planned else {
+        return replay_report(
+            replay_outcome(REPLAY_SESSION_FAILED, 0u32, 0u32, PART_NONE, 0u64, 0u64, frames_recorded),
+            ticks_recorded, frames_recorded, 0u64, 0u64, 0u64,
+        )
+    }
+    let (frames, stamps) = replay_frames_of(body)
+    // The run's own tick limit comes from the recording: a run that ended on
+    // its deadline ended because of that number, so a replay that used a
+    // different one would be replaying a different run.
+    let limit = if plain.limit_ticks == 0u32 { std.u32.MAX } else { plain.limit_ticks }
+    let s = survivor_new(move plan, limit, 0u64)
+    let watch = replay_watch_new(body)
+    // The stamps are tick counts, so the timeline turns them into time with the
+    // tick period the recording says the run had — not the heartbeat, which is
+    // how often the server may stay quiet and says nothing about arrivals.
+    let tick_ns = if plain.tick_hz == 0u32 { LIVE_TICK_NS } else { 1_000_000_000u64 / std.u32.to_u64(plain.tick_hz) }
+    ReplayState.arm(frames.clone(), stamps.clone(), tick_ns)
+    // Nothing bounds the replay beyond the recording: its timeline is the
+    // recording, so a deadline or a frame limit would only cut it short.
+    let deadline: Option<u64> = Option.None
+    let max_frames: Option<u64> = Option.None
+    let (client, server, keep) = mc_proto.memory_pair()
+    let ended: Result<mc_proto.SessionReport, mc_proto.SessionError> = try {
+        Result.Ok { value: mc_proto.run_session_loop(
+            client, plain.host, plain.port, plain.user, plain.heartbeat_ns,
+            deadline, max_frames, tick_ns,
+            { |input| replay_input(mut s, mut watch, input) },
+        )? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    mc_proto.Wire.close(move client)
+    mc_proto.Wire.close(move server)
+    mc_proto.release_memory(move keep)
+    let sent = ReplayState.sent_total()
+    let frames_out = ReplayState.frames_out()
+    // A session that broke on a frame the codec refused is a damaged
+    // recording; one that broke any other way is a replay that did not run.
+    // Neither, nor a run that stopped before the recording did, may report
+    // success, so the code comes from all of it and not from the comparison
+    // alone.
+    let (received, broke, bad_frame) = match ended {
+        Result.Ok { value: report } => (report.frames_received, false, false),
+        Result.Err { error } => {
+            let frame = match error {
+                mc_proto.SessionError.Protocol => true,
+                mc_proto.SessionError.ChunkDecode => true,
+                _ => false,
+            }
+            (0u64, true, frame)
+        },
+    }
+    let code = replay_code(
+        watch.failed_part != PART_NONE,
+        replay_watch_complete(watch),
+        bad_frame,
+        broke,
+        ticks_recorded,
+        watch.seen,
+        frames_recorded,
+        frames_out,
+    )
+    let ticks_run = watch.seen
+    let outcome = replay_watch_outcome(watch, code, frames_out)
+    ReplayState.disarm()
+    replay_report(outcome, ticks_recorded, frames_recorded, received, sent, ticks_run)
+}
+
+fn replay_report(
+    move outcome: ReplayOutcome, ticks_recorded: u64, frames_recorded: u64, received: u64, sent: u64, ticks_run: u64
+) -> ReplayReport {
+    ReplayReport {
+        outcome: outcome,
+        frames_received: received,
+        bytes_sent: sent,
+        ticks_recorded: ticks_recorded,
+        frames_recorded: frames_recorded,
+        ticks_run: ticks_run,
+    }
+}
+
+/// One hook call during a replay: the survivor handles it, and a tick's state is
+/// hashed straight after its work ran and compared with the recording.
+fn replay_input(
+    mut s: Survivor, mut watch: ReplayWatch, input: mc_proto.PlayInput
+) -> mc_proto.PlayReply needs { std.sys.Clock, ReplayState } {
+    let was_over = s.over
+    let reply = survive_input_plain(mut s, input)
+    match input {
+        .Tick => {
+            if was_over {
+                return reply
+            }
+            let packets = reply_packets(reply)
+            let tick = hash_tick(s.rig, s.plan, packets.view_of())
+            if !replay_watch_tick(mut watch, replay_watch_parts(tick)) {
+                // The run has diverged; every tick after this one would differ
+                // for the same reason, so the replay stops at the first.
+                return mc_proto.PlayReply.Done
+            }
+            // A tick the recording holds no hash for is not an error here: the
+            // replay runs on until the run itself ends, exactly as the run
+            // that was recorded did, and a run that outlasts its recording is
+            // caught by the tick count in the verdict rather than by stopping
+            // early and leaving the recording's own frames unread.
+            reply
+        },
+        .Event(_) => reply,
+    }
+}
+
+/// Opens an offline-mode connection and records the whole chain in it.
+pub fn connect_survival_recording(host: str, port: u16, user: str, limit_ms: u64) -> RecordedRun
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ConnectFailure } {
+    let planned = Plan.new()
+    let .Some(plan) = move planned else { fail ConnectFailure.Protocol }
+    provide { mc_proto.Wire = mc_proto.Wire.Tcp } {
+        let born = std.sys.Clock.now()
+        let s = survivor_new(move plan, limit_ticks(limit_ms), born)
+        let counters = std.perf.HwCounters.open()
+        let log = tick_log_new()
+        let tapped: Vec<mc_proto.TapRecord> = Vec.new<mc_proto.TapRecord>()
+        let deadline = Option.Some(born + (limit_ms + SESSION_SLACK_MS) * 1_000_000u64)
+        let ended: Result<mc_proto.SessionReport, ConnectFailure> = try {
+            Result.Ok { value: provide { mc_proto.Tap = mc_proto.Tap.Capture } {
+                let report = mc_proto.run_offline_loop_tapped(
+                    host, port, user, HEARTBEAT_NS, deadline, Option.None, LIVE_TICK_NS,
+                    { |input| record_input(mut s, counters, log, input) }
+                )?
+                tapped = mc_proto.Tap.taken()
+                report
+            } }
+        } catch {
+            e => Result.Err { error: from_session_error(e) }
+        }
+        std.perf.HwCounters.close(move counters)
+        let ticks = tick_log_take(log)
+        tick_log_release(move log)
+        RecordedRun {
+            report: survival_report(move s, ended, std.sys.Clock.now()),
+            records: tapped,
+            ticks: ticks,
+            setup: TraceSetup {
+                wire: TRACE_WIRE_TCP,
+                tick_hz: LIVE_TICK_HZ,
+                heartbeat_ns: HEARTBEAT_NS,
+                user: user.clone(),
+                host: host.clone(),
+                port: port,
+                seed: 0u64,
+                limit_ticks: limit_ticks(limit_ms),
+            },
+        }
+    }
+}
+
+/// How many frames a recorded run captured. A caller that only reports the
+/// recording reads it from here, so the CLI never has to name the tap.
+pub fn recorded_frames(run: RecordedRun) -> u64 {
+    mc_proto.tap_frames(run.records)
+}
+
+/// Writes a recording to `path`, or says why it could not be written.
+///
+/// The bytes are built whole before anything touches the disk, and a recording
+/// that cannot be built whole is refused rather than written short. A write that
+/// fails part-way is removed, so a reader never finds a file that looks complete
+/// and is not.
+pub fn write_recording(run: RecordedRun, path: str) -> Result<u64, u8>
+    needs { std.sys.Fs } {
+    if run.ticks.len() == 0u64 || mc_proto.tap_frames(run.records) == 0u64 {
+        return Result.Err { error: TRACE_EMPTY_RUN }
+    }
+    let bytes = encode_trace(
+        run.setup,
+        recording_frames(run.records).view_of(),
+        run.ticks.view_of(),
+    )
+    if bytes.len() == 0u64 {
+        return Result.Err { error: TRACE_TOO_LARGE }
+    }
+    let size = bytes.len()
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(path, bytes)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match wrote {
+        Result.Ok { .. } => Result.Ok { value: size },
+        Result.Err { .. } => {
+            // A half-written file is not a recording: remove it rather than
+            // leave something that opens and then fails to read. If the removal
+            // fails too, the write still failed and that is what is reported;
+            // the file that is left behind fails its checksum when read.
+            let removed: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.remove(path)?
+                Result.Ok { value: () }
+            } catch {
+                e => Result.Err { error: e }
+            }
+            let _ = removed
+            Result.Err { error: TRACE_NOT_WRITTEN }
+        },
+    }
+}

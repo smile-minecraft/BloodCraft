@@ -1,0 +1,1090 @@
+namespace mc_core
+
+// Live action sessions over the deterministic memory transport: digging,
+// swinging and particle decoding. These drive the same `dig_input` /
+// `attack_input` / `particle_input` hooks the TCP session drives, so a break
+// in the wiring shows up here without a server.
+
+/// One serverbound frame of the fake server, read back as (packet id, body).
+priv struct SentPacket {
+    id: u32,
+    body: Vec<u8>,
+}
+
+/// Every framed packet the session wrote, decoded into its id and fields.
+fn drain_packets(server: mc_proto.WireLink) -> Vec<SentPacket> needs { mc_proto.Wire } {
+    let total = Vec.new<u8>()
+    loop {
+        let chunk = Vec.new<u8>()
+        match mc_proto.Wire.recv(server, 1_000_000u64, mut chunk) {
+            mc_proto.WireRecv.Data => total.push_bytes(chunk.slice(0u64, chunk.len())),
+            _ => return split_frames(total),
+        }
+    }
+}
+
+fn split_frames(move total: Vec<u8>) -> Vec<SentPacket> {
+    let out = Vec.new<SentPacket>()
+    let at = 0u64
+    while at < total.len() {
+        let decoded: Result<(mc_proto.PacketView, u64), mc_proto.Error> = try {
+            let (body, next) = mc_proto.get_frame(total.slice(0u64, total.len()), at, 2_000_000u64)?
+            let view = match mc_proto.packet_view(move body) {
+                Option.Some(p) => p,
+                Option.None => fail mc_proto.Error.Truncated { at: at, need: 1u64, avail: total.len() },
+            }
+            Result.Ok { value: (view, next) }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        match decoded {
+            Result.Ok { value: (view, next) } => {
+                out.push(SentPacket { id: view.id, body: view.body })
+                at = next
+            },
+            Result.Err { .. } => {
+                assert false
+                return out
+            },
+        }
+    }
+    out
+}
+
+fn count_packet_id(packets: Vec<SentPacket>, id: u16) -> u64 {
+    let n = 0u64
+    for packet in packets {
+        if packet.id == std.u16.to_u32(id) {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+/// The dig status of the n-th `block_dig` the session sent, or -1.
+fn dig_status_at(packets: Vec<SentPacket>, index: u64) -> i32 {
+    let seen = 0u64
+    for packet in packets {
+        if packet.id == std.u16.to_u32(mc_proto.PACKET_PLAY_TO_SERVER_BLOCK_DIG_ID) {
+            if seen == index {
+                let body = packet.body.slice(0u64, packet.body.len())
+                let parsed: Result<mc_proto.PlayServerBlockDig, mc_proto.PlayError> = try {
+                    let (dig, _next) = mc_proto.get_play_server_block_dig(body, 1u64)?
+                    Result.Ok { value: dig }
+                } catch {
+                    e => Result.Err { error: e }
+                }
+                match parsed {
+                    Result.Ok { value: dig } => return std.u32.to_i32(dig.status),
+                    Result.Err { .. } => return -1i32,
+                }
+            }
+            seen = seen + 1u64
+        }
+    }
+    -1i32
+}
+
+/// A 24-section column with stone below y = 64 and air above, so a dig at
+/// (0, 64, 0) has a real block under it.
+fn live_column() -> Vec<u8> {
+    ground_column()
+}
+
+/// Queues the login and the one column the action tests stand on, then the
+/// teleport that puts the player next to the block.
+fn queue_live_login(server: mc_proto.WireLink) needs { mc_proto.Wire } {
+    server_send(server, login_success_frame())
+    server_send(server, finish_configuration_frame())
+    server_send(server, play_login_frame("minecraft:overworld"))
+    server_send(server, map_chunk_frame(0i32, 0i32, live_column()))
+    // Standing on top of the stone at y = 64, next to (0, 64, 0)... the block
+    // at (1, 64, 0) is the target, one block east of the player's feet.
+    server_send(server, position_frame(7u32, 0.5, 65.0, 0.5))
+}
+
+test "a live dig starts on the target and stops on the formula tick" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        queue_live_login(server)
+        let request = DigRequest {
+            x: 1i32,
+            y: 63i32,
+            z: 0i32,
+            face: 1i8,
+            tool: interact.Tool.hand(),
+            // One tick of dig, then the stop: the transport test is about the
+            // packets and the counters, not about 151 ticks of waiting.
+            stop_after: Option.Some(1u32),
+            abort_after: Option.None
+        }
+        // The fake server goes quiet after the login, so the heartbeat has to
+        // outlast the dig's own observe window; otherwise the session ends on
+        // the heartbeat before the action can report.
+        let ran: Result<DigOutcome, ConnectFailure> = try {
+            Result.Ok { value: run_dig_on_link(client, "localhost", 25565u16, "Player", 60_000_000_000u64, Option.None, request)? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        let packets = drain_packets(server)
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        let report = match ran {
+            Result.Ok { value } => value.report,
+            Result.Err { .. } => {
+                assert false
+                dig_report(dig_state_new(request))
+            },
+        }
+        assert report.loaded
+        assert report.unmapped == false
+        // The stone the column carries under y = 64.
+        assert report.block == "stone"
+        assert report.predicted_ticks == 151u64
+        assert report.starts == 1u64
+        assert report.stop_tick == 1i32
+        assert report.broke == false
+        assert count_packet_id(packets, mc_proto.PACKET_PLAY_TO_SERVER_BLOCK_DIG_ID) == 2u64
+        assert dig_status_at(packets, 0u64) == 0i32
+        assert dig_status_at(packets, 1u64) == 2i32
+    }
+}
+
+/// A world holding one stone column, with the player standing on it.
+fn stone_world() -> WorldSession {
+    let world = WorldSession.new()
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Login {
+        dimension: 0u32, name: "minecraft:overworld", entity_id: 1i32,
+    })
+    let data = live_column()
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Chunk(mc_proto.PlayMapChunk {
+        x: 0i32,
+        z: 0i32,
+        heightmaps: Vec.new<mc_proto.PlayHeightmap>(),
+        chunk_data: data,
+        block_entities: Vec.new<mc_proto.PlayBlockEntity>(),
+        sky_light_mask: Vec.new<i64>(),
+        block_light_mask: Vec.new<i64>(),
+        empty_sky_light_mask: Vec.new<i64>(),
+        empty_block_light_mask: Vec.new<i64>(),
+        sky_light: Vec.new<Vec<u8>>(),
+        block_light: Vec.new<Vec<u8>>(),
+    }))
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Position(mc_proto.PlayPosition {
+        teleport_id: 7u32, x: 0.5, y: 64.0, z: 0.5,
+        dx: 0.0, dy: 0.0, dz: 0.0, yaw: 0.0, pitch: 0.0, flags: 0u32,
+    }))
+    world
+}
+
+/// What one dig tick asked the session to send.
+priv struct DigStep {
+    sent: Option<Vec<u8>>,
+    done: bool,
+}
+
+/// One tick of the dig state machine, with everything it needs provided.
+fn dig_step(
+    mut world: WorldSession, digs: DigBlocks, mut inter: interact.Interactions, mut st: DigState
+) -> DigStep needs { std.sys.Clock } {
+    match dig_tick(mut world, digs, mut inter, mut st) {
+        mc_proto.PlayReply.Send(body) => DigStep { sent: Option.Some(body), done: false },
+        mc_proto.PlayReply.SendAll(_) => DigStep { sent: Option.None, done: false },
+        mc_proto.PlayReply.Done => DigStep { sent: Option.None, done: true },
+        mc_proto.PlayReply.Ok => DigStep { sent: Option.None, done: false },
+        mc_proto.PlayReply.BadChunk => DigStep { sent: Option.None, done: true },
+    }
+}
+
+test "a dig stops on the tick the mining formula reaches 1.0F and records the server's break" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let world = stone_world()
+        let digs = DigBlocks.new()
+        let inter = interact.Interactions.new()
+        let st = dig_state_new(DigRequest {
+            x: 1i32,
+            y: 63i32,
+            z: 0i32,
+            face: 1i8,
+            tool: interact.Tool.hand(),
+            stop_after: Option.None
+            abort_after: Option.None
+        })
+        // Tick until the dig stops. The first packet is START, the second STOP.
+        let starts = 0u64
+        let stops = 0u64
+        let tick = 0u32
+        while tick < 400u32 && stops == 0u64 {
+            let step = dig_step(mut world, digs, mut inter, mut st)
+            match step.sent {
+                Option.Some(body) => {
+                    // Body layout: packet id, status, position, face, sequence.
+                    if body.len() > 2u64 && body[0u64] == 41u8 {
+                        if body[1u64] == 0u8 {
+                            starts = starts + 1u64
+                        } else if body[1u64] == 2u8 {
+                            stops = stops + 1u64
+                        }
+                    }
+                },
+                Option.None => (),
+            }
+            tick = tick + 1u32
+        }
+        assert starts == 1u64
+        assert stops == 1u64
+        assert st.starts == 1u64
+        assert st.predicted == 151u64
+        assert st.stop_tick == 151i32
+        // No break yet: the server has not said the block is gone.
+        assert st.broke == false
+        // The server's own block change is the proof. It settles the dig.
+        let _ = dig_event(mut world, mut st, mut inter, mc_proto.PlayEvent.BlockChange(mc_proto.PlayBlockChange {
+            location: mc_proto.PlayBlockPos { x: 1i32, y: 63i32, z: 0i32 },
+            kind: 0u32,
+        }))
+        assert st.broke
+        assert st.break_tick == 151i32
+        let report = dig_report(st)
+        assert report.broke
+        assert report.break_tick == report.predicted_ticks.to_i32()
+    }
+}
+
+test "a dig that is aborted sends abort and never claims a break" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let world = stone_world()
+        let digs = DigBlocks.new()
+        let inter = interact.Interactions.new()
+        let st = dig_state_new(DigRequest {
+            x: 1i32,
+            y: 63i32,
+            z: 0i32,
+            face: 1i8,
+            tool: interact.Tool.hand(),
+            stop_after: Option.None
+            abort_after: Option.Some(3u32),
+        })
+        let aborts = 0u64
+        let tick = 0u32
+        while tick < 20u32 && aborts == 0u64 {
+            let step = dig_step(mut world, digs, mut inter, mut st)
+            match step.sent {
+                Option.Some(body) => {
+                    if body.len() > 2u64 && body[0u64] == 41u8 && body[1u64] == 1u8 {
+                        aborts = aborts + 1u64
+                    }
+                },
+                Option.None => (),
+            }
+            tick = tick + 1u32
+        }
+        assert aborts == 1u64
+        assert st.aborted
+        assert st.broke == false
+        assert st.stop_tick == 3i32
+        // The block the server never removed: nothing changed it, so no break.
+        assert st.break_tick == -1i32
+    }
+}
+
+test "a dig refuses a block the mining table does not model" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let world = stone_world()
+        // State 9000 is inside the block table but outside the mining
+        // vocabulary: the dig has to say so instead of guessing a hardness.
+        let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.BlockChange(mc_proto.PlayBlockChange {
+            location: mc_proto.PlayBlockPos { x: 1i32, y: 63i32, z: 0i32 },
+            kind: 9000u32,
+        }))
+        let digs = DigBlocks.new()
+        let inter = interact.Interactions.new()
+        let st = dig_state_new(DigRequest {
+            x: 1i32,
+            y: 63i32,
+            z: 0i32,
+            face: 1i8,
+            tool: interact.Tool.hand(),
+            stop_after: Option.None
+            abort_after: Option.None
+        })
+        let step = dig_step(mut world, digs, mut inter, mut st)
+        assert step.done
+        assert step.sent is .None
+        let report = dig_report(st)
+        assert report.loaded
+        assert report.unmapped
+        assert report.starts == 0u64
+    }
+}
+
+test "the mining block table only claims blocks whose hardness it actually models" {
+    let digs = DigBlocks.new()
+    // The modelled kinds carry one hardness each (stone 1.5, cobblestone 2.0,
+    // deepslate 3.0, dirt 0.5, sand 0.5, grass block 0.6, oak log 2.0). A
+    // vanilla block whose hardness is something else must not be folded into
+    // one of them: the dig would then report a tick count that belongs to a
+    // different block.
+    //
+    // gravel is 0.6 (not the 0.5 of sand), calcite and smooth stone are 0.75
+    // and 2.0 (not the 1.5 of stone), and the deepslate family is 3.5 (not the
+    // 3.0 of deepslate) while reinforced deepslate is 55.
+    let names = std.text.split(mc_proto.BLOCK_NAMES, "\n")
+    let refused = 0u64
+    for range in mc_proto.BLOCK_STATE_RANGES {
+        let name = names[std.u16.to_u64(range.block)]
+        let is_unmodelled = name == "gravel" || name == "calcite"
+            || name == "smooth_stone" || name == "cobbled_deepslate"
+            || name == "polished_deepslate" || name == "deepslate_bricks"
+            || name == "deepslate_tiles" || name == "reinforced_deepslate"
+        if is_unmodelled {
+            let kind = DigBlocks.kind_of(digs, std.u16.to_u32(range.min_state))
+            if kind is .Some(found) {
+                // Only the plain air reading is acceptable for none of these.
+                let _ = found
+                assert false
+            }
+            refused = refused + 1u64
+        }
+    }
+    assert refused == 8u64
+    // The ones the table does model keep their mapping.
+    match DigBlocks.kind_of(digs, 1u32) {
+        Option.Some(kind) => assert kind == interact.BlockKind.Stone,
+        Option.None => assert false,
+    }
+    // Tuff and dripstone really are 1.5 like stone, so they stay.
+    let tuff_states = 0u64
+    for range in mc_proto.BLOCK_STATE_RANGES {
+        let name = names[std.u16.to_u64(range.block)]
+        if name == "tuff" || name == "dripstone_block" {
+            match DigBlocks.kind_of(digs, std.u16.to_u32(range.min_state)) {
+                Option.Some(kind) => assert kind == interact.BlockKind.Stone,
+                Option.None => assert false,
+            }
+            tuff_states = tuff_states + 1u64
+        }
+    }
+    assert tuff_states == 2u64
+}
+
+test "the mining block table maps vanilla states and refuses the rest" {
+    let digs = DigBlocks.new()
+    // Stone, dirt, oak log and bedrock are in the table; a glass pane is not.
+    match DigBlocks.kind_of(digs, 1u32) {
+        Option.Some(kind) => assert kind == interact.BlockKind.Stone,
+        Option.None => assert false,
+    }
+    match DigBlocks.kind_of(digs, 10u32) {
+        Option.Some(kind) => assert kind == interact.BlockKind.Dirt,
+        Option.None => assert false,
+    }
+    match DigBlocks.kind_of(digs, 0u32) {
+        Option.Some(kind) => assert kind == interact.BlockKind.Air,
+        Option.None => assert false,
+    }
+    match DigBlocks.kind_of(digs, 29999u32) {
+        Option.Some(_) => assert false,
+        Option.None => (),
+    }
+    assert block_kind_name(interact.BlockKind.Stone) == "stone"
+    assert block_kind_name(interact.BlockKind.OakLog) == "oak_log"
+}
+
+test "the swing interval follows the weapon's attack speed in whole ticks" {
+    // 1000 / attack_speed milliseconds, floored to ticks: hand 5, sword 12,
+    // iron axe 22, wooden axe 25, pickaxe 16, shovel 20, trident 18.
+    assert swing_interval_ticks(combat.WeaponKind.Hand) == 5u32
+    assert swing_interval_ticks(combat.WeaponKind.Sword) == 12u32
+    assert swing_interval_ticks(combat.WeaponKind.AxeIron) == 22u32
+    assert swing_interval_ticks(combat.WeaponKind.AxeWooden) == 25u32
+    assert swing_interval_ticks(combat.WeaponKind.Pickaxe) == 16u32
+    assert swing_interval_ticks(combat.WeaponKind.Shovel) == 20u32
+    assert swing_interval_ticks(combat.WeaponKind.Trident) == 18u32
+}
+
+test "the name lookups accept the vanilla item names and refuse anything else" {
+    match dig_tool("hand", 0u8) {
+        Option.Some(tool) => assert interact.Tool.speed(tool) == 1.0f32,
+        Option.None => assert false,
+    }
+    match dig_tool("iron_pickaxe", 0u8) {
+        Option.Some(tool) => {
+            assert tool.kind == interact.ToolKind.Pickaxe
+            assert tool.tier == interact.Tier.Iron
+            assert interact.Tool.speed(tool) == 6.0f32
+        },
+        Option.None => assert false,
+    }
+    match dig_tool("wooden_pickaxe", 3u8) {
+        Option.Some(tool) => assert tool.efficiency == 3u8,
+        Option.None => assert false,
+    }
+    match dig_tool("diamond_sword", 0u8) {
+        Option.Some(tool) => assert tool.kind == interact.ToolKind.Sword,
+        Option.None => assert false,
+    }
+    match dig_tool("efficiency_pickaxe", 0u8) {
+        Option.Some(_) => assert false,
+        Option.None => (),
+    }
+    match attack_weapon("sword") {
+        Option.Some(w) => assert w == combat.WeaponKind.Sword,
+        Option.None => assert false,
+    }
+    match attack_weapon("iron_axe") {
+        Option.Some(w) => assert w == combat.WeaponKind.AxeIron,
+        Option.None => assert false,
+    }
+    match attack_weapon("netherite_axe") {
+        Option.Some(w) => assert w == combat.WeaponKind.AxeDiamond,
+        Option.None => assert false,
+    }
+    match attack_weapon("bow") {
+        Option.Some(_) => assert false,
+        Option.None => (),
+    }
+}
+
+test "a live attack swings at the adopted target on the weapon's cadence" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        queue_live_login(server)
+        // A pig spawns next to the player, reports the sword's attack speed and
+        // takes one damage event.
+        let spawn = Vec.new<u8>()
+        let _ = mc_proto.put_var_u32(mut spawn, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_SPAWN_ENTITY_ID))
+        let _ = mc_proto.put_play_spawn_entity(mut spawn, mc_proto.PlaySpawnEntity {
+            entity_id: 44u32,
+            object_uuid: mc_proto.PlayUuid { msb: 1u64, lsb: 2u64 },
+            entity_type: 0u32,
+            x: 1.0,
+            y: 65.0,
+            z: 0.5,
+            velocity: mc_proto.PlayVec3 { x: 0.0, y: 0.0, z: 0.0 },
+            pitch: 0i8,
+            yaw: 0i8,
+            head_pitch: 0i8,
+            object_data: 0u32,
+        }) ?? 0u64
+        server_send(server, framed(spawn))
+        // generic.attack_speed 4.0 with the sword's -2.4 addition.
+        let attributes = Vec.new<u8>()
+        let _ = mc_proto.put_var_u32(mut attributes, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_ENTITY_UPDATE_ATTRIBUTES_ID))
+        let _ = mc_proto.put_var_u32(mut attributes, 1u32)
+        let _ = mc_proto.put_var_u32(mut attributes, 1u32)
+        let _ = mc_proto.put_var_u32(mut attributes, mc_proto.PLAY_ATTRIBUTE_ATTACK_SPEED)
+        let _ = mc_proto.put_f64(mut attributes, 4.0f64)
+        let _ = mc_proto.put_var_u32(mut attributes, 1u32)
+        let _ = mc_proto.put_string(mut attributes, "")
+        let _ = mc_proto.put_f64(mut attributes, -2.4f64)
+        let _ = mc_proto.put_i8(mut attributes, 0i8)
+        server_send(server, framed(attributes))
+        // One damage event on the target.
+        let damage = Vec.new<u8>()
+        let _ = mc_proto.put_var_u32(mut damage, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_DAMAGE_EVENT_ID))
+        let _ = mc_proto.put_var_u32(mut damage, 44u32)
+        let _ = mc_proto.put_var_u32(mut damage, 1u32)
+        let _ = mc_proto.put_var_u32(mut damage, 2u32)
+        let _ = mc_proto.put_var_u32(mut damage, 0u32)
+        let _ = mc_proto.put_bool(mut damage, false)
+        server_send(server, framed(damage))
+        let request = AttackRequest {
+            entity: 0u32,
+            near_x: 1.0,
+            near_y: 65.0,
+            near_z: 0.5,
+            near_radius: 3.0,
+            weapon: combat.WeaponKind.Sword,
+            swings: 2u32,
+            interval_ticks: 0u32,
+            use_item_ticks: 0u32,
+        }
+        let ran: Result<AttackOutcome, ConnectFailure> = try {
+            Result.Ok { value: run_attack_on_link(client, "localhost", 25565u16, "Player", 60_000_000_000u64, Option.None, request)? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        let packets = drain_packets(server)
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        let report = match ran {
+            Result.Ok { value } => value.report,
+            Result.Err { .. } => {
+                assert false
+                attack_report(WorldSession.new(), attack_state_new(request))
+            },
+        }
+        assert report.adopted
+        assert report.entity == 44u32
+        // The cadence is the sword's 12 ticks, and two swings were sent.
+        assert report.interval_ticks == 12u32
+        assert report.swings == 2u32
+        assert count_packet_id(packets, mc_proto.PACKET_PLAY_TO_SERVER_ATTACK_ID) == 2u64
+        // The server's own attack speed, after the sword modifier.
+        assert report.has_attack_speed
+        assert report.attack_speed_base == 4.0f64
+        let diff = std.f64.abs(report.attack_speed_value - 1.6f64)
+        assert diff < 1.0e-9
+        assert report.damage_on_target == 1u64
+        // The queued damage event arrives with the login, before the first
+        // swing, so no swing-to-damage latency is measured here: the live probe
+        // is what times a swing against the damage it really caused.
+        assert report.damage_latency_min == -1i32
+    }
+}
+
+test "a live attack sends use_item for the requested window and releases it" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        queue_live_login(server)
+        let request = AttackRequest {
+            entity: 5u32,
+            near_x: 0.0,
+            near_y: 0.0,
+            near_z: 0.0,
+            near_radius: 0.0,
+            weapon: combat.WeaponKind.Hand,
+            swings: 1u32,
+            interval_ticks: 1u32,
+            use_item_ticks: 3u32,
+        }
+        let ran: Result<AttackOutcome, ConnectFailure> = try {
+            Result.Ok { value: run_attack_on_link(client, "localhost", 25565u16, "Player", 60_000_000_000u64, Option.None, request)? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        let packets = drain_packets(server)
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        let report = match ran {
+            Result.Ok { value } => value.report,
+            Result.Err { .. } => {
+                assert false
+                attack_report(WorldSession.new(), attack_state_new(request))
+            },
+        }
+        assert report.swings == 1u32
+        assert report.use_item_ticks == 3u32
+        assert report.released
+        // A use window and its release: the release is a player action with the
+        // ReleaseUseItem status (5).
+        assert count_packet_id(packets, mc_proto.PACKET_PLAY_TO_SERVER_USE_ITEM_ID) >= 1u64
+        assert dig_status_at(packets, 0u64) == 5i32
+    }
+}
+
+test "a live particle session expands every source into the ring" {
+    provide { mc_proto.Wire = mc_proto.Wire.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (client, server, keep) = mc_proto.memory_pair()
+        queue_live_login(server)
+        // 20 flame particles in one burst.
+        let burn = Vec.new<u8>()
+        let _ = mc_proto.put_var_u32(mut burn, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_WORLD_PARTICLES_ID))
+        let _ = mc_proto.put_play_world_particles(mut burn, mc_proto.PlayWorldParticles {
+            long_distance: false,
+            always_show: true,
+            x: 1.5,
+            y: 65.5,
+            z: 0.5,
+            offset_x: 0.4f32,
+            offset_y: 0.4f32,
+            offset_z: 0.4f32,
+            velocity_offset: 0.01f32,
+            amount: 20i32,
+            particle: mc_proto.PlayParticle.Flame,
+        }) ?? 0u64
+        server_send(server, framed(burn))
+        // A splash potion: world_event 2002 with the water colour.
+        let splash = Vec.new<u8>()
+        let _ = mc_proto.put_var_u32(mut splash, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_WORLD_EVENT_ID))
+        let _ = mc_proto.put_play_world_event(mut splash, mc_proto.PlayWorldEvent {
+            effect_id: particles.WORLD_EVENT_POTION_SPLASH,
+            location: mc_proto.PlayBlockPos { x: 1i32, y: 65i32, z: 0i32 },
+            data: -13083194i32,
+            global: true,
+        }) ?? 0u64
+        server_send(server, framed(splash))
+        // A block break effect and a crit animation, which must not be counted
+        // as particles until something reads them.
+        let broken = Vec.new<u8>()
+        let _ = mc_proto.put_var_u32(mut broken, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_WORLD_EVENT_ID))
+        let _ = mc_proto.put_play_world_event(mut broken, mc_proto.PlayWorldEvent {
+            effect_id: particles.WORLD_EVENT_BLOCK_BREAK,
+            location: mc_proto.PlayBlockPos { x: 0i32, y: 64i32, z: 0i32 },
+            data: 1i32,
+            global: true,
+        }) ?? 0u64
+        server_send(server, framed(broken))
+        let crit = Vec.new<u8>()
+        let _ = mc_proto.put_var_u32(mut crit, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_ANIMATION_ID))
+        let _ = mc_proto.put_play_animation(mut crit, mc_proto.PlayAnimation { entity_id: 5u32, animation: particles.ENTITY_ANIMATION_CRIT })
+        server_send(server, framed(crit))
+        // The particle hook never ends a session on its own: it records for as
+        // long as the server keeps talking, so the deadline is what stops it.
+        let started = std.sys.Clock.now()
+        let ran: Result<ParticleOutcome, ConnectFailure> = try {
+            Result.Ok { value: run_particles_on_link(client, "localhost", 25565u16, "Player", 5_000_000_000u64, Option.Some(started + 3_000_000_000u64))? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        mc_proto.Wire.close(move client)
+        mc_proto.Wire.close(move server)
+        mc_proto.release_memory(move keep)
+        let report = match ran {
+            Result.Ok { value } => value.report,
+            Result.Err { .. } => {
+                assert false
+                particle_report(particle_state_new(), particles.ParticleBuffer.new(), Vec.new<u64>())
+            },
+        }
+        assert report.level_particles == 1u64
+        assert report.world_events == 2u64
+        assert report.animations == 1u64
+        // 20 flame + 16 potion + 16 debris + 8 crit.
+        assert report.captured == 60u64
+        assert kind_count_of(report.kinds, particles.KIND_FLAME) == 20u64
+        assert kind_count_of(report.kinds, particles.KIND_EFFECT) == 16u64
+        assert kind_count_of(report.kinds, particles.KIND_BLOCK_DEBRIS) == 16u64
+        assert kind_count_of(report.kinds, particles.KIND_CRIT) == 8u64
+        assert report.world_event_ids.len() == 2u64
+        assert report.world_event_ids[0u64] == particles.WORLD_EVENT_POTION_SPLASH
+        assert report.animation_ids.len() == 1u64
+        assert report.animation_ids[0u64] == particles.ENTITY_ANIMATION_CRIT
+        // The clustering pass runs once a second, so a short session may not
+        // reach one; when it does, it must be fast and must have found the
+        // particles it was handed.
+        assert report.cluster_passes >= 1u64
+        assert report.cluster_peak >= 1u64
+        assert report.cluster_max_us < 300u64
+    }
+}
+
+fn kind_count_of(kinds: Vec<u64>, kind: u16) -> u64 {
+    let index = std.u16.to_u64(kind)
+    if index < kinds.len() {
+        kinds[index]
+    } else {
+        0u64
+    }
+}
+
+// ── the two failure modes the review asked to be locked down ────────────────
+//
+// Each of these asserts one thing that a plausible edit breaks, so the edit is
+// caught here instead of by a live run.
+
+/// Runs the attack hook for `ticks` ticks against a world with one target and
+/// returns every serverbound packet body it asked the session to send.
+priv struct AttackTrace {
+    attack_packets: u64,
+    use_item_packets: u64,
+    release_packets: u64,
+    swing_ticks: Vec<u32>,
+    use_item_ticks: Vec<u32>,
+    release_tick: i32,
+}
+
+fn trace_attack(request: AttackRequest, ticks: u32) -> AttackTrace needs { std.sys.Clock } {
+    let world = WorldSession.new()
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Login {
+        dimension: 0u32, name: "minecraft:overworld", entity_id: 1i32,
+    })
+    let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Position(mc_proto.PlayPosition {
+        teleport_id: 7u32, x: 0.5, y: 64.0, z: 0.5,
+        dx: 0.0, dy: 0.0, dz: 0.0, yaw: 0.0, pitch: 0.0, flags: 0u32,
+    }))
+    let st = attack_state_new(request)
+    let trace = AttackTrace {
+        attack_packets: 0u64,
+        use_item_packets: 0u64,
+        release_packets: 0u64,
+        swing_ticks: Vec.new<u32>(),
+        use_item_ticks: Vec.new<u32>(),
+        release_tick: -1i32,
+    }
+    let tick = 0u32
+    while tick < ticks {
+        match attack_tick(mut world, mut st) {
+            mc_proto.PlayReply.Send(body) => {
+                // The body starts with the packet id as a VarInt, and every id
+                // here is one byte.
+                if body.len() > 0u64 {
+                    let id = body[0u64]
+                    if id == 1u8 {
+                        trace.attack_packets = trace.attack_packets + 1u64
+                        trace.swing_ticks.push(st.tick)
+                    } else if id == 67u8 {
+                        trace.use_item_packets = trace.use_item_packets + 1u64
+                        trace.use_item_ticks.push(st.tick)
+                    } else if id == 41u8 && body.len() > 1u64 && body[1u64] == 5u8 {
+                        trace.release_packets = trace.release_packets + 1u64
+                        trace.release_tick = st.tick.to_i32()
+                    }
+                }
+            },
+            _ => (),
+        }
+        if st.phase == AttackPhase.Done {
+            tick = ticks
+        } else {
+            tick = tick + 1u32
+        }
+    }
+    trace
+}
+
+test "an attack keeps exactly the cooldown between swings, never one tick more" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // Hand on a target: the cooldown is 1000/4.0 = 250 ms = 5 ticks, so
+        // three swings land on ticks 1, 6 and 11. An off-by-one that waits one
+        // extra tick would put them on 1, 7 and 13 and silently under-report
+        // the cadence a measurement is supposed to confirm.
+        let request = AttackRequest {
+            entity: 44u32,
+            near_x: 0.0, near_y: 0.0, near_z: 0.0, near_radius: 0.0,
+            weapon: combat.WeaponKind.Hand,
+            swings: 3u32,
+            interval_ticks: 0u32,
+            use_item_ticks: 0u32,
+        }
+        let trace = trace_attack(request, 40u32)
+        assert trace.attack_packets == 3u64
+        assert trace.swing_ticks.len() == 3u64
+        assert trace.swing_ticks[0u64] == 1u32
+        assert trace.swing_ticks[1u64] == 6u32
+        assert trace.swing_ticks[2u64] == 11u32
+    }
+}
+
+test "a sword keeps its own cooldown, which is 12 ticks and not 13" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let request = AttackRequest {
+            entity: 44u32,
+            near_x: 0.0, near_y: 0.0, near_z: 0.0, near_radius: 0.0,
+            weapon: combat.WeaponKind.Sword,
+            swings: 3u32,
+            interval_ticks: 0u32,
+            use_item_ticks: 0u32,
+        }
+        let trace = trace_attack(request, 60u32)
+        assert trace.attack_packets == 3u64
+        assert trace.swing_ticks[0u64] == 1u32
+        assert trace.swing_ticks[1u64] == 13u32
+        assert trace.swing_ticks[2u64] == 25u32
+    }
+}
+
+test "holding an item sends use_item once and releases on the last tick of the window" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // The vanilla client sends use_item once when the use key goes down and
+        // nothing while it is held; the release is the action packet. A window
+        // of 4 ticks therefore means one use_item and one release four ticks
+        // later, not four use_items.
+        let request = AttackRequest {
+            entity: 44u32,
+            near_x: 0.0, near_y: 0.0, near_z: 0.0, near_radius: 0.0,
+            weapon: combat.WeaponKind.Hand,
+            swings: 1u32,
+            interval_ticks: 1u32,
+            use_item_ticks: 4u32,
+        }
+        let trace = trace_attack(request, 40u32)
+        assert trace.attack_packets == 1u64
+        assert trace.use_item_packets == 1u64
+        assert trace.release_packets == 1u64
+        // The swing is tick 1, so the use window opens on tick 2 and the release
+        // is the tick the window ends on: 2 + 4 = 6.
+        assert trace.use_item_ticks[0u64] == 2u32
+        assert trace.release_tick == 6i32
+    }
+}
+
+/// One dig tick's outcome, decoded for the tests.
+priv struct DigTrace {
+    statuses: Vec<u32>,
+    positions: Vec<interact.BlockPos>,
+    done: bool,
+    phase: DigPhase,
+}
+
+fn trace_dig(
+    mut world: WorldSession, digs: DigBlocks, mut inter: interact.Interactions, mut st: DigState,
+    ticks: u32, break_after: i32, break_state: u32
+) -> DigTrace needs { std.sys.Clock } {
+    let trace = DigTrace {
+        statuses: Vec.new<u32>(),
+        positions: Vec.new<interact.BlockPos>(),
+        done: false,
+        phase: st.phase,
+    }
+    let tick = 0u32
+    while tick < ticks {
+        // The server reacts to the START: it may take the block away before the
+        // client ever sends STOP.
+        if break_after >= 0i32 && st.starts > 0u64
+            && st.tick.to_i32() - st.started_tick.to_i32() == break_after {
+            let _ = dig_event(mut world, mut st, mut inter, mc_proto.PlayEvent.BlockChange(
+                mc_proto.PlayBlockChange {
+                    location: mc_proto.PlayBlockPos { x: st.req.x, y: st.req.y, z: st.req.z },
+                    kind: break_state,
+                }))
+        }
+        match dig_tick(mut world, digs, mut inter, mut st) {
+            mc_proto.PlayReply.Send(body) => {
+                if body.len() > 1u64 && body[0u64] == 41u8 {
+                    trace.statuses.push(std.u8.to_u32(body[1u64]))
+                }
+            },
+            mc_proto.PlayReply.Done => {
+                trace.done = true
+                trace.phase = st.phase
+                return trace
+            },
+            _ => (),
+        }
+        if st.phase == DigPhase.Done {
+            trace.done = true
+            trace.phase = st.phase
+            return trace
+        }
+        tick = tick + 1u32
+    }
+    trace.phase = st.phase
+    trace
+}
+
+test "a dig ends when the server takes the target away before STOP, without a stray abort" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // Someone else breaks the block at tick 4. The client notices at its own
+        // tick and must stop there: no STOP, no ABORT, no waiting out the
+        // session deadline.
+        let world = stone_world()
+        let digs = DigBlocks.new()
+        let inter = interact.Interactions.new()
+        let st = dig_state_new(DigRequest {
+            x: 1i32, y: 63i32, z: 0i32, face: 1i8,
+            tool: interact.Tool.hand(),
+            stop_after: Option.None
+            abort_after: Option.None
+        })
+        let trace = trace_dig(mut world, digs, mut inter, mut st, 400u32, 4i32, 0u32)
+        assert trace.done
+        // One START and nothing else: the block is gone, so neither a STOP nor
+        // an ABORT for it would mean anything.
+        assert trace.statuses.len() == 1u64
+        assert trace.statuses[0u64] == 0u32
+        assert st.broke
+        assert st.target_changed
+        assert st.break_tick == 4i32
+    }
+}
+
+test "a dig whose target changes under it sends one abort and ends" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // The block is replaced by a different one (not air). The interaction
+        // model reports AbortDestroy; the session must leave Digging and say so
+        // rather than treating it as a normal stop or ignoring it.
+        let world = stone_world()
+        let digs = DigBlocks.new()
+        let inter = interact.Interactions.new()
+        let st = dig_state_new(DigRequest {
+            x: 1i32, y: 63i32, z: 0i32, face: 1i8,
+            tool: interact.Tool.hand(),
+            stop_after: Option.None
+            abort_after: Option.None
+        })
+        // State 10 is dirt: a modelled block, but not the stone the dig started
+        // on, so the interaction model reports AbortDestroy.
+        let trace = trace_dig(mut world, digs, mut inter, mut st, 400u32, 4i32, 10u32)
+        assert trace.done
+        assert st.target_changed
+        assert st.broke == false
+        // Exactly one ABORT went out, and no STOP.
+        let aborts = 0u64
+        let stops = 0u64
+        for status in trace.statuses {
+            if status == 1u32 { aborts = aborts + 1u64 }
+            if status == 2u32 { stops = stops + 1u64 }
+        }
+        assert aborts == 1u64
+        assert stops == 0u64
+        assert trace.phase == DigPhase.Done
+    }
+}
+
+test "a block update that repeats the target does not end the dig or hide the break" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // A server resends the block it still has when it refuses or delays a
+        // break. That is not a change, and the air that follows is the break.
+        let world = stone_world()
+        let digs = DigBlocks.new()
+        let inter = interact.Interactions.new()
+        let st = dig_state_new(DigRequest {
+            x: 1i32, y: 63i32, z: 0i32, face: 1i8,
+            tool: interact.Tool.hand(),
+            stop_after: Option.Some(500u32),
+            abort_after: Option.None
+        })
+        let trace = trace_dig(mut world, digs, mut inter, mut st, 10u32, 4i32, 1u32)
+        assert trace.done == false
+        assert st.phase == DigPhase.Digging
+        assert st.target_changed == false
+        let _ = dig_event(mut world, mut st, mut inter, mc_proto.PlayEvent.BlockChange(
+            mc_proto.PlayBlockChange {
+                location: mc_proto.PlayBlockPos { x: 1i32, y: 63i32, z: 0i32 },
+                kind: 0u32,
+            }))
+        assert st.broke
+    }
+}
+
+/// The section batch that sets the block next to the target, then the target
+/// (1, 63, 0) itself, to `state`.
+fn target_batch(state: u32) -> mc_proto.PlayEvent {
+    let records = Vec.new<u32>()
+    // Section-local (2, 15, 0), then (1, 15, 0).
+    records.push(2u32 << 8u32 | 15u32)
+    records.push(state << 12u32 | 1u32 << 8u32 | 15u32)
+    mc_proto.PlayEvent.MultiBlockChange(mc_proto.PlayMultiBlockChange {
+        chunk: mc_proto.PlayMultiBlockChunk { x: 0i32, y: 3i32, z: 0i32 },
+        records: records,
+    })
+}
+
+test "a dig reads its target out of a section batch" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // Two blocks of one section that change in the same tick arrive as one
+        // batch, not as two block changes.
+        let world = stone_world()
+        let digs = DigBlocks.new()
+        let inter = interact.Interactions.new()
+        let st = dig_state_new(DigRequest {
+            x: 1i32, y: 63i32, z: 0i32, face: 1i8,
+            tool: interact.Tool.hand(),
+            stop_after: Option.Some(500u32),
+            abort_after: Option.None
+        })
+        let trace = trace_dig(mut world, digs, mut inter, mut st, 10u32, -1i32, 0u32)
+        assert trace.done == false
+        // A batch that repeats the stone is no change, though its neighbour
+        // turned to air.
+        let _ = dig_event(mut world, mut st, mut inter, target_batch(1u32))
+        assert st.broke == false
+        assert st.target_changed == false
+        let _ = dig_event(mut world, mut st, mut inter, target_batch(0u32))
+        assert st.broke
+        assert st.target_changed
+        // The world still takes every record of the batch.
+        assert WorldSession.block_at(world, 1i64, 63i64, 0i64) == Option.Some(0u32)
+        assert WorldSession.block_at(world, 2i64, 63i64, 0i64) == Option.Some(0u32)
+    }
+}
+
+test "a stop-after dig that the server breaks early ends cleanly" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // The `stop_after` path never calls continue_destroy, so it has to watch
+        // for the server's own block change itself.
+        let world = stone_world()
+        let digs = DigBlocks.new()
+        let inter = interact.Interactions.new()
+        let st = dig_state_new(DigRequest {
+            x: 1i32, y: 63i32, z: 0i32, face: 1i8,
+            tool: interact.Tool.hand(),
+            stop_after: Option.Some(500u32),
+            abort_after: Option.None
+        })
+        let trace = trace_dig(mut world, digs, mut inter, mut st, 400u32, 4i32, 0u32)
+        assert trace.done
+        assert st.broke
+        assert st.target_changed
+        // One START and nothing else: no STOP at tick 500 and no ABORT.
+        assert trace.statuses.len() == 1u64
+        assert trace.statuses[0u64] == 0u32
+        assert st.stop_tick == -1i32
+    }
+}
+
+test "the attack report names the player entity even when no attribute packet arrived" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // The entity id comes from play login. Deriving it from the first
+        // attribute packet means an attribute packet that names the player
+        // *first* is compared against a zero (or the id of somebody else's
+        // entity), and the attack speed is then never read.
+        let world = WorldSession.new()
+        let _ = WorldSession.apply_event(mut world, mc_proto.PlayEvent.Login {
+            dimension: 0u32, name: "minecraft:overworld", entity_id: 1234i32,
+        })
+        let st = attack_state_new(AttackRequest {
+            entity: 44u32,
+            near_x: 0.0, near_y: 0.0, near_z: 0.0, near_radius: 0.0,
+            weapon: combat.WeaponKind.Sword,
+            swings: 1u32,
+            interval_ticks: 0u32,
+            use_item_ticks: 0u32,
+        })
+        // No attribute packet at all: the id is what play login said, so the
+        // report can still tell the reader which entity it was measuring.
+        let report = attack_report(world, st)
+        assert report.self_entity == 1234i32
+
+        // The same goes for a hurt animation before any attribute packet.
+        let _ = attack_event(mut world, mut st, mc_proto.PlayEvent.HurtAnimation { entity_id: 1234u32, yaw: 0.0f32 })
+        assert st.self_hurts == 1u64
+
+        // A different entity's attributes are not taken to be the player's.
+        let others = Vec.new<mc_proto.PlayAttributeValue>()
+        others.push(mc_proto.PlayAttributeValue { key: mc_proto.PLAY_ATTRIBUTE_ATTACK_SPEED, base: 1.0f64, value: 1.0f64 })
+        let _ = attack_event(mut world, mut st, mc_proto.PlayEvent.EntityAttributes {
+            entity_id: 7u32, values: others,
+        })
+        assert st.has_attack_speed == false
+
+        // The player's own attributes are recognised on the first attribute
+        // packet, without an earlier one having taught the state its own id.
+        let mine = Vec.new<mc_proto.PlayAttributeValue>()
+        mine.push(mc_proto.PlayAttributeValue { key: mc_proto.PLAY_ATTRIBUTE_ATTACK_SPEED, base: 4.0f64, value: 1.6f64 })
+        let _ = attack_event(mut world, mut st, mc_proto.PlayEvent.EntityAttributes {
+            entity_id: 1234u32, values: mine,
+        })
+        assert st.has_attack_speed
+        let diff = std.f64.abs(st.attack_speed_value - 1.6f64)
+        assert diff < 1.0e-9
+    }
+}
+
+/// The attack state after one spawn right at the search point.
+fn adopt_after_spawn(entity_type: u32) -> AttackState {
+    let world = WorldSession.new()
+    let st = attack_state_new(AttackRequest {
+        entity: 0u32,
+        near_x: 1.0, near_y: 64.0, near_z: 1.0, near_radius: 4.0,
+        weapon: combat.WeaponKind.Sword,
+        swings: 1u32,
+        interval_ticks: 0u32,
+        use_item_ticks: 0u32,
+    })
+    let _ = attack_event(mut world, mut st, mc_proto.PlayEvent.SpawnEntity {
+        entity_id: 9u32, entity_type: entity_type, x: 1.0, y: 64.0, z: 1.0,
+    })
+    st
+}
+
+test "an attack never adopts an entity the server disconnects for hitting" {
+    // Dropped items, orbs and arrows near the search point, by registry id.
+    let refused: std.Vec<(u32, str)> = [(6u32, "arrow"), (49u32, "experience_orb"), (71u32, "item"), (123u32, "spectral_arrow"), (135u32, "trident")]
+    for (id, name) in refused {
+        let entry = mc_proto.ENTITY_TYPES[id]
+        let listed: view str = mc_proto.ENTITY_NAMES[entry.name_off..(entry.name_off + entry.name_len.to_u32())]
+        assert listed == name
+        let st = adopt_after_spawn(id)
+        assert st.adopted == false
+        assert st.req.entity == 0u32
+    }
+    let pig = adopt_after_spawn(100u32)
+    assert pig.adopted
+    assert pig.req.entity == 9u32
+}

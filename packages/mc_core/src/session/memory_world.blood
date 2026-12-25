@@ -1,0 +1,759 @@
+namespace mc_core
+
+// A world that lives in memory: login, chunks, blocks and positions answered over
+// a real transport pair, so the same core runs against it as against a socket.
+//
+// It exists for two jobs: a training environment needs thousands of ticks a
+// second with no network in the way, and a check needs a world it can reset
+// between runs. Both want the same thing — a server the core cannot tell from a
+// real one, because what drives it is the core's own loop reading real frames.
+//
+// Every frame here is assembled through the same encoders the wire uses, so a
+// change to the protocol breaks these rather than silently drifting from it.
+
+/// A full-height Overworld column is 24 sections of 16 blocks each.
+pub const MEMORY_SECTIONS: u64 = 24u64
+/// The height of the stone surface the body stands on.
+pub const MEMORY_GROUND_Y: u64 = 64u64
+/// The lowest block the overworld has: a column's sections are counted from
+/// here, so the section holding y = 64 is the ninth one.
+pub const MEMORY_MIN_Y: i64 = -64i64
+
+/// Wraps one packet body in its length prefix.
+pub fn memory_frame(body: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let _ = mc_proto.put_frame(mut out, body)
+    out
+}
+
+/// One section filled with a single block state everywhere, in the 8-byte form a
+/// one-entry palette uses: bits-per-entry 0, palette 1 entry, data length 0.
+fn memory_section(mut out: Vec<u8>, state: u8) {
+    out.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, state, 0u8, 0u8])
+}
+
+/// A whole Overworld column: stone below `ground_y`, air from it up.
+///
+/// Sections are counted from `MEMORY_MIN_Y`, not from zero: with the overworld's
+/// floor at y = -64 the section holding y = 64 is the ninth, so eight of the 24
+/// are stone. `ground_y` is rounded down to a section boundary, so every section
+/// is either all stone or all air and the one-entry palette form is exact. That
+/// is the ground the survival chain starts on, and it makes the column 24
+/// sections of eight bytes each.
+pub fn memory_column(ground_y: u64) -> Vec<u8> {
+    let solid = (std.i64.to_u64(std.u64.to_i64(ground_y) - MEMORY_MIN_Y) / 16u64) * 16u64
+    let out = Vec.with_capacity<u8>(MEMORY_SECTIONS * 8u64)
+    let section = 0u64
+    while section < MEMORY_SECTIONS {
+        if section * 16u64 < solid {
+            memory_section(mut out, 1u8)
+        } else {
+            memory_section(mut out, 0u8)
+        }
+        section = section + 1u64
+    }
+    out
+}
+
+/// `map_chunk` carrying one memory column at chunk (cx, cz).
+pub fn memory_chunk_frame(cx: i32, cz: i32, ground_y: u64) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_MAP_CHUNK_ID))
+    let written: Result<u64, mc_proto.PlayError> = try {
+        Result.Ok { value: mc_proto.put_play_map_chunk(mut body, mc_proto.PlayMapChunk {
+            x: cx,
+            z: cz,
+            heightmaps: Vec.new<mc_proto.PlayHeightmap>(),
+            chunk_data: memory_column(ground_y),
+            block_entities: Vec.new<mc_proto.PlayBlockEntity>(),
+            sky_light_mask: Vec.new<i64>(),
+            block_light_mask: Vec.new<i64>(),
+            empty_sky_light_mask: Vec.new<i64>(),
+            empty_block_light_mask: Vec.new<i64>(),
+            sky_light: Vec.new<Vec<u8>>(),
+            block_light: Vec.new<Vec<u8>>(),
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match written {
+        Result.Ok { .. } => memory_frame(body.view_of()),
+        Result.Err { .. } => Vec.new<u8>(),
+    }
+}
+
+/// `position` teleporting the body to (x, y, z) with `teleport_id`.
+pub fn memory_position_frame(teleport_id: u32, x: f64, y: f64, z: f64) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_POSITION_ID))
+    let _ = mc_proto.put_play_position(mut body, mc_proto.PlayPosition {
+        teleport_id: teleport_id,
+        x: x,
+        y: y,
+        z: z,
+        dx: 0.0,
+        dy: 0.0,
+        dz: 0.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        flags: 0u32,
+    })
+    memory_frame(body.view_of())
+}
+
+/// `login` (play) for one dimension name, in survival mode on a flat world.
+pub fn memory_play_login_frame(name: str) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let _ = mc_proto.put_var_u32(mut body, std.u16.to_u32(mc_proto.PACKET_PLAY_TO_CLIENT_LOGIN_ID))
+    let names = Vec.new<str>()
+    names.push(name.clone())
+    let written: Result<u64, mc_proto.PlayError> = try {
+        Result.Ok { value: mc_proto.put_play_login(mut body, mc_proto.PlayLogin {
+            entity_id: 1i32,
+            is_hardcore: false,
+            world_names: names,
+            max_players: 20u32,
+            view_distance: 10u32,
+            simulation_distance: 10u32,
+            reduced_debug_info: false,
+            enable_respawn_screen: true,
+            do_limited_crafting: false,
+            world_state: mc_proto.PlaySpawnInfo {
+                dimension: 0u32,
+                name: name.clone(),
+                hashed_seed: 0i64,
+                gamemode: mc_proto.PlayGamemode.Survival,
+                previous_gamemode: 255u8,
+                is_debug: false,
+                is_flat: true,
+                death: Option.None,
+                portal_cooldown: 0u32,
+                sea_level: 63u32,
+            },
+            enforces_secure_chat: false,
+        })? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match written {
+        Result.Ok { .. } => memory_frame(body.view_of()),
+        Result.Err { .. } => Vec.new<u8>(),
+    }
+}
+
+/// `login_success` for uuid 0 and the name "Player".
+pub fn memory_login_success_frame() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes([25u8, 2u8, 160u8, 30u8, 56u8, 67u8, 229u8, 33u8, 57u8, 152u8, 149u8, 138u8, 244u8, 89u8, 128u8, 14u8, 77u8, 17u8, 6u8, 80u8, 108u8, 97u8, 121u8, 101u8, 114u8, 0u8])
+    out
+}
+
+/// `finish_configuration` with no body of its own.
+pub fn memory_finish_configuration_frame() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes([1u8, 3u8])
+    out
+}
+
+/// The frames a session needs before it accepts play traffic: login, the
+/// configuration handshake, the play login, one column, and the teleport onto it.
+///
+/// The body lands on the stone surface at (0.5, ground_y, 0.5), which is where
+/// the survival chain expects to start.
+pub fn memory_opening_frames() -> Vec<Vec<u8>> {
+    let out = Vec.with_capacity<Vec<u8>>(5u64)
+    out.push(memory_login_success_frame())
+    out.push(memory_finish_configuration_frame())
+    out.push(memory_play_login_frame("minecraft:overworld"))
+    out.push(memory_chunk_frame(0i32, 0i32, MEMORY_GROUND_Y))
+    out.push(memory_position_frame(7u32, 0.5, std.u64.to_f64(MEMORY_GROUND_Y), 0.5))
+    out
+}
+
+/// The frames one server closing its side sends: the memory transport's channel
+/// closing is what ends a session, so a memory world ends by dropping its end.
+pub fn memory_cancelled_frames() -> Vec<Vec<u8>> {
+    Vec.new<Vec<u8>>()
+}
+
+
+// The in-memory world: a server made of plain data that the survival core cannot
+// tell from a real one.
+//
+// It reads the packet bodies the session writes, keeps its own books of blocks,
+// items, windows and animals, and answers with the events a real server's
+// packets decode to. Because it judges every request against its own state, a
+// step only passes when the packets sent really asked for what the step claims.
+//
+// Its value outside tests is speed: the same loop and the same planning run
+// against it at thousands of ticks a second, and it can be reset and reseeded
+// between runs, so it is what a training run or a benchmark drives.
+//
+// The two helpers it needs for a join are here rather than in a test because
+// production code cannot reach a test file, and a second copy of the same column
+// would drift from this one.
+
+/// A chunk event carrying `column` at chunk (cx, 0).
+pub fn memory_chunk_event(cx: i32, move column: Vec<u8>) -> mc_proto.PlayEvent {
+    mc_proto.PlayEvent.Chunk(mc_proto.PlayMapChunk {
+        x: cx,
+        z: 0i32,
+        heightmaps: Vec.new<mc_proto.PlayHeightmap>(),
+        chunk_data: column,
+        block_entities: Vec.new<mc_proto.PlayBlockEntity>(),
+        sky_light_mask: Vec.new<i64>(),
+        block_light_mask: Vec.new<i64>(),
+        empty_sky_light_mask: Vec.new<i64>(),
+        empty_block_light_mask: Vec.new<i64>(),
+        sky_light: Vec.new<Vec<u8>>(),
+        block_light: Vec.new<Vec<u8>>(),
+    })
+}
+
+/// What the in-memory world does wrong, and how often: each knob is one thing a
+/// live server can do, so a test that breaks one thing breaks one field.
+pub struct WorldFaults {
+    /// Window clicks answered with the unchanged window.
+    pub clicks: u32
+    /// Placements answered with the unchanged cell.
+    pub places: u32
+    /// Right-clicks on a container that open nothing.
+    pub opens: u32
+    /// Once the player is this many trees in, another player fells the tree at
+    /// its first dig.
+    pub felled_by_others: u32
+    /// Animals that disappear when the player comes within three blocks.
+    pub vanishing: u32
+    /// Ticks after which the player dies; 0 for never.
+    pub dies_at: u32
+    /// Attacks that land but hurt nothing.
+    pub blocked_hits: u32
+    /// Swings that miss while another player hits the same animal.
+    pub others_hits: u32
+    /// Never answers anything after the join.
+    pub mute: bool
+}
+
+pub fn world_faults() -> WorldFaults {
+    WorldFaults {
+        clicks: 0u32, places: 0u32, opens: 0u32, felled_by_others: 0u32, vanishing: 0u32,
+        dies_at: 0u32, blocked_hits: 0u32, others_hits: 0u32, mute: false,
+    }
+}
+
+@derive(Copy)
+pub struct WorldDrop {
+    pub id: u32
+    pub item: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub lands: u32
+}
+
+@derive(Copy)
+pub struct WorldMob {
+    pub id: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub struct MemoryWorld {
+    pub bad: WorldFaults
+    /// Every block that is not the flat ground, by position.
+    pub blocks: Map<(i32, i32, i32), u32>
+    pub trees: Vec<interact.BlockPos>
+    pub loose: Vec<WorldDrop>
+    pub beasts: Vec<WorldMob>
+    pub own: inventory.Window
+    pub open: Option<inventory.Window>
+    pub chest: Vec<inventory.Item>
+    pub next_window: u32
+    pub next_entity: u32
+    pub held: u64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub tick: u32
+    /// Packets that named something this server does not have.
+    pub strays: u32
+    pub hits: u32
+    pub out: Vec<mc_proto.PlayEvent>
+    /// The run's own numbers.
+    pub wood: Wood
+    pub recipes: Vec<GridRecipe>
+    pub table: StateRange
+    pub chests: StateRange
+    /// The seed the world was built from, or 0 when it was given its layout.
+    pub seed: u64
+    /// The layout the world started with, so [[memory_world_reset]] can put it
+    /// back without the caller having to hold on to it.
+    priv start_trees: Vec<(i32, i32)>
+    priv start_pigs: Vec<(f64, f64)>
+}
+
+const MEMORY_WORLD_SELF: u32 = 77u32
+
+pub fn memory_world_wood() -> Wood {
+    for wood in woods() {
+        if item_name(wood.log) == "oak_log" {
+            return wood
+        }
+    }
+    assert false
+    woods()[0u64]
+}
+
+pub fn known_id(name: str) -> u32 {
+    let found = item_id(name)
+    assert found.is_some()
+    found ?? 0u32
+}
+
+/// A yard with trees at the given feet, six logs high, and pigs at the given
+/// cells.
+pub fn memory_world_new(move bad: WorldFaults, trees: Vec<(i32, i32)>, pigs: Vec<(f64, f64)>) -> MemoryWorld {
+    let wood = memory_world_wood()
+    let stick = known_id("stick")
+    let recipes: Vec<GridRecipe> = []
+    for product in [wood.planks, known_id("crafting_table"), stick, known_id("wooden_pickaxe"), known_id("chest")] {
+        if recipe_for(product, [wood.log, wood.planks, stick]) is .Some(recipe) {
+            recipes.push(recipe)
+        }
+    }
+    assert recipes.len() == 5u64
+    let none = StateRange { min: 1u32, max: 0u32 }
+    let y = MemoryWorld {
+        bad: bad,
+        blocks: Map.new<(i32, i32, i32), u32>(),
+        trees: Vec.new<interact.BlockPos>(),
+        loose: Vec.new<WorldDrop>(),
+        beasts: Vec.new<WorldMob>(),
+        own: inventory.open(inventory.WindowKind.Inventory, 0u32, 1u32),
+        open: Option.None,
+        chest: [inventory.empty() for _ in 0..27],
+        next_window: 1u32,
+        next_entity: 500u32,
+        held: 0u64,
+        x: 8.5, y: 64.0, z: 8.5,
+        tick: 0u32,
+        strays: 0u32,
+        hits: 0u32,
+        out: Vec.new<mc_proto.PlayEvent>(),
+        wood: wood,
+        recipes: recipes,
+        table: block_states("crafting_table") ?? none,
+        chests: block_states("chest") ?? none,
+        seed: 0u64,
+        start_trees: Vec.new<(i32, i32)>(),
+        start_pigs: Vec.new<(f64, f64)>(),
+    }
+    for (tx, tz) in trees {
+        y.start_trees.push((tx, tz))
+        y.trees.push(interact.BlockPos.new(tx, 64i32, tz))
+        for up in 0i32..6i32 {
+            y.blocks.insert((tx, 64i32 + up, tz), wood.states.min)
+        }
+    }
+    for (px, pz) in pigs {
+        y.start_pigs.push((px, pz))
+        y.beasts.push(WorldMob { id: y.next_entity, x: px, y: 64.0, z: pz })
+        y.next_entity = y.next_entity + 1u32
+    }
+    y
+}
+
+/// A world the seed alone decides: the same seed gives the same ground, the same
+/// tree and the same animal every time, so a run can be named by one number.
+///
+/// The layout stays inside a few blocks of spawn, on the flat ground the world
+/// opens with, so every seed is one the chain can play out.
+pub fn memory_world_seeded(seed: u64) -> MemoryWorld {
+    let tx = 4i32 + std.u64.to_i32(seed % 4u64)
+    let tz = 4i32 + std.u64.to_i32((seed / 4u64) % 4u64)
+    let px = 12.5 + std.u64.to_f64(seed % 5u64)
+    let pz = 12.5 + std.u64.to_f64((seed / 5u64) % 5u64)
+    let w = memory_world_new(world_faults(), [(tx, tz)], [(px, pz)])
+    w.seed = seed
+    w
+}
+
+/// Puts the world back exactly as it was built: the same blocks, the same
+/// animals, an empty inventory, no window open and every count from before at
+/// zero. The seed and the faults stay what they were.
+///
+/// What it does not touch is anything the caller already holds a handle to: the
+/// world is rebuilt in place, so the next join is the same join as the first.
+pub fn memory_world_reset(mut w: MemoryWorld) {
+    w.blocks = Map.new<(i32, i32, i32), u32>()
+    w.trees = Vec.new<interact.BlockPos>()
+    w.loose = Vec.new<WorldDrop>()
+    w.beasts = Vec.new<WorldMob>()
+    w.own = inventory.open(inventory.WindowKind.Inventory, 0u32, 1u32)
+    w.open = Option.None
+    w.chest = [inventory.empty() for _ in 0..27]
+    w.next_window = 1u32
+    w.next_entity = 500u32
+    w.held = 0u64
+    w.x = 8.5
+    w.y = 64.0
+    w.z = 8.5
+    w.tick = 0u32
+    w.strays = 0u32
+    w.hits = 0u32
+    w.out.clear()
+    let wood = w.wood
+    let i = 0u64
+    while i < w.start_trees.len() {
+        let (tx, tz) = w.start_trees[i]
+        w.trees.push(interact.BlockPos.new(tx, 64i32, tz))
+        for up in 0i32..6i32 {
+            w.blocks.insert((tx, 64i32 + up, tz), wood.states.min)
+        }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < w.start_pigs.len() {
+        let (px, pz) = w.start_pigs[j]
+        w.beasts.push(WorldMob { id: w.next_entity, x: px, y: 64.0, z: pz })
+        w.next_entity = w.next_entity + 1u32
+        j = j + 1u64
+    }
+}
+
+pub fn wire_slot(item: inventory.Item) -> mc_proto.Slot {
+    mc_proto.Slot {
+        count: item.count, item_id: if item.count == 0u32 { 0u32 } else { item.id },
+        added: Vec.new<mc_proto.Component>(), removed: Vec.new<u32>(),
+    }
+}
+
+pub fn cell_change(x: i32, y: i32, z: i32, state: u32) -> mc_proto.PlayEvent {
+    mc_proto.PlayEvent.BlockChange(mc_proto.PlayBlockChange {
+        location: mc_proto.PlayBlockPos { x: x, y: y, z: z }, kind: state,
+    })
+}
+
+pub fn listing(w: inventory.Window) -> mc_proto.PlayEvent {
+    mc_proto.PlayEvent.WindowItems(mc_proto.PlayWindowItems {
+        window_id: w.window_id, state_id: w.state_id,
+        items: [wire_slot(item) for item in w.slots], carried_item: wire_slot(w.cursor),
+    })
+}
+
+/// What the ground is without looking at `blocks`.
+pub fn MemoryWorld.state(y: MemoryWorld, x: i32, at: i32, z: i32) -> u32 {
+    y.blocks.lookup((x, at, z)) ?? (if at < 64i32 { 1u32 } else { 0u32 })
+}
+
+/// The packets of a join: the dimension, the ground, the player, its inventory
+/// and everything that stands around.
+pub fn MemoryWorld.join(mut y: MemoryWorld) {
+    y.out.push(mc_proto.PlayEvent.Login { dimension: 0u32, name: "minecraft:overworld", entity_id: std.u32.to_i32(MEMORY_WORLD_SELF) })
+    y.out.push(mc_proto.PlayEvent.Position(mc_proto.PlayPosition {
+        teleport_id: 1u32, x: y.x, y: y.y, z: y.z, dx: 0.0, dy: 0.0, dz: 0.0, yaw: 0.0, pitch: 0.0, flags: 0u32,
+    }))
+    y.out.push(mc_proto.PlayEvent.Health { health: 20.0f32, food: 20u32 })
+    y.out.push(memory_chunk_event(0i32, memory_column(MEMORY_GROUND_Y)))
+    y.out.push(memory_chunk_event(1i32, memory_column(MEMORY_GROUND_Y)))
+    for (x, at, z) in y.blocks.keys_view() {
+        y.out.push(cell_change(x, at, z, MemoryWorld.state(y, x, at, z)))
+    }
+    y.out.push(listing(y.own))
+    let pig = line_index(mc_proto.ENTITY_NAMES, "pig") ?? 0u64
+    for beast in y.beasts {
+        y.out.push(mc_proto.PlayEvent.SpawnEntity { entity_id: beast.id, entity_type: pig.to_u32(), x: beast.x, y: beast.y, z: beast.z })
+    }
+}
+
+pub fn MemoryWorld.distance(y: MemoryWorld, x: f64, at: f64, z: f64) -> f64 {
+    let dx = x - y.x
+    let dy = at - y.y
+    let dz = z - y.z
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+pub fn MemoryWorld.set_block(mut y: MemoryWorld, x: i32, at: i32, z: i32, state: u32) {
+    y.blocks.insert((x, at, z), state)
+    y.out.push(cell_change(x, at, z, state))
+}
+
+/// Finishes a dig: the log goes and its item drops at the foot of the hole.
+pub fn MemoryWorld.dug(mut y: MemoryWorld, x: i32, at: i32, z: i32) {
+    if !y.wood.states.holds(MemoryWorld.state(y, x, at, z)) {
+        y.strays = y.strays + 1u32
+        return
+    }
+    MemoryWorld.set_block(mut y, x, at, z, 0u32)
+    let id = y.next_entity
+    y.next_entity = id + 1u32
+    let drop = WorldDrop { id: id, item: y.wood.log, x: std.i32.to_f64(x) + 0.5, y: 64.0, z: std.i32.to_f64(z) + 0.5, lands: y.tick + 10u32 }
+    y.loose.push(drop)
+    let kind = line_index(mc_proto.ENTITY_NAMES, "item") ?? 0u64
+    y.out.push(mc_proto.PlayEvent.SpawnEntity { entity_id: id, entity_type: kind.to_u32(), x: drop.x, y: drop.y, z: drop.z })
+}
+
+/// Another player takes every log of the tree the player is digging at.
+pub fn MemoryWorld.fell(mut y: MemoryWorld, x: i32, z: i32) {
+    // Six blocks in one column fit one section batch, which is what a server
+    // sends when they go in the same tick.
+    let records: Vec<u32> = []
+    for up in 0u32..6u32 {
+        y.blocks.insert((x, 64i32 + std.u32.to_i32(up), z), 0u32)
+        records.push((std.i32.to_u32(x & 15i32) << 8u32) | (std.i32.to_u32(z & 15i32) << 4u32) | up)
+    }
+    y.out.push(mc_proto.PlayEvent.MultiBlockChange(mc_proto.PlayMultiBlockChange {
+        chunk: mc_proto.PlayMultiBlockChunk { x: x >> 4i32, y: 4i32, z: z >> 4i32 }, records: records,
+    }))
+}
+
+pub fn MemoryWorld.dig(mut y: MemoryWorld, dig: mc_proto.PlayServerBlockDig) {
+    y.out.push(mc_proto.PlayEvent.BlockChangedAck { sequence: dig.sequence })
+    if dig.status == 0u32 && y.bad.felled_by_others > 0u32 {
+        y.bad.felled_by_others = y.bad.felled_by_others - 1u32
+        MemoryWorld.fell(mut y, dig.location.x, dig.location.z)
+    } else if dig.status == 2u32 {
+        MemoryWorld.dug(mut y, dig.location.x, dig.location.y, dig.location.z)
+    }
+}
+
+/// Opens the crafting table or the chest at a cell.
+pub fn MemoryWorld.open_at(mut y: MemoryWorld, kind: inventory.WindowKind) {
+    let id = y.next_window
+    y.next_window = id + 1u32
+    let w = inventory.open(kind, id, 1u32)
+    let base = inventory.player_base(kind)
+    for i in 0u64..inventory.PLAYER_SLOTS {
+        w.slots.set(base + i, y.own.slots[OWN_FIRST + i]) ?? ()
+    }
+    if kind == inventory.WindowKind.ChestSingle {
+        for i in 0u64..27u64 {
+            w.slots.set(i, y.chest[i]) ?? ()
+        }
+    }
+    y.out.push(mc_proto.PlayEvent.WindowOpened { window_id: id, menu: 0u32 })
+    y.out.push(listing(w))
+    y.open = Option.Some(w)
+}
+
+pub fn MemoryWorld.place(mut y: MemoryWorld, at: mc_proto.PlayServerBlockPlace) {
+    y.out.push(mc_proto.PlayEvent.BlockChangedAck { sequence: at.sequence })
+    let clicked = MemoryWorld.state(y, at.location.x, at.location.y, at.location.z)
+    if y.table.holds(clicked) || y.chests.holds(clicked) {
+        if y.bad.opens > 0u32 {
+            y.bad.opens = y.bad.opens - 1u32
+        } else {
+            MemoryWorld.open_at(mut y, if y.table.holds(clicked) { inventory.WindowKind.Crafting } else { inventory.WindowKind.ChestSingle })
+        }
+        return
+    }
+    // Only the top face is ever used to put something down.
+    assert at.direction == 1u32
+    let slot = 36u64 + y.held
+    let stack = y.own.slots[slot]
+    let (cx, cy, cz) = (at.location.x, at.location.y + 1i32, at.location.z)
+    let made = if stack.id == known_id("crafting_table") { y.table.min } else if stack.id == known_id("chest") { y.chests.min } else { 0u32 }
+    if y.bad.places > 0u32 || made == 0u32 || clicked == 0u32 || MemoryWorld.state(y, cx, cy, cz) != 0u32 {
+        if y.bad.places > 0u32 {
+            y.bad.places = y.bad.places - 1u32
+        } else {
+            y.strays = y.strays + 1u32
+        }
+        y.out.push(cell_change(cx, cy, cz, MemoryWorld.state(y, cx, cy, cz)))
+        return
+    }
+    y.own.slots.set(slot, inventory.split(stack, 1u32).1) ?? ()
+    MemoryWorld.set_block(mut y, cx, cy, cz, made)
+    MemoryWorld.name_slot(mut y, slot)
+}
+
+/// Tells the client what one slot of window 0 holds now.
+pub fn MemoryWorld.name_slot(mut y: MemoryWorld, slot: u64) {
+    y.own.state_id = y.own.state_id + 1u32
+    y.out.push(mc_proto.PlayEvent.WindowSlot(mc_proto.PlaySetSlot {
+        window_id: 0u32, state_id: y.own.state_id, slot: slot.to_i16(), item: wire_slot(y.own.slots[slot]),
+    }))
+}
+
+/// What the grid of a window makes, by the recipes this yard knows.
+pub fn MemoryWorld.offer(y: MemoryWorld, w: inventory.Window) -> inventory.Item {
+    let grid = inventory.grid_width(w.kind)
+    for recipe in y.recipes {
+        let fits = recipe.width <= grid && recipe.height <= grid
+        for i in 0u64..grid * grid {
+            if w.slots[i + 1u64].id != recipe.cell(grid, i) {
+                fits = false
+            }
+        }
+        if fits {
+            return recipe.product
+        }
+    }
+    inventory.empty()
+}
+
+/// Carries out one click on the server's own copy and names every slot that is
+/// different from what the client had been told.
+pub fn MemoryWorld.click(mut y: MemoryWorld, click: mc_proto.PlayServerWindowClick) {
+    let in_container = y.open.is_some()
+    let w: inventory.Window = if y.open is .Some(open) { open.clone() } else { y.own.clone() }
+    if click.window_id != w.window_id || click.state_id != w.state_id || y.bad.clicks > 0u32 {
+        if y.bad.clicks > 0u32 {
+            y.bad.clicks = y.bad.clicks - 1u32
+        } else {
+            y.strays = y.strays + 1u32
+        }
+        y.out.push(listing(w))
+        return
+    }
+    let how = if click.mode == 2u32 {
+        inventory.Click.Number(inventory.HotbarSlot(std.i8.to_u64(click.mouse_button)))
+    } else if click.mouse_button == 1i8 {
+        inventory.Click.Right
+    } else {
+        inventory.Click.Left
+    }
+    let before: inventory.Window = w.clone()
+    let at = std.i16.to_u64(click.slot)
+    let slot = inventory.WindowSlot(at)
+    let grid = inventory.grid_width(w.kind)
+    let done = if grid > 0u64 && at == 0u64 { inventory.take_result(mut w) } else { inventory.click(mut w, slot, how) }
+    if !done {
+        y.strays = y.strays + 1u32
+    }
+    if grid > 0u64 {
+        w.slots.set(0u64, MemoryWorld.offer(y, w)) ?? ()
+    }
+    w.state_id = w.state_id + 1u32
+    for i in 0u64..w.slots.len() {
+        if w.slots[i] != before.slots[i] {
+            y.out.push(mc_proto.PlayEvent.WindowSlot(mc_proto.PlaySetSlot {
+                window_id: w.window_id, state_id: w.state_id, slot: i.to_i16(), item: wire_slot(w.slots[i]),
+            }))
+        }
+    }
+    if w.cursor != before.cursor {
+        y.out.push(mc_proto.PlayEvent.CursorItem(wire_slot(w.cursor)))
+    }
+    if in_container {
+        let base = inventory.player_base(w.kind)
+        for i in 0u64..inventory.PLAYER_SLOTS {
+            y.own.slots.set(OWN_FIRST + i, w.slots[base + i]) ?? ()
+        }
+        if w.kind == inventory.WindowKind.ChestSingle {
+            for i in 0u64..27u64 {
+                y.chest.set(i, w.slots[i]) ?? ()
+            }
+        }
+        y.open = Option.Some(move w)
+    } else {
+        y.own = move w
+    }
+}
+
+pub fn MemoryWorld.attack(mut y: MemoryWorld, id: u32) {
+    let struck = false
+    for beast in y.beasts {
+        // Three blocks to the box, and a pig is 0.45 from its middle to its side.
+        if beast.id == id && MemoryWorld.distance(y, beast.x, beast.y, beast.z) < 4.0 {
+            struck = true
+        }
+    }
+    if !struck {
+        y.strays = y.strays + 1u32
+    } else if y.bad.blocked_hits > 0u32 {
+        y.bad.blocked_hits = y.bad.blocked_hits - 1u32
+    } else if y.bad.others_hits > 0u32 {
+        y.bad.others_hits = y.bad.others_hits - 1u32
+        let other = MEMORY_WORLD_SELF + 2u32
+        y.out.push(mc_proto.PlayEvent.DamageEvent {
+            entity_id: id, source_type: 1u32, source_cause: other, source_direct: other,
+        })
+    } else {
+        y.hits = y.hits + 1u32
+        y.out.push(mc_proto.PlayEvent.DamageEvent {
+            entity_id: id, source_type: 1u32, source_cause: MEMORY_WORLD_SELF + 1u32, source_direct: MEMORY_WORLD_SELF + 1u32,
+        })
+    }
+}
+
+/// Reads one packet body the session wrote.
+pub fn MemoryWorld.read(mut y: MemoryWorld, move sent: Vec<u8>) {
+    let viewed = mc_proto.packet_view(move sent)
+    let .Some(p) = move viewed else {
+        y.strays = y.strays + 1u32
+        return
+    }
+    if y.bad.mute {
+        return
+    }
+    let id = p.id.to_u16()
+    let read: Result<bool, mc_proto.PlayError> = try {
+        if id == mc_proto.PACKET_PLAY_TO_SERVER_POSITION_ID {
+            let (at, _) = mc_proto.get_play_server_position(p.body, p.fields_at)?
+            y.x = at.x
+            y.y = at.y
+            y.z = at.z
+        } else if id == mc_proto.PACKET_PLAY_TO_SERVER_BLOCK_DIG_ID {
+            let (dig, _) = mc_proto.get_play_server_block_dig(p.body, p.fields_at)?
+            MemoryWorld.dig(mut y, dig)
+        } else if id == mc_proto.PACKET_PLAY_TO_SERVER_BLOCK_PLACE_ID {
+            let (at, _) = mc_proto.get_play_server_block_place(p.body, p.fields_at)?
+            MemoryWorld.place(mut y, at)
+        } else if id == mc_proto.PACKET_PLAY_TO_SERVER_WINDOW_CLICK_ID {
+            let (click, _) = mc_proto.get_play_server_window_click(p.body, p.fields_at)?
+            MemoryWorld.click(mut y, click)
+        } else if id == mc_proto.PACKET_PLAY_TO_SERVER_CLOSE_WINDOW_ID {
+            y.open = Option.None
+        } else if id == mc_proto.PACKET_PLAY_TO_SERVER_HELD_ITEM_SLOT_ID {
+            // A big-endian short from 0 to 8.
+            y.held = std.u8.to_u64(p.body[p.fields_at + 1u64])
+        } else if id == mc_proto.PACKET_PLAY_TO_SERVER_ATTACK_ID {
+            let (target, _) = mc_proto.play_get_var_u32(p.body, p.fields_at)?
+            MemoryWorld.attack(mut y, target)
+        }
+        Result.Ok { value: true }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    assert read is .Ok { .. }
+}
+
+/// What the server does on its own once a tick: items reach the player that
+/// stands on them, and shy animals leave.
+pub fn MemoryWorld.pass(mut y: MemoryWorld) {
+    y.tick = y.tick + 1u32
+    if y.bad.dies_at != 0u32 && y.tick == y.bad.dies_at {
+        y.out.push(mc_proto.PlayEvent.Health { health: 0.0f32, food: 20u32 })
+    }
+    let left: Vec<WorldDrop> = []
+    for item in y.loose {
+        let one = inventory.Item { id: item.item, count: 1u32 }
+        let slot = if y.tick >= item.lands && MemoryWorld.distance(y, item.x, item.y, item.z) < 1.6 { put_down_slot(y.own, one) } else { Option.None<inventory.WindowSlot> }
+        if slot is .Some(place) {
+            let at = inventory.index_of(place)
+            let held = y.own.slots[at]
+            y.own.slots.set(at, inventory.Item { id: item.item, count: held.count + 1u32 }) ?? ()
+            let hotbar_first = if at >= 36u64 { at - 36u64 } else { at }
+            y.out.push(mc_proto.PlayEvent.PlayerItem(mc_proto.PlaySetPlayerInventory {
+                slot: hotbar_first.to_u32(), item: wire_slot(y.own.slots[at]),
+            }))
+            y.out.push(mc_proto.PlayEvent.EntityDestroy { entity_ids: [item.id] })
+        } else {
+            left.push(item)
+        }
+    }
+    y.loose = left
+    let stay: Vec<WorldMob> = []
+    for beast in y.beasts {
+        if y.bad.vanishing > 0u32 && MemoryWorld.distance(y, beast.x, beast.y, beast.z) < 4.5 {
+            y.bad.vanishing = y.bad.vanishing - 1u32
+            y.out.push(mc_proto.PlayEvent.EntityDestroy { entity_ids: [beast.id] })
+        } else {
+            stay.push(beast)
+        }
+    }
+    y.beasts = stay
+}
+

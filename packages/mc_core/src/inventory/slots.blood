@@ -17,6 +17,9 @@ pub const ANVIL_SLOTS: u64 = 3u64
 pub const ENCHANTING_SLOTS: u64 = 2u64
 pub const CARTOGRAPHY_SLOTS: u64 = 3u64
 pub const VILLAGER_SLOTS: u64 = 3u64
+/// What precedes the player slots in window 0: the crafting result, the 2x2
+/// grid and four armour slots.
+pub const INVENTORY_HEAD_SLOTS: u64 = 9u64
 
 /// A slot index inside a container window, player section included.
 pub type WindowSlot = u64 where self < 90u64
@@ -117,6 +120,10 @@ pub fn player_index(slot: PlayerSlot) -> u64 {
 @derive(Copy, Eq)
 pub enum WindowKind {
     Player
+    /// The player's own window as the wire numbers it (window 0): the 2x2
+    /// grid's result and cells, four armour slots, the 36 player slots and the
+    /// off hand behind them.
+    Inventory
     ChestSingle
     ChestDouble
     Crafting
@@ -132,6 +139,7 @@ pub enum WindowKind {
 pub fn container_len(kind: WindowKind) -> u64 {
     match kind {
         .Player => 0u64
+        .Inventory => INVENTORY_HEAD_SLOTS
         .ChestSingle => SINGLE_CHEST_SLOTS
         .ChestDouble => CONTAINER_SLOTS
         .Crafting => 10u64
@@ -144,9 +152,22 @@ pub fn container_len(kind: WindowKind) -> u64 {
     }
 }
 
-/// Every slot the window exposes: container section plus the player's 36.
+/// Every slot the window exposes: container section plus the player's 36, and
+/// the off hand the player's own window ends with.
 pub fn total_len(kind: WindowKind) -> u64 {
-    container_len(kind) + PLAYER_SLOTS
+    let off_hand = if kind == WindowKind.Inventory { 1u64 } else { 0u64 }
+    container_len(kind) + PLAYER_SLOTS + off_hand
+}
+
+/// How wide the crafting grid of a window is: 3 at a table, 2 in the player's
+/// own window, 0 where there is none. The result is slot 0 and the grid follows
+/// it row by row.
+pub fn grid_width(kind: WindowKind) -> u64 {
+    match kind {
+        .Crafting => 3u64
+        .Inventory => 2u64
+        _ => 0u64
+    }
 }
 
 /// The window index where the player's main inventory starts.
@@ -164,7 +185,7 @@ pub fn is_container_index(kind: WindowKind, slot: WindowSlot) -> bool {
 }
 
 pub fn is_player_index(kind: WindowKind, slot: WindowSlot) -> bool {
-    slot >= container_len(kind) && slot < total_len(kind)
+    slot >= container_len(kind) && slot < container_len(kind) + PLAYER_SLOTS
 }
 
 /// The player slot behind a window slot, when the window has one there.

@@ -179,6 +179,9 @@ layer FakeBackend(count: u64): BotBackend {
         o.push("pitch", jf64(pitch))
         o.push("width", ju64(width))
         o.push("height", ju64(height))
+        if width == 77u64 {
+            o.push(IMAGE_MEMBER, jstr("UE5H"))
+        }
         o.finish()
     }
     fn move_to(bot: u64, x: f64, y: f64, z: f64, sprint: bool) -> std.json.Value fails { BackendFailure } {
@@ -196,21 +199,24 @@ layer FakeBackend(count: u64): BotBackend {
         o.push("z", jf64(z))
         o.finish()
     }
-    fn dig(bot: u64, at: BlockPos, face: Face) -> std.json.Value fails { BackendFailure } {
+    fn dig(bot: u64, at: BlockPos, face: Face, item: str) -> std.json.Value fails { BackendFailure } {
         let o = fake_base("bot_dig", bot)
+        o.push("item", jstr(item))
         o.push("at", pos_value(at))
         o.push("face", jstr(face_text(face)))
         o.finish()
     }
-    fn place(bot: u64, at: BlockPos, face: Face, hand: Hand) -> std.json.Value fails { BackendFailure } {
+    fn place(bot: u64, at: BlockPos, face: Face, hand: Hand, item: str) -> std.json.Value fails { BackendFailure } {
         let o = fake_base("bot_place", bot)
+        o.push("item", jstr(item))
         o.push("at", pos_value(at))
         o.push("face", jstr(face_text(face)))
         o.push("hand", jstr(hand_text(hand)))
         o.finish()
     }
-    fn interact(bot: u64, at: BlockPos, target: InteractTarget, entity: u64, hand: Hand) -> std.json.Value fails { BackendFailure } {
+    fn interact(bot: u64, at: BlockPos, target: InteractTarget, entity: u64, hand: Hand, item: str) -> std.json.Value fails { BackendFailure } {
         let o = fake_base("bot_interact", bot)
+        o.push("item", jstr(item))
         o.push("at", pos_value(at))
         o.push("target", jstr(target_text(target)))
         o.push("entity", ju64(entity))
@@ -235,14 +241,16 @@ layer FakeBackend(count: u64): BotBackend {
         o.push("count", ju64(count))
         o.finish()
     }
-    fn attack(bot: u64, entity: u64, critical: bool) -> std.json.Value fails { BackendFailure } {
+    fn attack(bot: u64, entity: u64, critical: bool, item: str) -> std.json.Value fails { BackendFailure } {
         let o = fake_base("bot_attack", bot)
+        o.push("item", jstr(item))
         o.push("entity", ju64(entity))
         o.push("critical", jbool(critical))
         o.finish()
     }
-    fn use_item(bot: u64, hand: Hand, action: UseAction) -> std.json.Value fails { BackendFailure } {
+    fn use_item(bot: u64, hand: Hand, action: UseAction, item: str) -> std.json.Value fails { BackendFailure } {
         let o = fake_base("bot_use_item", bot)
+        o.push("item", jstr(item))
         o.push("hand", jstr(hand_text(hand)))
         o.push("action", jstr(action_text(action)))
         o.finish()
@@ -281,6 +289,7 @@ layer FakeBackend(count: u64): BotBackend {
         o.push("timeout_ms", ju64(timeout_ms))
         o.finish()
     }
+    fn release_all() {}
 }
 
 /// The smallest valid arguments for one tool, as JSON text.
@@ -340,7 +349,7 @@ test "initialize reports capabilities, server info and echoes a supported protoc
         let tools_cap = member(caps, "tools")
         assert !member_bool(tools_cap, "listChanged")
         let info = member(result, "serverInfo")
-        assert member_text(info, "name") == "mcbot"
+        assert member_text(info, "name") == "bloodcraft"
         assert member_text(info, "version") == "0.1.0"
         assert member_text(result, "instructions").len() > 0u64
     }
@@ -921,6 +930,10 @@ test "ranges on numbers and strings are enforced" {
             ),
         )
         assert_invalid(long_chat, "bot_chat", "message")
+        // 256 characters of three bytes each are still 256 characters.
+        let wide = std.text.repeat("你", 256u64)
+        let wide_chat = handle("tools/call", call_params("bot_chat", json("{\"bot_id\":1,\"message\":\"$wide\"}")))
+        assert !wide_chat.contains("invalid_argument")
         let empty_chat = handle("tools/call", call_params("bot_chat", json("{\"bot_id\":1,\"message\":\"\"}")))
         assert_invalid(empty_chat, "bot_chat", "message")
         let big_trace = handle(
@@ -952,6 +965,58 @@ test "lifecycle, social and combat tools pass typed arguments through" {
         let wait = member(structured(handle("tools/call", call_params("bot_wait_event", json("{\"bot_id\":2,\"event\":\"chat\"}")))), "result")
         assert member_u64(wait, "timeout_ms") == 5000u64
         assert member_text(wait, "event") == "chat"
+    }
+}
+
+test "the item to hold reaches the backend, and is empty when nobody named one" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        for (tool, args) in [
+            ("bot_dig", "\"x\":1,\"y\":2,\"z\":3"), ("bot_place", "\"x\":1,\"y\":2,\"z\":3"), ("bot_interact", "\"x\":1,\"y\":2,\"z\":3"),
+            ("bot_attack", "\"entity_id\":9"), ("bot_use_item", "\"action\":\"use\""),
+        ] {
+            let plain = member(structured(handle("tools/call", call_params(tool, json("{\"bot_id\":2,$args}")))), "result")
+            assert member(plain, "item") == jstr("")
+            let named = member(structured(handle("tools/call", call_params(tool, json("{\"bot_id\":2,$args,\"item\":\"stick\"}")))), "result")
+            assert member(named, "item") == jstr("stick")
+        }
+    }
+}
+
+test "a picture leaves as image content and not inside the structured result" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        let answer = std.json.Value.parse(handle("tools/call", call_params("bot_render_view", json("{\"bot_id\":2,\"width\":77}")))) ?? empty_object()
+        let content = member(member(answer, "result"), "content")
+        assert std.json.Value.len(content) == 2u64
+        let picture = std.json.Value.at(content, 0u64) ?? empty_object()
+        assert member_text(picture, "type") == "image"
+        assert member_text(picture, "mimeType") == "image/png"
+        assert member_text(picture, "data") == "UE5H"
+        assert !std.json.Value.encode(member(member(answer, "result"), "structuredContent")).contains(IMAGE_MEMBER)
+        assert !member_text(std.json.Value.at(content, 1u64) ?? empty_object(), "text").contains("UE5H")
+    }
+}
+
+test "only events the server knows can be waited for" {
+    provide { BotBackend = FakeBackend(0u64) } {
+        assert_invalid(handle("tools/call", call_params("bot_wait_event", json("{\"bot_id\":1,\"event\":\"trade\"}"))), "bot_wait_event", "event")
+    }
+}
+
+test "a payload with a tool call anywhere in it goes to a worker, and is refused as a whole when none is free" {
+    let config = TransportConfig.default()
+    let call = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"bot_observe\"}}"
+    let ping = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}"
+    for (payload, expected) in [(call.clone(), true), (ping.clone(), false), ("[$ping,$call]", true), ("[$ping,$ping]", false)] {
+        assert decode_payload(payload, config) is .Ok(incoming) && holds_tool_call(incoming) == expected
+    }
+    if decode_payload("[$ping,$call]", config) is .Ok(incoming) {
+        if busy_response(incoming) is .Some(bytes) {
+            let text = std.bytes.to_str(bytes.view_of()) ?? ""
+            assert text.contains("\"id\":7") && text.contains("\"id\":8")
+            assert text.contains("server_busy")
+        } else {
+            assert false
+        }
     }
 }
 

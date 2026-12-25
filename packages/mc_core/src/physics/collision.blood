@@ -4,6 +4,18 @@ namespace physics
 /// still includes the block on the far side when swept.
 pub const SCAN_EPS: f64 = 1.0E-7
 
+/// How far a horizontal clip stops short of a block face.
+///
+/// Vanilla's movement check deflates both boxes by about 1e-5 before deciding
+/// a move entered a new block, so landing exactly on a face is accepted.
+/// Folia's hasNewCollision does not deflate: a clip that rounds a couple of
+/// ulps past the face is a new collision and the server teleports the player
+/// back, with no "moved wrongly" line when the fail-move warning is off.
+/// Stopping this far short keeps the box strictly outside the face. Vertical
+/// clips stay exact, because a foot planted on a top face (minY == maxY) does
+/// not intersect that block.
+pub const FACE_SEPARATION: f64 = 1.0E-5
+
 /// Result of resolving one movement delta against block collision shapes.
 @derive(Copy)
 pub struct MoveDelta {
@@ -121,14 +133,14 @@ fn clip_x(box: Aabb, dx: f64, shapes: Vec<Aabb>) -> f64 {
             && box.min_z < s.max_z {
             if dx > 0.0 {
                 if s.max_x > box.min_x {
-                    let limit = s.min_x - box.max_x
+                    let limit = s.min_x - box.max_x - FACE_SEPARATION
                     if limit < d {
                         d = limit
                     }
                 }
             } else {
                 if s.min_x < box.max_x {
-                    let limit = s.max_x - box.min_x
+                    let limit = s.max_x - box.min_x + FACE_SEPARATION
                     if limit > d {
                         d = limit
                     }
@@ -165,14 +177,14 @@ fn clip_z(box: Aabb, dz: f64, shapes: Vec<Aabb>) -> f64 {
             && box.min_y < s.max_y {
             if dz > 0.0 {
                 if s.max_z > box.min_z {
-                    let limit = s.min_z - box.max_z
+                    let limit = s.min_z - box.max_z - FACE_SEPARATION
                     if limit < d {
                         d = limit
                     }
                 }
             } else {
                 if s.min_z < box.max_z {
-                    let limit = s.max_z - box.min_z
+                    let limit = s.max_z - box.min_z + FACE_SEPARATION
                     if limit > d {
                         d = limit
                     }

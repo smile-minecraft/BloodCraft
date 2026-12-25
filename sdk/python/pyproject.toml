@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mcbot-sdk"
+name = "bloodcraft-sdk"
 version = "0.2.0"
 description = "Python SDK for BloodCraft's ffi-thin shared-memory ABI, with numpy/torch zero-copy views and gymnasium environments"
 readme = "README.md"

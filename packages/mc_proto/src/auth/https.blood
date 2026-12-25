@@ -1,0 +1,516 @@
+namespace mc_proto
+
+// HTTP/1.1 over a verified connection, and only the part of it the login needs:
+// one request, one answer, `Connection: close`.
+//
+// Strictness is the point. Where RFC 9112 lets a client guess (a missing length,
+// two of them, a bare LF), this one refuses, because a guess about where a
+// response ends is a guess about what a token is. A redirect is an answer like any
+// other: its status goes back to the step that asked, and nothing follows it.
+//
+// Three buffers here can hold a credential, and this file owns and clears all of
+// them: the framed request, the response's header, and the piece of the response
+// that was read last. The body goes from that piece straight into the caller's
+// buffer.
+
+/// The longest status line and header section accepted, and the longest trailer.
+pub const HEADER_LIMIT: u64 = 16384u64
+
+/// How much of a response is held at a time.
+const PIECE_BYTES: u64 = 4096u64
+
+/// The longest chunk-size line accepted, extensions included.
+const CHUNK_LINE_LIMIT: u64 = 256u64
+
+const CR: u8 = 0x0du8
+const LF: u8 = 0x0au8
+
+pub layer Http.Tls(move options: TlsOptions): Http needs { TlsLink, KeyWiper } {
+    fn send(request: Request, mut body: Secret) -> Result<u16, AuthError> {
+        let ledger = WipeLedger.open()
+        let out = send_over_tls(options, request, mut body, mut ledger)
+        // A copy that could not be cleared outranks whatever the server said.
+        WipeLedger.close(move ledger)?
+        out
+    }
+}
+
+fn send_over_tls(options: TlsOptions, request: Request, mut body: Secret, mut ledger: WipeLedger) -> Result<u16, AuthError> needs { TlsLink, KeyWiper } {
+    let target = match Target.parse(request.url) {
+        Option.Some(value) => value,
+        Option.None => return Result.Err { error: AuthError.SendFailed },
+    }
+    // The request is framed only after the peer has been verified, so a peer that
+    // is refused does not even cause another copy of a credential.
+    let link = TlsLink.open(target.host, target.port, options)?
+    let frame = frame_request(request, target)
+    let sent: Result<(), AuthError> = if Secret.is_spoiled(frame) {
+        Result.Err { error: AuthError.SendFailed }
+    } else {
+        Secret.with_bytes(frame, { bytes => TlsLink.write(link, bytes) })
+    }
+    Secret.wipe(move frame, mut ledger)
+    let out = match sent {
+        Result.Ok { .. } => read_answer(link, mut body, mut ledger),
+        Result.Err { error } => Result.Err { error: error },
+    }
+    TlsLink.close(move link)
+    out
+}
+
+// --- the request ---------------------------------------------------------
+
+/// Where a request goes: the parts of an `https` URL.
+struct Target {
+    host: str
+    port: u16
+    path: str
+}
+
+/// Takes an `https` URL apart, or refuses it. Any other scheme, user information,
+/// a fragment, and any byte that does not belong in a request line are refused.
+fn Target.parse(url: str) -> Option<Target> {
+    let scheme = "https://"
+    if !url.starts_with(scheme) {
+        return Option.None
+    }
+    let bytes = std.bytes.of_str(url)
+    let start = scheme.len()
+    let at = start
+    while at < bytes.len() && bytes[at] != 0x2fu8 {
+        at = at + 1u64
+    }
+    let slash = at
+    let colon = slash
+    at = start
+    while at < slash {
+        if bytes[at] == 0x3au8 {
+            if colon != slash {
+                return Option.None
+            }
+            colon = at
+        } else if !is_host_byte(bytes[at]) {
+            return Option.None
+        }
+        at = at + 1u64
+    }
+    at = slash
+    while at < bytes.len() {
+        if bytes[at] < 0x21u8 || bytes[at] > 0x7eu8 || bytes[at] == 0x23u8 {
+            return Option.None
+        }
+        at = at + 1u64
+    }
+    if colon == start {
+        return Option.None
+    }
+    let port = if colon == slash {
+        443u64
+    } else {
+        std.num.parse_u64(url[colon + 1u64..slash]) ?? 0u64
+    }
+    if port == 0u64 || port > 65535u64 {
+        return Option.None
+    }
+    Option.Some(Target {
+        host: url[start..colon].clone(),
+        port: port.to_u16(),
+        path: if slash == bytes.len() { "/" } else { url[slash..bytes.len()].clone() },
+    })
+}
+
+fn is_host_byte(byte: u8) -> bool {
+    (byte >= 0x61u8 && byte <= 0x7au8) || (byte >= 0x41u8 && byte <= 0x5au8) || is_digit(byte) || byte == 0x2du8 || byte == 0x2eu8
+}
+
+/// The whole request as it goes on the wire. The room is counted first, because a
+/// buffer that had to grow would leave the credential in its old storage.
+fn frame_request(request: Request, target: Target) -> Secret {
+    let credential = match request.authorization {
+        Option.Some(header) => Secret.len(header),
+        Option.None => 0u64,
+    }
+    let room = 256u64 + target.host.len() + target.path.len() + request.content_type.len() + credential + Secret.len(request.body)
+    let out = Secret.with_room(room)
+    Secret.append(mut out, match request.method {
+        Method.Get => "GET ",
+        Method.Post => "POST ",
+        Method.Put => "PUT ",
+    })
+    Secret.append(mut out, target.path)
+    Secret.append(mut out, " HTTP/1.1\r\nHost: ")
+    Secret.append(mut out, target.host)
+    if target.port != 443u16 {
+        Secret.append(mut out, ":${target.port}")
+    }
+    Secret.append(mut out, "\r\nUser-Agent: mcbot\r\nAccept: application/json\r\nConnection: close\r\n")
+    if request.authorization is .Some(header) {
+        Secret.append(mut out, "Authorization: ")
+        Secret.with_bytes(header, { value => push_header_value(mut out, value) })
+    }
+    if request.content_type.len() > 0u64 {
+        Secret.append(mut out, "Content-Type: ")
+        push_header_value(mut out, request.content_type)
+    }
+    if request.method != Method.Get {
+        Secret.append(mut out, "Content-Length: ${Secret.len(request.body)}\r\n")
+    }
+    Secret.append(mut out, "\r\n")
+    Secret.with_bytes(request.body, { bytes => Secret.append(mut out, bytes) })
+    out
+}
+
+/// Ends a header line with its value. A control character would end the line early
+/// and start another, so it spoils the request instead.
+fn push_header_value(mut out: Secret, value: [u8]) {
+    let at = 0u64
+    while at < value.len() {
+        if value[at] < 0x20u8 || value[at] == 0x7fu8 {
+            Secret.spoil(mut out)
+        }
+        Secret.append_byte(mut out, value[at])
+        at = at + 1u64
+    }
+    Secret.append(mut out, "\r\n")
+}
+
+// --- the answer ----------------------------------------------------------
+
+/// The piece of the response that was read last: `piece[at..end]` is unread.
+linear struct Incoming {
+    piece: Secret
+    at: u64
+    end: u64
+}
+
+fn read_answer(link: TlsConnection, mut body: Secret, mut ledger: WipeLedger) -> Result<u16, AuthError> needs { TlsLink, KeyWiper } {
+    let incoming = Incoming { piece: Secret.zeroed(PIECE_BYTES), at: 0u64, end: 0u64 }
+    let header = Secret.with_room(HEADER_LIMIT)
+    let out = receive(link, mut incoming, mut header, mut body)
+    let Incoming { piece, .. } = incoming
+    Secret.wipe(move piece, mut ledger)
+    Secret.wipe(move header, mut ledger)
+    out
+}
+
+fn receive(link: TlsConnection, mut incoming: Incoming, mut header: Secret, mut body: Secret) -> Result<u16, AuthError> needs { TlsLink } {
+    // The four bytes that end a header section, as they pass by.
+    let last = 0u32
+    while last != 0x0d0a0d0au32 {
+        let byte = next_byte(link, mut incoming)?
+        Secret.append_byte(mut header, byte)
+        if Secret.is_spoiled(header) {
+            return Result.Err { error: AuthError.ResponseTooLarge }
+        }
+        last = ((last & 0x00ffffffu32) << 8u32) | byte.to_u32()
+    }
+    let head = Secret.with_bytes(header, { bytes => parse_head(bytes) })?
+    match head.body {
+        BodyShape.Empty => (),
+        BodyShape.Sized(length) => read_body(link, mut incoming, mut body, length)?,
+        BodyShape.Chunked => read_chunks(link, mut incoming, mut body)?,
+    }
+    Result.Ok { value: head.status }
+}
+
+fn next_byte(link: TlsConnection, mut incoming: Incoming) -> Result<u8, AuthError> needs { TlsLink } {
+    refill(link, mut incoming)?
+    let byte = incoming.piece.bytes[incoming.at]
+    incoming.at = incoming.at + 1u64
+    Result.Ok { value: byte }
+}
+
+/// Makes sure at least one byte is there. The end of the stream is always an error
+/// here, because everything that reads knows how much is still to come.
+fn refill(link: TlsConnection, mut incoming: Incoming) -> Result<(), AuthError> needs { TlsLink } {
+    if incoming.at < incoming.end {
+        return Result.Ok { value: () }
+    }
+    let count = TlsLink.read(link, mut incoming.piece.bytes.view_of_mut())?
+    if count == 0u64 || count > PIECE_BYTES {
+        return Result.Err { error: AuthError.ConnectionClosed }
+    }
+    incoming.at = 0u64
+    incoming.end = count
+    Result.Ok { value: () }
+}
+
+/// Appends exactly `length` more bytes to the body. The length is the server's
+/// word, so it is checked before anything is read.
+fn read_body(link: TlsConnection, mut incoming: Incoming, mut body: Secret, length: u64) -> Result<(), AuthError> needs { TlsLink } {
+    if length > RESPONSE_LIMIT - Secret.len(body) {
+        return Result.Err { error: AuthError.ResponseTooLarge }
+    }
+    let left = length
+    while left > 0u64 {
+        refill(link, mut incoming)?
+        let count = std.num.min(left, incoming.end - incoming.at)
+        let from = incoming.at
+        Secret.append(mut body, incoming.piece.bytes.view_of()[from..from + count])
+        incoming.at = from + count
+        left = left - count
+    }
+    Result.Ok { value: () }
+}
+
+fn read_chunks(link: TlsConnection, mut incoming: Incoming, mut body: Secret) -> Result<(), AuthError> needs { TlsLink } {
+    loop {
+        let size = read_chunk_size(link, mut incoming)?
+        if size == 0u64 {
+            return skip_trailer(link, mut incoming)
+        }
+        read_body(link, mut incoming, mut body, size)?
+        expect_byte(link, mut incoming, CR)?
+        expect_byte(link, mut incoming, LF)?
+    }
+}
+
+fn expect_byte(link: TlsConnection, mut incoming: Incoming, wanted: u8) -> Result<(), AuthError> needs { TlsLink } {
+    if next_byte(link, mut incoming)? == wanted {
+        Result.Ok { value: () }
+    } else {
+        Result.Err { error: AuthError.MalformedResponse }
+    }
+}
+
+/// One chunk-size line: hex digits, then optionally `;` and an extension, which is
+/// skipped.
+fn read_chunk_size(link: TlsConnection, mut incoming: Incoming) -> Result<u64, AuthError> needs { TlsLink } {
+    let size = 0u64
+    let digits = 0u64
+    let extension = false
+    let seen = 0u64
+    while seen < CHUNK_LINE_LIMIT {
+        let byte = next_byte(link, mut incoming)?
+        seen = seen + 1u64
+        if byte == CR && digits > 0u64 {
+            expect_byte(link, mut incoming, LF)?
+            return Result.Ok { value: size }
+        }
+        if extension {
+            if is_control(byte) {
+                return Result.Err { error: AuthError.MalformedResponse }
+            }
+        } else if byte == 0x3bu8 && digits > 0u64 {
+            extension = true
+        } else {
+            let digit = match std.enc.hex_nibble(byte) {
+                Option.Some(value) => value.to_u64(),
+                Option.None => return Result.Err { error: AuthError.MalformedResponse },
+            }
+            size = size * 16u64 + digit
+            digits = digits + 1u64
+            if size > RESPONSE_LIMIT {
+                return Result.Err { error: AuthError.ResponseTooLarge }
+            }
+        }
+    }
+    Result.Err { error: AuthError.MalformedResponse }
+}
+
+/// Reads past the trailer fields to the empty line that ends the message.
+fn skip_trailer(link: TlsConnection, mut incoming: Incoming) -> Result<(), AuthError> needs { TlsLink } {
+    let seen = 0u64
+    let width = 0u64
+    while seen < HEADER_LIMIT {
+        let byte = next_byte(link, mut incoming)?
+        seen = seen + 1u64
+        if byte == CR {
+            expect_byte(link, mut incoming, LF)?
+            if width == 0u64 {
+                return Result.Ok { value: () }
+            }
+            width = 0u64
+        } else if is_control(byte) {
+            return Result.Err { error: AuthError.MalformedResponse }
+        } else {
+            width = width + 1u64
+        }
+    }
+    Result.Err { error: AuthError.ResponseTooLarge }
+}
+
+/// Every control character but the tab, which a header value may contain.
+fn is_control(byte: u8) -> bool {
+    (byte < 0x20u8 && byte != 0x09u8) || byte == 0x7fu8
+}
+
+/// How the end of the body is known.
+@derive(Copy, Eq)
+enum BodyShape {
+    Empty
+    Sized(u64)
+    Chunked
+}
+
+@derive(Copy, Eq)
+struct Head {
+    status: u16
+    body: BodyShape
+}
+
+/// Reads a complete header section, final empty line included.
+fn parse_head(bytes: [u8]) -> Result<Head, AuthError> {
+    let malformed: Result<Head, AuthError> = Result.Err { error: AuthError.MalformedResponse }
+    let status = 0u16
+    let length: Option<u64> = Option.None
+    let chunked = false
+    let start = 0u64
+    let at = 0u64
+    while at < bytes.len() {
+        if bytes[at] != CR {
+            if is_control(bytes[at]) {
+                return malformed
+            }
+            at = at + 1u64
+            continue
+        }
+        if at + 1u64 >= bytes.len() || bytes[at + 1u64] != LF {
+            return malformed
+        }
+        let line = bytes[start..at]
+        if start == 0u64 {
+            status = parse_status(line) ?? 0u16
+            // An interim answer is only sent to a client that asked for one.
+            if status < 200u16 {
+                return malformed
+            }
+        } else if line.len() > 0u64 {
+            let colon = std.bytes.find_byte(line, 0u64, line.len(), 0x3au8)
+            if colon == line.len() || !is_token(line[0u64..colon]) {
+                // No name, a folded line, or a space before the colon.
+                return malformed
+            }
+            let value = trimmed(line[colon + 1u64..line.len()])
+            if is_word(line[0u64..colon], "content-length") {
+                // A second one is refused even when it agrees with the first.
+                if length.is_some() {
+                    return malformed
+                }
+                length = parse_length(value)
+                if length.is_none() {
+                    return malformed
+                }
+            } else if is_word(line[0u64..colon], "transfer-encoding") {
+                if chunked || !is_word(value, "chunked") {
+                    return malformed
+                }
+                chunked = true
+            }
+        }
+        at = at + 2u64
+        start = at
+    }
+    if chunked && length.is_some() {
+        return malformed
+    }
+    let shape = if chunked {
+        BodyShape.Chunked
+    } else {
+        match length {
+            Option.Some(0u64) => BodyShape.Empty,
+            Option.Some(count) => BodyShape.Sized(count),
+            Option.None => BodyShape.Empty,
+        }
+    }
+    if status == 204u16 || status == 304u16 {
+        if shape != BodyShape.Empty {
+            return malformed
+        }
+    } else if !chunked && length.is_none() {
+        // The end of the connection would be the end of the body, and that is
+        // what a cut connection looks like too.
+        return malformed
+    }
+    Result.Ok { value: Head { status: status, body: shape } }
+}
+
+/// The status of an `HTTP/1.1 200 OK` line.
+fn parse_status(line: [u8]) -> Option<u16> {
+    let version = "HTTP/1.1 "
+    let digits = version.len()
+    if line.len() < digits + 3u64 || std.bytes.cmp(line[0u64..digits], version) != std.Ordering.Equal {
+        return Option.None
+    }
+    if line.len() > digits + 3u64 && line[digits + 3u64] != 0x20u8 {
+        return Option.None
+    }
+    let status = parse_length(line[digits..digits + 3u64])?
+    if status > 599u64 {
+        return Option.None
+    }
+    Option.Some(status.to_u16())
+}
+
+/// A decimal number without a sign. Anything above `RESPONSE_LIMIT` reads as just
+/// above it, which is all a caller needs to refuse it.
+fn parse_length(text: [u8]) -> Option<u64> {
+    if text.len() == 0u64 {
+        return Option.None
+    }
+    let value = 0u64
+    let at = 0u64
+    while at < text.len() {
+        if !is_digit(text[at]) {
+            return Option.None
+        }
+        value = std.num.min(value * 10u64 + (text[at] - 0x30u8).to_u64(), RESPONSE_LIMIT + 1u64)
+        at = at + 1u64
+    }
+    Option.Some(value)
+}
+
+/// Whether `text` is a header name: one or more of the characters RFC 9110 allows.
+fn is_token(text: [u8]) -> bool {
+    let at = 0u64
+    while at < text.len() {
+        let byte = text[at]
+        let letter = (byte >= 0x61u8 && byte <= 0x7au8) || (byte >= 0x41u8 && byte <= 0x5au8)
+        if !letter && !is_digit(byte) && !bytes_have("!#$%&'*+-.^_`|~", byte) {
+            return false
+        }
+        at = at + 1u64
+    }
+    text.len() > 0u64
+}
+
+fn bytes_have(set: [u8], byte: u8) -> bool {
+    let at = 0u64
+    while at < set.len() {
+        if set[at] == byte {
+            return true
+        }
+        at = at + 1u64
+    }
+    false
+}
+
+/// Compares ASCII without regard to case. `word` is lower case.
+fn is_word(text: [u8], word: [u8]) -> bool {
+    if text.len() != word.len() {
+        return false
+    }
+    let at = 0u64
+    while at < text.len() {
+        let byte = text[at]
+        let lower = if byte >= 0x41u8 && byte <= 0x5au8 { byte + 0x20u8 } else { byte }
+        if lower != word[at] {
+            return false
+        }
+        at = at + 1u64
+    }
+    true
+}
+
+/// `text` without the spaces and tabs around it.
+fn trimmed(text: [u8]) -> [u8] {
+    let start = 0u64
+    let end = text.len()
+    while start < end && (text[start] == 0x20u8 || text[start] == 0x09u8) {
+        start = start + 1u64
+    }
+    while end > start && (text[end - 1u64] == 0x20u8 || text[end - 1u64] == 0x09u8) {
+        end = end - 1u64
+    }
+    text[start..end]
+}

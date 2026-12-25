@@ -1,0 +1,72 @@
+namespace mc_cli
+
+// The parts of `bloodcraft login` that decide without a server. The whole command, with
+// a TLS server on the other end, is tests/auth/test_login.py.
+
+fn planned(args: std.Vec<str>) -> Result<LoginPlan, str> {
+    match plan_login(args) {
+        Result.Ok { value } => Result.Ok { value: value },
+        Result.Err { error: refusal } => {
+            assert refusal.code == EXIT_USAGE
+            Result.Err { error: refusal.text }
+        },
+    }
+}
+
+test "a bare login uses the platform's trust roots and the default limits" {
+    match planned([]) {
+        Result.Ok { value: plan } => {
+            assert plan.client_id == mc_proto.DEFAULT_CLIENT_ID
+            assert plan.tls.ca_file == ""
+            assert plan.tls.request_limit_ms == mc_proto.DEFAULT_REQUEST_LIMIT_MS
+            assert !plan.json
+        },
+        Result.Err { .. } => assert false,
+    }
+}
+
+test "every login flag reaches the plan" {
+    match planned(["--client-id", "some-app", "--ca-file", "/roots.pem", "--timeout-s", "300", "--json"]) {
+        Result.Ok { value: plan } => {
+            assert plan.client_id == "some-app"
+            assert plan.tls.ca_file == "/roots.pem"
+            assert plan.tls.request_limit_ms == 300000u64
+            assert plan.json
+        },
+        Result.Err { .. } => assert false,
+    }
+}
+
+test "a login command line that cannot mean anything safe is refused" {
+    let lines: std.Vec<std.Vec<str>> = [
+        ["--client-id", ""], ["--client-id", "a b"], ["--client-id", "a\nb"], ["--ca-file", ""], ["--timeout-s", "0"],
+        ["--timeout-s", "301"], ["--timeout-s", "soon"], ["--insecure"], ["extra"],
+    ]
+    for line in lines {
+        assert planned(line).is_err()
+        let json = line.clone()
+        json.push("--json")
+        match planned(json) {
+            Result.Ok { .. } => assert false,
+            Result.Err { error: text } => {
+                let refusal = std.json.decode<Refusal>(text)?
+                assert refusal.command == "login"
+                assert refusal.status == STATUS_USAGE
+                assert refusal.exit_code == EXIT_USAGE
+            },
+        }
+    }
+}
+
+test "a player's id is shown as a UUID and a name cannot move the cursor" {
+    assert dashed_uuid("986dec87b7ec47ff89ff033fdb95c4b5") == "986dec87-b7ec-47ff-89ff-033fdb95c4b5"
+    assert dashed_uuid("short") == "short"
+    assert printable("Steve_1") == "Steve_1"
+    assert printable("\u{1b}[2J\n\u{e9}x") == "?[2J???x"
+}
+
+test "the usage text names login and says that nothing is saved" {
+    let usage = usage_text()
+    assert usage.contains("login           [--client-id ID] [--ca-file PEM] [--timeout-s N] [--json]")
+    assert usage.contains("saves nothing")
+}

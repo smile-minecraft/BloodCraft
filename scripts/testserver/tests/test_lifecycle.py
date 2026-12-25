@@ -88,7 +88,7 @@ class LifecycleCase(unittest.TestCase):
     def make(self, *, accept_eula: bool = True, **options) -> Config:
         wrapper = write_fake_java(self.scratch, **options)
         cfg = _support.make_config(
-            self.scratch, accept_eula=accept_eula, MCBOT_TEST_JAVA=str(wrapper)
+            self.scratch, accept_eula=accept_eula, BLOODCRAFT_TEST_JAVA=str(wrapper)
         )
         cfg.jar_path.parent.mkdir(parents=True, exist_ok=True)
         cfg.jar_path.write_bytes(b"fake jar placeholder")
@@ -243,7 +243,7 @@ class EulaTest(LifecycleCase):
             start_server(cfg, ready_timeout=2.0)
         message = str(caught.exception)
         self.assertIn(EULA_URL, message)
-        self.assertIn("MCBOT_ACCEPT_EULA", message)
+        self.assertIn("BLOODCRAFT_ACCEPT_EULA", message)
         self.assertFalse(cfg.eula_path.exists())
         self.assertFalse(cfg.pid_path.exists())
         self.assertFalse(cfg.run_dir.exists())
@@ -313,7 +313,7 @@ class StartFailureTest(LifecycleCase):
     def test_missing_java_binary_is_reported(self) -> None:
         cfg = self.make()
         broken = Config.from_env(
-            _support.make_env(self.scratch, MCBOT_TEST_JAVA="/nonexistent/java-binary"),
+            _support.make_env(self.scratch, BLOODCRAFT_TEST_JAVA="/nonexistent/java-binary"),
             repo_root=cfg.repo_root,
         )
         with self.assertRaises(ServerStartError) as caught:

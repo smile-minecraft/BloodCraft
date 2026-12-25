@@ -615,3 +615,103 @@ test "budgeted ticks resume to the same path as one unbounded run" {
         assert valid_path(start, goal, steps, opt)
     }
 }
+
+test "a greedy search expands fewer cells for a path within its bound" {
+    let b = box_of(24i32, 4i32, 24i32)
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 23i32, 0i32, 23i32, STONE)
+    fill_box(mut cells, b, 12i32, 1i32, 4i32, 12i32, 3i32, 20i32, BEDROCK)
+    provide { World.Memory(b, move cells) } {
+        let start = Pos.new(2i32, 1i32, 12i32)
+        let goal = Pos.new(21i32, 1i32, 12i32)
+        let exact = Options { allow_dig: false, allow_place: false }
+        let greedy = Options { allow_dig: false, allow_place: false, greed: 2u32 }
+        let best = expect_found(move solve(start, goal, exact))
+        let quick = expect_found(move solve(start, goal, greedy))
+        assert valid_path(start, goal, quick.steps, greedy)
+        assert quick.expanded < best.expanded
+        assert quick.cost >= best.cost
+        assert quick.cost <= best.cost * 2u64
+    }
+}
+
+test "nothing drops off a ledge under a beam at head height" {
+    // The body leaves the ledge upright: its head passes through the cell above
+    // the column it falls into.
+    for beam in [3i32, 4i32] {
+        let b = box_of(6i32, 6i32, 1i32)
+        let cells = cells_new(b, AIR)
+        fill_box(mut cells, b, 0i32, 0i32, 0i32, 5i32, 0i32, 0i32, BEDROCK)
+        fill_box(mut cells, b, 0i32, 1i32, 0i32, 2i32, 1i32, 0i32, BEDROCK)
+        fill_box(mut cells, b, 3i32, beam, 0i32, 5i32, beam, 0i32, BEDROCK)
+        provide { World.Memory(b, move cells) } {
+            let opt = Options { allow_dig: false, allow_place: false }
+            let found = solve(Pos.new(1i32, 2i32, 0i32), Pos.new(4i32, 1i32, 0i32), opt) is .Found { .. }
+            assert found == (beam == 4i32)
+        }
+    }
+}
+
+test "nothing is climbed or jumped from under a low ceiling" {
+    // A corridor two blocks high leads to a one-block ledge. The body rises
+    // before it moves over, so the ceiling above the cell in front of the ledge
+    // stops it; one block further up there is room.
+    let b = box_of(8i32, 6i32, 1i32)
+    check_corridor(b, 3i32, false)
+    check_corridor(b, 4i32, true)
+}
+
+fn check_corridor(b: Box, ceiling: i32, passable: bool) {
+    let cells = cells_new(b, AIR)
+    fill_box(mut cells, b, 0i32, 0i32, 0i32, 7i32, 0i32, 0i32, BEDROCK)
+    fill_box(mut cells, b, 4i32, 1i32, 0i32, 7i32, 1i32, 0i32, BEDROCK)
+    fill_box(mut cells, b, 0i32, ceiling, 0i32, 3i32, ceiling, 0i32, BEDROCK)
+    provide { World.Memory(b, move cells) } {
+        let opt = Options { allow_dig: false, allow_place: false }
+        let found = solve(Pos.new(1i32, 1i32, 0i32), Pos.new(6i32, 2i32, 0i32), opt) is .Found { .. }
+        assert found == passable
+    }
+}
+
+/// The same moves without the shortcut for plain ground: digging is allowed, but
+/// in a world of bedrock there is nothing to dig.
+fn cost_of(outcome: Outcome) -> Option<u64> {
+    if outcome is .Found { cost, .. } { Option.Some(cost) } else { Option.None }
+}
+
+test "the shortcut for plain ground changes no route's cost" {
+    let b = box_of(16i32, 9i32, 16i32)
+    let reached = 0u64
+    for seed in 1i32..41i32 {
+        let cells = cells_new(b, AIR)
+        fill_box(mut cells, b, 0i32, 0i32, 0i32, 15i32, 2i32, 15i32, BEDROCK)
+        // Bumps, holes, ceilings and puddles.
+        let roll = seed
+        for i in 0i32..90i32 {
+            roll = (roll * 1103i32 + 12345i32) & 65535i32
+            let x = roll & 15i32
+            let z = (roll >> 4i32) & 15i32
+            let what = (roll >> 8i32) & 7i32
+            if (x != 0i32 || z != 0i32) && (x != 15i32 || z != 15i32) {
+                if what < 3i32 {
+                    fill_box(mut cells, b, x, 3i32, z, x, 3i32 + what / 2i32, z, BEDROCK)
+                } else if what < 5i32 {
+                    fill_box(mut cells, b, x, 1i32, z, x, 2i32, z, AIR)
+                } else if what == 5i32 {
+                    fill_box(mut cells, b, x, 5i32, z, x, 5i32, z, BEDROCK)
+                } else {
+                    fill_box(mut cells, b, x, 2i32, z, x, 2i32, z, WATER)
+                }
+            }
+        }
+        provide { World.Memory(b, move cells) } {
+            let start = Pos.new(0i32, 3i32, 0i32)
+            let goal = Pos.new(15i32, 3i32, 15i32)
+            let short = cost_of(solve(start, goal, Options { allow_dig: false, allow_place: false, allow_swim: false }))
+            let long = cost_of(solve(start, goal, Options { allow_dig: true, allow_place: false, allow_swim: false }))
+            assert short == long
+            if short.is_some() { reached = reached + 1u64 }
+        }
+    }
+    assert reached > 10u64
+}

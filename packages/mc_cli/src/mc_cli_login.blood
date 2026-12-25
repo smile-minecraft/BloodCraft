@@ -1,0 +1,226 @@
+namespace mc_cli
+
+// `bloodcraft login`: a Microsoft account login by device code, from the terminal.
+//
+// This proves that an account works and shows who it is. It does not keep
+// anything: both tokens of the finished login are cleared before the command
+// returns, nothing is written to disk, and no other command can use the result
+// yet. Storing a token safely is a design of its own.
+//
+// Everything printed here is public by nature (the code to type, the address to
+// type it at, the player's name and id) or fixed text. An `mc_proto.AuthError`
+// cannot carry a credential, which is what makes printing one safe.
+
+/// What `status` says when this machine has no library to log in with.
+pub const STATUS_UNAVAILABLE: str = "unavailable"
+
+/// The bounds of `--timeout-s`.
+const MIN_LOGIN_TIMEOUT_S: u64 = 1u64
+const MAX_LOGIN_TIMEOUT_S: u64 = 300u64
+
+/// Flags of `bloodcraft login`.
+@derive(cli.Command)
+pub struct LoginArgs {
+    pub client_id: std.Option<str>,
+    pub ca_file: std.Option<str>,
+    pub timeout_s: std.Option<u64>,
+    pub json: bool,
+}
+
+/// A checked command line.
+pub struct LoginPlan {
+    pub client_id: str,
+    pub tls: mc_proto.TlsOptions,
+    pub json: bool,
+}
+
+/// The first line of `bloodcraft login --json`, printed before the wait begins.
+@derive(std.Json)
+pub struct LoginPrompt {
+    pub event: str,
+    pub command: str,
+    pub verification_uri: str,
+    pub user_code: str,
+    pub expires_in_s: u64,
+    pub interval_s: u64,
+}
+
+/// The last line of `bloodcraft login --json`, and the only one when no code was issued.
+/// `token_saved` is always false: it is there so that a script does not have to
+/// know that.
+@derive(std.Json)
+pub struct LoginReport {
+    pub event: str,
+    pub ok: bool,
+    pub command: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub message: str,
+    pub name: str,
+    pub uuid: str,
+    pub token_saved: bool,
+}
+
+/// Checks a `login` command line. A refusal is an `Outcome` ready to be printed.
+pub fn plan_login(args: std.Vec<str>) -> Result<LoginPlan, Outcome> {
+    let json = wants_flag(args, "--json")
+    let parsed: LoginArgs = try {
+        cli.parse(args)?
+    } catch {
+        cli.Usage { message } => return Result.Err { error: refuse("login", message, json) }
+    }
+    let client_id = parsed.client_id.unwrap_or(mc_proto.DEFAULT_CLIENT_ID.clone())
+    if !is_printable_word(client_id) {
+        return Result.Err { error: refuse("login", "login: --client-id must be an application id", json) }
+    }
+    let ca_file = match parsed.ca_file {
+        Option.Some(path) => {
+            if path == "" {
+                // Empty would mean the platform's roots, which is not what somebody
+                // who passed the flag asked for.
+                return Result.Err { error: refuse("login", "login: --ca-file must not be empty", json) }
+            }
+            path
+        },
+        Option.None => "",
+    }
+    let timeout_s = parsed.timeout_s.unwrap_or(mc_proto.DEFAULT_REQUEST_LIMIT_MS / 1000u64)
+    if timeout_s < MIN_LOGIN_TIMEOUT_S || timeout_s > MAX_LOGIN_TIMEOUT_S {
+        return Result.Err { error: refuse("login", "login: --timeout-s must be between ${MIN_LOGIN_TIMEOUT_S} and ${MAX_LOGIN_TIMEOUT_S}", json) }
+    }
+    Result.Ok {
+        value: LoginPlan {
+            client_id: client_id,
+            tls: mc_proto.TlsOptions { ca_file: ca_file, request_limit_ms: timeout_s * 1000u64 },
+            json: json,
+        },
+    }
+}
+
+/// `bloodcraft login [--client-id ID] [--ca-file PATH] [--timeout-s N] [--json]`
+///
+/// Prints the code as soon as there is one, which is why this command writes to
+/// standard output itself, and hands the final line back like every other command.
+pub fn run_login(plan: LoginPlan) -> Outcome
+    needs { mc_proto.Http, mc_proto.Crypto, mc_proto.TlsLink, mc_proto.KeyWiper, std.sys.Clock, std.sys.Stdio } {
+    let json = plan.json
+    match mc_proto.begin_device_login(plan.client_id, false) {
+        Result.Err { error } => login_refused(error, json),
+        Result.Ok { value: pending } => {
+            if !show_prompt(pending.code, json) {
+                // Nobody can approve a code that was never shown.
+                let message = match mc_proto.abandon_device_login(move pending) {
+                    Result.Ok { .. } => "the code could not be shown",
+                    Result.Err { error } => mc_proto.describe(error),
+                }
+                return login_answer(EXIT_FAILED, STATUS_FAILED, message, "", "", json)
+            }
+            match mc_proto.finish_device_login(move pending) {
+                Result.Err { error } => login_refused(error, json),
+                Result.Ok { value: session } => {
+                    let name = printable(session.profile.name)
+                    let uuid = dashed_uuid(printable(session.profile.id))
+                    match mc_proto.wipe_session(move session) {
+                        Result.Ok { .. } => login_answer(EXIT_OK, STATUS_OK, "", name, uuid, json),
+                        Result.Err { error } => login_refused(error, json),
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Shows the user what to do. False when it could not be shown.
+fn show_prompt(code: mc_proto.DeviceCode, json: bool) -> bool needs { std.sys.Stdio } {
+    // A code or an address with other characters in it could move the cursor and
+    // rewrite what the user reads, and altering it would send them to the wrong
+    // place, so such a prompt is not shown at all.
+    if !is_printable_word(code.user_code) || !is_printable_word(code.verification_uri) || !code.verification_uri.starts_with("https://") {
+        return false
+    }
+    let line = if json {
+        std.json.encode(LoginPrompt {
+            event: "device_code",
+            command: "login",
+            verification_uri: code.verification_uri.clone(),
+            user_code: code.user_code.clone(),
+            expires_in_s: code.expires_in_s,
+            interval_s: code.interval_s,
+        })
+    } else {
+        "login: open ${code.verification_uri} and enter the code ${code.user_code} (valid for ${code.expires_in_s} seconds)"
+    }
+    try {
+        std.sys.Stdio.write_out("${line}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// A login that did not work. A machine without the libraries is told apart from a
+/// login that failed, because no retry will help it.
+fn login_refused(error: mc_proto.AuthError, json: bool) -> Outcome needs { mc_proto.TlsLink } {
+    let message = mc_proto.describe(error)
+    if error == mc_proto.AuthError.TlsUnavailable {
+        return login_answer(EXIT_NOT_IMPLEMENTED, STATUS_UNAVAILABLE, "${message}: ${mc_proto.tls_refusal()}", "", "", json)
+    }
+    if error == mc_proto.AuthError.CryptoUnavailable {
+        return login_answer(EXIT_NOT_IMPLEMENTED, STATUS_UNAVAILABLE, message, "", "", json)
+    }
+    login_answer(EXIT_FAILED, STATUS_FAILED, message, "", "", json)
+}
+
+fn login_answer(code: u8, status: str, message: str, name: str, uuid: str, json: bool) -> Outcome {
+    let ok = code == EXIT_OK
+    if json {
+        let report = LoginReport {
+            event: "result",
+            ok: ok,
+            command: "login",
+            status: status.clone(),
+            exit_code: code,
+            message: message.clone(),
+            name: name.clone(),
+            uuid: uuid.clone(),
+            token_saved: false,
+        }
+        let text = std.json.encode(report)
+        return Outcome { code: code, text: "${text}\n" }
+    }
+    if ok {
+        return Outcome { code: code, text: "login: ok name=${name} uuid=${uuid} (the login is not saved)\n" }
+    }
+    Outcome { code: code, text: "login: ${status} reason=${message}\n" }
+}
+
+/// Whether `text` is one or more visible ASCII characters and nothing else.
+fn is_printable_word(text: str) -> bool {
+    text.len() > 0u64 && printable(text) == text
+}
+
+/// `text` with every byte that is not visible ASCII replaced, for a value that is
+/// only shown and never typed back.
+fn printable(text: str) -> str {
+    let out = ""
+    let at = 0u64
+    while at < text.len() {
+        let byte = text.byte(at)
+        if byte >= 0x21u8 && byte <= 0x7eu8 {
+            out.push(text[at..at + 1u64])
+        } else {
+            out.push("?")
+        }
+        at = at + 1u64
+    }
+    out
+}
+
+/// The profile endpoint leaves the dashes of a UUID out. Anything that is not 32
+/// characters long is shown as it is.
+fn dashed_uuid(id: str) -> str {
+    if id.len() != 32u64 {
+        return id.clone()
+    }
+    "${id[0u64..8u64]}-${id[8u64..12u64]}-${id[12u64..16u64]}-${id[16u64..20u64]}-${id[20u64..32u64]}"
+}

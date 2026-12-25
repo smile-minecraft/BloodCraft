@@ -68,11 +68,11 @@ def cleanup(path: pathlib.Path) -> None:
 def make_env(scratch: pathlib.Path, *, accept_eula: bool = True, data_name: str = "data", **extra: str) -> dict[str, str]:
     """Environment pointing every path at scratch (which is outside fake_repo)."""
     env = {
-        "MCBOT_TEST_DATA_DIR": str(scratch / data_name),
-        "MCBOT_TEST_PORT": "25571",
+        "BLOODCRAFT_TEST_DATA_DIR": str(scratch / data_name),
+        "BLOODCRAFT_TEST_PORT": "25571",
     }
     if accept_eula:
-        env["MCBOT_ACCEPT_EULA"] = "1"
+        env["BLOODCRAFT_ACCEPT_EULA"] = "1"
     env.update(extra)
     return env
 

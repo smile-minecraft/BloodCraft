@@ -6,8 +6,9 @@ namespace mc_cli
 // snapshot is what a step changed on that server: where the bot stands, the
 // blocks it reports, its inventory and the particles it emitted. Nothing here
 // talks to a real server: the session behind the observations is the
-// ServerSession service, and until a protocol backend exists the production
-// layer answers "not implemented" instead of inventing a snapshot.
+// ServerSession service, and in production its Live layer runs the scenario
+// through the scripted session engine in mc_core over an offline-mode
+// connection.
 
 /// One block as a server reports it after a step; block id 0 is air.
 @derive(Copy)
@@ -15,15 +16,15 @@ pub struct BlockSample {
     pub x: i32,
     pub y: i32,
     pub z: i32,
-    pub block: u16,
+    pub block: u32,
 }
 
 /// One inventory slot; item 0 with count 0 is an empty slot.
 @derive(Copy)
 pub struct ItemStack {
     pub slot: u8,
-    pub item: u16,
-    pub count: u16,
+    pub item: u32,
+    pub count: u32,
 }
 
 /// The summary of one particle kind a server emitted after a step: how many
@@ -48,11 +49,15 @@ pub struct Snapshot {
     pub blocks: std.Vec<BlockSample>,
     pub inventory: std.Vec<ItemStack>,
     pub particles: std.Vec<ParticleSummary>,
+    /// Whether the step answered as asked, and why it did not.
+    pub ok: bool,
+    pub reason: str,
+    /// How many named block samples the snapshot cap dropped.
+    pub blocks_dropped: u64,
 }
 
 /// The status words a recording carries.
 pub const RECORD_OK: str = "ok"
-pub const RECORD_NOT_IMPLEMENTED: str = "not_implemented"
 pub const RECORD_FAILED: str = "failed"
 
 /// What one server answered for a whole scenario: the snapshots in step order,
@@ -64,19 +69,10 @@ pub struct Recording {
 }
 
 /// The connection to one server, abstracted so the comparison core can be
-/// driven by an in-memory backend now and a protocol session later. The
-/// production layer (ServerSession.Missing) reports that no protocol session
-/// exists yet; it never answers a fabricated snapshot.
-pub service ServerSession {
-    fn record(host: str, steps: [ScenarioStep]) -> Recording
-}
-
-/// The production layer while no protocol session backend is implemented.
-pub layer ServerSession.Missing: ServerSession {
-    fn record(host: str, steps: [ScenarioStep]) -> Recording {
-        let snapshots: std.Vec<Snapshot> = []
-        Recording { status: RECORD_NOT_IMPLEMENTED, message: DIFF_TEST_MISSING, snapshots: snapshots }
-    }
+/// driven by an in-memory backend in tests and by the scripted session engine
+/// in production.
+pub shareable service ServerSession {
+    fn record(host: str, port: u16, user: str, steps: [ScenarioStep]) -> Recording
 }
 
 /// Difference kinds a report can carry.
@@ -85,6 +81,7 @@ pub const DIFF_BLOCK: str = "block"
 pub const DIFF_INVENTORY: str = "inventory"
 pub const DIFF_PARTICLE: str = "particle"
 pub const DIFF_SNAPSHOT: str = "snapshot"
+pub const DIFF_OUTCOME: str = "outcome"
 
 /// How far apart a coordinate or angle may be before it counts as different.
 pub const POSITION_TOLERANCE: f64 = 0.0001f64
@@ -113,6 +110,10 @@ pub struct Comparison {
     pub inventory_differences: u64,
     pub particle_differences: u64,
     pub snapshot_differences: u64,
+    pub outcome_differences: u64,
+    /// Named block samples each server's snapshots had to drop.
+    pub blocks_dropped_a: u64,
+    pub blocks_dropped_b: u64,
 }
 
 /// A snapshot that observed nothing; the starting point for a step a server
@@ -130,6 +131,9 @@ pub fn empty_snapshot() -> Snapshot {
         blocks: blocks,
         inventory: inventory,
         particles: particles,
+        ok: false,
+        reason: "",
+        blocks_dropped: 0u64,
     }
 }
 
@@ -143,6 +147,9 @@ pub fn empty_comparison() -> Comparison {
         inventory_differences: 0u64,
         particle_differences: 0u64,
         snapshot_differences: 0u64,
+        outcome_differences: 0u64,
+        blocks_dropped_a: 0u64,
+        blocks_dropped_b: 0u64,
     }
 }
 
@@ -182,8 +189,19 @@ pub fn compare_recordings(
         inventory_differences: count_kind(differences, DIFF_INVENTORY),
         particle_differences: count_kind(differences, DIFF_PARTICLE),
         snapshot_differences: count_kind(differences, DIFF_SNAPSHOT),
+        outcome_differences: count_kind(differences, DIFF_OUTCOME),
+        blocks_dropped_a: dropped_total(a),
+        blocks_dropped_b: dropped_total(b),
         differences: differences,
     }
+}
+
+priv fn dropped_total(snapshots: std.Vec<Snapshot>) -> u64 {
+    let total = 0u64
+    for shot in snapshots {
+        total = total + shot.blocks_dropped
+    }
+    total
 }
 
 priv fn count_kind(differences: std.Vec<Difference>, kind: str) -> u64 {
@@ -207,6 +225,51 @@ priv fn compare_step(
     compare_blocks(mut out, step, action, a, b)
     compare_inventory(mut out, step, action, a, b)
     compare_particles(mut out, step, action, a, b)
+    compare_outcome(mut out, step, action, a, b)
+    compare_dropped(mut out, step, action, a, b)
+}
+
+priv fn bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+/// Compares whether both servers answered the step the same way, and why not
+/// when they did not.
+priv fn compare_outcome(
+    mut out: std.Vec<Difference>,
+    step: u64,
+    action: str,
+    a: Snapshot,
+    b: Snapshot,
+) {
+    if a.ok != b.ok {
+        push_difference(
+            mut out, step, action, DIFF_OUTCOME, "step", "ok",
+            bool_text(a.ok), bool_text(b.ok),
+        )
+    }
+    if a.reason != b.reason {
+        push_difference(
+            mut out, step, action, DIFF_OUTCOME, "step", "reason",
+            a.reason.clone(), b.reason.clone(),
+        )
+    }
+}
+
+/// Reports a snapshot cap that dropped samples on one server and not the other.
+priv fn compare_dropped(
+    mut out: std.Vec<Difference>,
+    step: u64,
+    action: str,
+    a: Snapshot,
+    b: Snapshot,
+) {
+    if a.blocks_dropped != b.blocks_dropped {
+        push_difference(
+            mut out, step, action, DIFF_SNAPSHOT, "step", "blocks_dropped",
+            "${a.blocks_dropped}", "${b.blocks_dropped}",
+        )
+    }
 }
 
 priv fn distance_between(a: f64, b: f64) -> f64 {
@@ -268,8 +331,8 @@ priv fn compare_positions(
     compare_axis(mut out, step, action, "pitch", a.pitch, b.pitch)
 }
 
-priv fn find_block(blocks: std.Vec<BlockSample>, x: i32, y: i32, z: i32) -> Option<u16> {
-    let found: Option<u16> = Option.None
+priv fn find_block(blocks: std.Vec<BlockSample>, x: i32, y: i32, z: i32) -> Option<u32> {
+    let found: Option<u32> = Option.None
     for sample in blocks {
         if sample.x == x && sample.y == y && sample.z == z {
             found = Option.Some(sample.block)
@@ -289,7 +352,7 @@ priv fn compare_blocks(
     b: Snapshot,
 ) {
     for sample in a.blocks {
-        let other = find_block(b.blocks, sample.x, sample.y, sample.z) ?? 0u16
+        let other = find_block(b.blocks, sample.x, sample.y, sample.z) ?? 0u32
         if other != sample.block {
             let subject = "${sample.x},${sample.y},${sample.z}"
             push_difference(
@@ -301,7 +364,7 @@ priv fn compare_blocks(
     for sample in b.blocks {
         let known = find_block(a.blocks, sample.x, sample.y, sample.z)
         if known is .None {
-            if sample.block != 0u16 {
+            if sample.block != 0u32 {
                 let subject = "${sample.x},${sample.y},${sample.z}"
                 push_difference(
                     mut out, step, action, DIFF_BLOCK, subject, "block",
@@ -333,7 +396,7 @@ priv fn compare_inventory(
 ) {
     for stack in a.inventory {
         let other = find_stack(b.inventory, stack.slot) ?? ItemStack {
-            slot: stack.slot, item: 0u16, count: 0u16,
+            slot: stack.slot, item: 0u32, count: 0u32,
         }
         if other.item != stack.item || other.count != stack.count {
             push_difference(
@@ -345,7 +408,7 @@ priv fn compare_inventory(
     for stack in b.inventory {
         let known = find_stack(a.inventory, stack.slot)
         if known is .None {
-            if stack.item != 0u16 || stack.count != 0u16 {
+            if stack.item != 0u32 || stack.count != 0u32 {
                 push_difference(
                     mut out, step, action, DIFF_INVENTORY, "slot ${stack.slot}", "stack",
                     "0x0", "${stack.item}x${stack.count}",
@@ -418,6 +481,119 @@ priv fn compare_particles(
                     "0", "${particle.count}",
                 )
             }
+        }
+    }
+}
+
+/// Converts what a scripted session recorded into the recording a diff-test
+/// report compares.
+pub fn recording_from_script(record: mc_core.ScriptRecord) -> Recording {
+    let snapshots: std.Vec<Snapshot> = []
+    for shot in record.snapshots {
+        snapshots.push(snapshot_from_script(shot))
+    }
+    Recording {
+        status: if record.ok { RECORD_OK } else { RECORD_FAILED },
+        message: record.message.clone(),
+        snapshots: snapshots,
+    }
+}
+
+priv fn snapshot_from_script(shot: mc_core.ScriptSnapshot) -> Snapshot {
+    let blocks: std.Vec<BlockSample> = []
+    for sample in shot.blocks {
+        blocks.push(BlockSample { x: sample.x, y: sample.y, z: sample.z, block: sample.block })
+    }
+    let inventory: std.Vec<ItemStack> = []
+    for stack in shot.inventory {
+        inventory.push(ItemStack { slot: stack.slot, item: stack.item, count: stack.count })
+    }
+    let particles: std.Vec<ParticleSummary> = []
+    for burst in shot.particles {
+        particles.push(ParticleSummary {
+            kind: burst.kind,
+            count: burst.count,
+            x: burst.x,
+            y: burst.y,
+            z: burst.z,
+        })
+    }
+    Snapshot {
+        x: shot.x,
+        y: shot.y,
+        z: shot.z,
+        yaw: shot.yaw,
+        pitch: shot.pitch,
+        blocks: blocks,
+        inventory: inventory,
+        particles: particles,
+        ok: shot.ok,
+        reason: shot.reason.clone(),
+        blocks_dropped: shot.blocks_dropped,
+    }
+}
+
+/// The scripted engine's action for one scenario keyword, or None when the
+/// keyword is not one this CLI knows.
+priv fn script_action_of(name: str) -> Option<mc_core.ScriptAction> {
+    if name == "join" { return Option.Some(mc_core.ScriptAction.Join) }
+    if name == "move" { return Option.Some(mc_core.ScriptAction.Move) }
+    if name == "look" { return Option.Some(mc_core.ScriptAction.Look) }
+    if name == "break" { return Option.Some(mc_core.ScriptAction.Break) }
+    if name == "place" { return Option.Some(mc_core.ScriptAction.Place) }
+    if name == "wait" { return Option.Some(mc_core.ScriptAction.Wait) }
+    if name == "observe" { return Option.Some(mc_core.ScriptAction.Observe) }
+    Option.None
+}
+
+/// One scenario as the scripted session engine runs it. A keyword the
+/// scenario reader already rejected is skipped rather than invented.
+pub fn script_steps_of(steps: [ScenarioStep]) -> std.Vec<mc_core.ScriptStep> {
+    let mapped: std.Vec<mc_core.ScriptStep> = []
+    for step in steps {
+        match script_action_of(step.action) {
+            Option.Some(action) => mapped.push(mc_core.ScriptStep {
+                action: action,
+                user: step.user.clone(),
+                x: step.x,
+                y: step.y,
+                z: step.z,
+                yaw: step.yaw,
+                pitch: step.pitch,
+                block_x: step.block_x,
+                block_y: step.block_y,
+                block_z: step.block_z,
+                block: step.block,
+                ticks: step.ticks,
+            }),
+            Option.None => (),
+        }
+    }
+    mapped
+}
+
+/// The production layer: runs one scenario against host:port through the
+/// scripted session engine over an offline-mode connection.
+pub layer ServerSession.Live: ServerSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    fn record(host: str, port: u16, user: str, steps: [ScenarioStep]) -> Recording {
+        let script = script_steps_of(steps)
+        let login_user = if user != "" {
+            user.clone()
+        } else {
+            mc_core.script_login_user(script.view_of())
+        }
+        let answer: Result<mc_core.ScriptRecord, mc_core.ConnectFailure> = try {
+            Result.Ok { value: mc_core.connect_script_offline(host, port, login_user, script.view_of())? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        match answer {
+            Result.Ok { value: record } => recording_from_script(record),
+            Result.Err { error } => Recording {
+                status: RECORD_FAILED,
+                message: mc_core.ConnectFailure.label(error),
+                snapshots: [],
+            },
         }
     }
 }

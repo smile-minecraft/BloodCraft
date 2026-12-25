@@ -1,16 +1,15 @@
 # Local vanilla test server scripts
 
 `scripts/testserver/` is a Python 3 standard-library tool for running a real,
-vanilla Minecraft Java server on this machine for Phase 1 acceptance
-(real-server verification of `mcbot`). It is deliberately conservative:
+vanilla Minecraft Java server on this machine for live acceptance
+(real-server verification of `bloodcraft`). It is deliberately conservative:
 
 - the server binds **127.0.0.1 only** (`server-ip=127.0.0.1`) and runs in
   **offline mode** (`online-mode=false`, `enforce-secure-profile=false`);
 - the data directory and the server jar must live **outside** the checkout
-  (default `/Volumes/Smile-Data/agent-data/bloodcraft/testserver`, on the
-  external volume), so nothing large ever lands in the repo or on the system
-  disk;
-- `eula.txt` is written **only** when `MCBOT_ACCEPT_EULA=1` is set in the
+  (default `<tempdir>/bloodcraft-testserver`, via `tempfile.gettempdir()`), so
+  nothing large ever lands in the repo;
+- `eula.txt` is written **only** when `BLOODCRAFT_ACCEPT_EULA=1` is set in the
   environment; otherwise every start refuses and points at
   <https://aka.ms/MinecraftEULA>;
 - the downloaded jar is verified against Mojang's SHA-1 and against the
@@ -28,11 +27,11 @@ Run from the repository root:
 python3 scripts/testserver/mcserver.py fetch
 
 # 2. Start it in the background; waits for the vanilla "Done (...)! For help" line
-MCBOT_ACCEPT_EULA=1 python3 scripts/testserver/mcserver.py start
+BLOODCRAFT_ACCEPT_EULA=1 python3 scripts/testserver/mcserver.py start
 
 # 3. Inspect, talk to and stop it
 python3 scripts/testserver/mcserver.py status
-python3 scripts/testserver/mcserver.py command say hello from mcbot
+python3 scripts/testserver/mcserver.py command say hello from bloodcraft
 python3 scripts/testserver/mcserver.py logs --lines 40
 python3 scripts/testserver/mcserver.py stop
 ```
@@ -42,9 +41,9 @@ python3 scripts/testserver/mcserver.py stop
 | command | what it does |
 | --- | --- |
 | `fetch` | Reads Mojang's `version_manifest_v2.json`, resolves the version, checks it belongs to the 26.1 series (protocol 775), downloads `server.jar` to the data dir, verifies size + sha1, checks `protocol_version` from the jar's own `version.json` when present, and caches the sha1 in `<jar>.sha1`. A repeat fetch of an intact jar needs no network at all. |
-| `start` | Writes `eula.txt` (only with `MCBOT_ACCEPT_EULA=1`), merges `server.properties`, launches `java -Xmx<memory> -jar <jar> nogui` detached, records the pid **plus its process identity** in `run/server.pid`, and waits for the ready line in `logs/testserver.log`. Refuses to start while a recorded pid is alive, unless that pid provably belongs to another process (a recycled pid), in which case the stale pid file is replaced. |
+| `start` | Writes `eula.txt` (only with `BLOODCRAFT_ACCEPT_EULA=1`), merges `server.properties`, launches `java -Xmx<memory> -jar <jar> nogui` detached, records the pid **plus its process identity** in `run/server.pid`, and waits for the ready line in `logs/testserver.log`. Refuses to start while a recorded pid is alive, unless that pid provably belongs to another process (a recycled pid), in which case the stale pid file is replaced. |
 | `status` | Prints running/stopped with pid, port and data dir. Exit 0 when running, 3 when stopped. A pid file whose identity no longer matches is stale: it is removed and nothing is signalled. If the identity cannot be checked at all, exit 1 and a warning to check the process by hand. |
-| `command <words...>` | Sends one console command line to the running server through the stdin named pipe `run/console.in` (e.g. `command say hi`, `command list`, `command op mcbot`). Multi-line input and empty commands are refused. |
+| `command <words...>` | Sends one console command line to the running server through the stdin named pipe `run/console.in` (e.g. `command say hi`, `command list`, `command op bloodcraft`). Multi-line input and empty commands are refused. |
 | `logs [--lines N] [--path]` | Prints the tail of the captured server output, or the log path. |
 | `stop` | Verifies the recorded process identity, sends the console `stop` command, waits up to `--timeout` seconds (default 60) for a clean exit, then escalates to SIGTERM and finally SIGKILL, re-verifying the identity before each signal. Idempotent when the server is not running; stale pid files are cleaned up without signalling the current holder of the pid. |
 
@@ -65,7 +64,7 @@ writing, writes one line, and closes its handle. Both the server and the
 `run/server.pid` is a small JSON record written by `start`:
 
 ```json
-{"jar": "/Volumes/Smile-Data/agent-data/bloodcraft/testserver/server-26.1.2.jar",
+{"jar": "/tmp/bloodcraft-testserver/server-26.1.2.jar",
  "pid": 41234,
  "started": "macos:1798017914.160747"}
 ```
@@ -106,16 +105,16 @@ Environment variables (CLI flags of the same meaning win over them):
 
 | variable | CLI flag | default | meaning |
 | --- | --- | --- | --- |
-| `MCBOT_MC_VERSION` | `--version` | `26.1.2` | Minecraft version to download and run; must be in the 26.1 series |
-| `MCBOT_TEST_DATA_DIR` | `--data-dir` | `/Volumes/Smile-Data/agent-data/bloodcraft/testserver` | server data directory (must be outside the repo) |
-| `MCBOT_TEST_JAR` | `--jar` | `<data dir>/server-<version>.jar` | jar location (must be outside the repo) |
-| `MCBOT_TEST_PORT` | `--port` | `25565` | fixed port written to `server-port` (bound on 127.0.0.1) |
-| `MCBOT_TEST_MEMORY` | `--memory` | `2G` | JVM `-Xmx` value, e.g. `2G` or `1536M` |
-| `MCBOT_TEST_VIEW_DISTANCE` | `--view-distance` | `6` | `view-distance` and `simulation-distance` (2..32) |
-| `MCBOT_TEST_FLAT` | `--flat` / `--no-flat` | `1` | flat world (`level-type=minecraft:flat`, no structures) |
-| `MCBOT_TEST_JAVA` | – | `java` | java executable to launch |
-| `MCBOT_MANIFEST_URL` | – | `https://launchermeta.mojang.com/mc/game/version_manifest_v2.json` | manifest endpoint |
-| `MCBOT_ACCEPT_EULA` | – | unset | must be exactly `1` for `eula.txt` to be written and the server to start |
+| `BLOODCRAFT_MC_VERSION` | `--version` | `26.1.2` | Minecraft version to download and run; must be in the 26.1 series |
+| `BLOODCRAFT_TEST_DATA_DIR` | `--data-dir` | `<tempdir>/bloodcraft-testserver` | server data directory (must be outside the repo) |
+| `BLOODCRAFT_TEST_JAR` | `--jar` | `<data dir>/server-<version>.jar` | jar location (must be outside the repo) |
+| `BLOODCRAFT_TEST_PORT` | `--port` | `25565` | fixed port written to `server-port` (bound on 127.0.0.1) |
+| `BLOODCRAFT_TEST_MEMORY` | `--memory` | `2G` | JVM `-Xmx` value, e.g. `2G` or `1536M` |
+| `BLOODCRAFT_TEST_VIEW_DISTANCE` | `--view-distance` | `6` | `view-distance` and `simulation-distance` (2..32) |
+| `BLOODCRAFT_TEST_FLAT` | `--flat` / `--no-flat` | `1` | flat world (`level-type=minecraft:flat`, no structures) |
+| `BLOODCRAFT_TEST_JAVA` | – | `java` | java executable to launch |
+| `BLOODCRAFT_MANIFEST_URL` | – | `https://launchermeta.mojang.com/mc/game/version_manifest_v2.json` | manifest endpoint |
+| `BLOODCRAFT_ACCEPT_EULA` | – | unset | must be exactly `1` for `eula.txt` to be written and the server to start |
 
 `server.properties` is merged, not replaced: keys this tool owns are rewritten
 on every start (`online-mode`, `server-ip`, `server-port`,
@@ -132,7 +131,7 @@ player is connected, which is what a bot test harness needs.
 <data dir>/
   server-<version>.jar          downloaded vanilla server
   server-<version>.jar.sha1     sha1 recorded at fetch time, reused by start
-  eula.txt                      only written with MCBOT_ACCEPT_EULA=1
+  eula.txt                      only written with BLOODCRAFT_ACCEPT_EULA=1
   server.properties             merged on every start
   world/ ...                    created by the server itself
   logs/testserver.log           stdout+stderr of the current run

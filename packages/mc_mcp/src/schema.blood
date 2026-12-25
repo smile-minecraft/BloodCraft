@@ -297,7 +297,11 @@ priv fn check_field(tool: str, p: ParamSpec, given: std.json.Value) -> Result<st
         FieldType.Str { min, max } => {
             match given.as_str() {
                 .Some(s) => {
-                    let n = s.len()
+                    // JSON Schema counts characters, not bytes.
+                    let n = 0u64
+                    for _ in std.text.chars(s) {
+                        n = n + 1u64
+                    }
                     if n < min {
                         let field = p.name.clone()
                         return .Err(invalid_argument(tool, field, "must be at least ${min} characters long"))

@@ -1,0 +1,885 @@
+namespace mc_cli
+
+// Live action commands: mining, combat and particle capture against a real
+// server. They share the session layer the `connect` command already uses
+// (`mc_core.connect_dig_offline` and friends), so the tick loop, the framing
+// and the keep-alive handling are the same code path.
+
+/// The default `--duration-s` for a live dig: long enough for a bare-handed
+/// obsidian dig to end on its own, short enough to notice a stuck session.
+pub const DIG_DEFAULT_DURATION_S: u64 = 30u64
+/// The default `--duration-s` for an attack run.
+pub const ATTACK_DEFAULT_DURATION_S: u64 = 30u64
+/// The default `--duration-s` for a particle capture window.
+pub const PARTICLES_DEFAULT_DURATION_S: u64 = 5u64
+/// The largest `--swings` an attack run accepts.
+pub const ATTACK_MAX_SWINGS: u64 = 200u64
+
+/// Flags of `bloodcraft dig`.
+@derive(cli.Command)
+pub struct DigArgs {
+    pub host: str,
+    pub port: std.Option<u16>,
+    pub user: std.Option<str>,
+    /// The block to break, as `x,y,z`.
+    pub target: str,
+    /// The face index the action packets carry (0 down, 1 up, 2 north,
+    /// 3 south, 4 west, 5 east).
+    pub face: std.Option<u8>,
+    pub tool: std.Option<str>,
+    pub efficiency: std.Option<u8>,
+    /// Ticks after START to send STOP, instead of the client's own formula.
+    pub stop_after: std.Option<u32>,
+    /// Ticks after START to send ABORT: the button released mid-dig.
+    pub abort_after: std.Option<u32>,
+    pub duration_s: std.Option<u64>,
+    pub json: bool,
+}
+
+/// Structured answer of `bloodcraft dig --json`.
+@derive(std.Json)
+pub struct DigAnswer {
+    pub ok: bool,
+    pub command: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub message: str,
+    pub host: str,
+    pub port: u16,
+    pub user: str,
+    pub dimension: str,
+    pub loaded_chunks: u64,
+    pub frames_sent: u64,
+    pub frames_received: u64,
+    pub has_position: bool,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub target_x: i32,
+    pub target_y: i32,
+    pub target_z: i32,
+    pub face: i8,
+    pub block: str,
+    pub block_state: u32,
+    pub tool: str,
+    pub predicted_ticks: u64,
+    pub stop_after: i32,
+    pub starts: u64,
+    pub stop_tick: i32,
+    pub break_tick: i32,
+    pub broke: bool,
+    pub loaded: bool,
+    pub unmapped: bool,
+    pub refused: bool,
+    pub acks: u64,
+    pub last_ack: i32,
+    pub abort_after: i32,
+    pub aborted: bool,
+    /// The dig ended because the server changed the target out from under it,
+    /// rather than because the client reached its own stop tick.
+    pub target_changed: bool,
+    pub break_after_ms: u64,
+    pub elapsed_ms_at_break: u64,
+}
+
+/// `bloodcraft dig --host H --target x,y,z [--port P] [--user U] [--face N]
+/// [--tool NAME] [--efficiency N] [--stop-after N] [--abort-after N]
+/// [--duration-s N] [--json]`
+///
+/// The session waits for the target chunk, starts the dig, sends STOP on the
+/// tick the mining formula names (or on `--stop-after`), and reports the tick
+/// the server's own block change arrived relative to the start.
+pub fn run_dig(args: std.Vec<str>) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let json = wants_flag(args, "--json")
+    let outcome = try {
+        let parsed: DigArgs = cli.parse(args)?
+        dig_outcome(move parsed, json)
+    } catch {
+        cli.Usage { message } => { refuse("dig", message, json) }
+    }
+    outcome
+}
+
+/// One refusal shape shared by the three live commands: JSON when asked for,
+/// one line otherwise.
+fn live_refuse(command: str, message: str, json: bool) -> Outcome {
+    refuse(command, message, json)
+}
+
+/// Whether a dig measured what it was asked to. A run that never started, or
+/// never saw its break, failed. An intentional early stop reports "no break" as
+/// the measurement it is, and a requested abort succeeds when the block survived
+/// it. A target the server swapped for another block is a failure even though
+/// the session answered it with an abort: the measurement did not get to run.
+fn dig_succeeded(starts: u64, broke: bool, aborted: bool, target_changed: bool, stop_after: i32) -> bool {
+    if target_changed {
+        broke
+    } else if aborted {
+        starts > 0u64 && !broke
+    } else {
+        starts > 0u64 && (broke || stop_after >= 0i32)
+    }
+}
+
+/// What `bloodcraft dig` reports about one run: whether it answered the question,
+/// the status word, the exit code, and — when it did not — the one sentence that
+/// says why. Pure, so every branch including the retargeted dig is tested
+/// without a server.
+pub struct DigVerdict {
+    pub ok: bool,
+    pub status: str,
+    pub exit_code: u8,
+    pub message: str,
+}
+
+fn dig_verdict(starts: u64, broke: bool, aborted: bool, target_changed: bool, stop_after: i32, unmapped: bool, loaded: bool) -> DigVerdict {
+    let ok = dig_succeeded(starts, broke, aborted, target_changed, stop_after)
+    // The order is the diagnosis: a retargeted block explains the run better
+    // than anything that follows, because the session answered the change with
+    // an abort of its own.
+    let message = if ok {
+        ""
+    } else if target_changed {
+        "the server changed the target block mid-dig"
+    } else if unmapped {
+        "block is not in the mining table"
+    } else if !loaded {
+        "target chunk never arrived"
+    } else if starts == 0u64 {
+        "no dig started at the target"
+    } else {
+        "the server never changed the target block"
+    }
+    DigVerdict {
+        ok: ok,
+        status: if ok { STATUS_OK } else { STATUS_FAILED },
+        exit_code: if ok { EXIT_OK } else { EXIT_FAILED },
+        message: message,
+    }
+}
+
+fn dig_outcome(move parsed: DigArgs, json: bool) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if parsed.host == "" {
+        return live_refuse("dig", "dig: --host must not be empty", json)
+    }
+    let port = parsed.port.unwrap_or(DEFAULT_PORT)
+    if port == 0u16 {
+        return live_refuse("dig", "dig: --port must be between 1 and 65535", json)
+    }
+    let user = parsed.user.unwrap_or("bloodcraft")
+    if user == "" {
+        return live_refuse("dig", "dig: --user must not be empty", json)
+    }
+    let target = match parse_point(parsed.target) {
+        Option.Some(point) => point,
+        Option.None => return live_refuse("dig", "dig: --target must be x,y,z integers, got '${parsed.target}'", json),
+    }
+    let face = parsed.face.unwrap_or(1u8)
+    if std.u8.to_u32(face) > 5u32 {
+        return live_refuse("dig", "dig: --face must be 0..5", json)
+    }
+    let tool_name = parsed.tool.unwrap_or("hand")
+    let efficiency = parsed.efficiency.unwrap_or(0u8)
+    let tool = match mc_core.dig_tool(tool_name, efficiency) {
+        Option.Some(found) => found,
+        Option.None => return live_refuse("dig", "dig: unknown --tool '$tool_name' (hand, shears, or <wooden|golden|stone|iron|diamond|netherite>_<pickaxe|axe|shovel|hoe|sword>)", json),
+    }
+    let duration_s = parsed.duration_s.unwrap_or(DIG_DEFAULT_DURATION_S)
+    if duration_s > MAX_CONNECT_DURATION_S {
+        return live_refuse("dig", "dig: --duration-s must be at most ${MAX_CONNECT_DURATION_S} seconds", json)
+    }
+    let (tx, ty, tz) = target
+    // Tested while the coordinates are still i64: narrowing first would wrap a
+    // value like 2^32 onto the world origin and dig a block nobody named.
+    if !mc_core.wire_block_fits_wide(tx, ty, tz) {
+        return live_refuse("dig", "dig: --target is outside the block position range the wire can carry", json)
+    }
+    let request = mc_core.DigRequest {
+        x: tx.to_i32(),
+        y: ty.to_i32(),
+        z: tz.to_i32(),
+        face: std.u8.to_i8(face),
+        tool: tool,
+        stop_after: match parsed.stop_after {
+            Option.Some(n) => Option.Some(n),
+            Option.None => Option.None,
+        },
+        abort_after: match parsed.abort_after {
+            Option.Some(n) => Option.Some(n),
+            Option.None => Option.None,
+        },
+    }
+    let answer: Result<mc_core.DigOutcome, mc_core.ConnectFailure> = try {
+        Result.Ok { value: mc_core.connect_dig_offline(parsed.host.clone(), port, user.clone(), duration_s * 1000u64, request)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match answer {
+        Result.Ok { value: outcome } => {
+            let report = outcome.report
+            let verdict = dig_verdict(report.starts, report.broke, report.aborted, report.target_changed, report.stop_after, report.unmapped, report.loaded)
+            let ok = verdict.ok
+            let code = verdict.exit_code
+            let status = verdict.status.clone()
+            let message = verdict.message.clone()
+            let answer = DigAnswer {
+                ok: ok,
+                command: "dig",
+                status: status.clone(),
+                exit_code: code,
+                message: message.clone(),
+                host: parsed.host.clone(),
+                port: port,
+                user: user.clone(),
+                dimension: outcome.info.dimension.clone(),
+                loaded_chunks: outcome.info.loaded_chunks,
+                frames_sent: outcome.info.frames_sent,
+                frames_received: outcome.info.frames_received,
+                has_position: outcome.info.has_position,
+                x: outcome.info.x,
+                y: outcome.info.y,
+                z: outcome.info.z,
+                target_x: report.target_x,
+                target_y: report.target_y,
+                target_z: report.target_z,
+                face: report.face,
+                block: report.block.clone(),
+                block_state: report.block_state,
+                tool: tool_name.clone(),
+                predicted_ticks: report.predicted_ticks,
+                stop_after: report.stop_after,
+                starts: report.starts,
+                stop_tick: report.stop_tick,
+                break_tick: report.break_tick,
+                broke: report.broke,
+                loaded: report.loaded,
+                unmapped: report.unmapped,
+                refused: report.refused,
+                acks: report.acks,
+                last_ack: report.last_ack,
+                abort_after: match report.abort_after {
+                    Option.Some(n) => n.to_i32(),
+                    Option.None => -1i32,
+                },
+                aborted: report.aborted,
+                target_changed: report.target_changed,
+                break_after_ms: report.break_after_ms,
+                elapsed_ms_at_break: report.elapsed_ms_at_break,
+            }
+            if json {
+                let text = std.json.encode(answer)
+                Outcome { code: code, text: "${text}\n" }
+            } else {
+                let tail = if ok { "" } else { " message=$message" }
+                Outcome {
+                    code: code,
+                    text: "dig: $status block=${report.block} state=${report.block_state} tool=$tool_name predicted=${report.predicted_ticks} stop_after=${report.stop_after} stop_tick=${report.stop_tick} break_tick=${report.break_tick} break_ms=${report.break_after_ms} broke=${report.broke} target_changed=${report.target_changed} starts=${report.starts} acks=${report.acks} last_ack=${report.last_ack} frames=${outcome.info.frames_sent}/${outcome.info.frames_received}$tail\n",
+                }
+            }
+        }
+        Result.Err { error } => {
+            let reason = mc_core.ConnectFailure.label(error)
+            if json {
+                let answer = DigAnswer {
+                    ok: false,
+                    command: "dig",
+                    status: STATUS_FAILED,
+                    exit_code: EXIT_FAILED,
+                    message: reason.clone(),
+                    host: parsed.host.clone(),
+                    port: port,
+                    user: user.clone(),
+                    dimension: "",
+                    loaded_chunks: 0u64,
+                    frames_sent: 0u64,
+                    frames_received: 0u64,
+                    has_position: false,
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    target_x: tx.to_i32(),
+                    target_y: ty.to_i32(),
+                    target_z: tz.to_i32(),
+                    face: std.u8.to_i8(face),
+                    block: "",
+                    block_state: 0u32,
+                    tool: tool_name.clone(),
+                    predicted_ticks: 0u64,
+                    stop_after: -1i32,
+                    starts: 0u64,
+                    stop_tick: -1i32,
+                    break_tick: -1i32,
+                    broke: false,
+                    loaded: false,
+                    unmapped: false,
+                    refused: false,
+                    acks: 0u64,
+                    last_ack: -1i32,
+                    abort_after: -1i32,
+                    aborted: false,
+                    target_changed: false,
+                    break_after_ms: 0u64,
+                    elapsed_ms_at_break: 0u64,
+                }
+                let text = std.json.encode(answer)
+                return Outcome { code: EXIT_FAILED, text: "${text}\n" }
+            }
+            Outcome {
+                code: EXIT_FAILED,
+                text: "dig: failed host=${parsed.host} port=$port user=$user reason=$reason\n",
+            }
+        }
+    }
+}
+
+/// Flags of `bloodcraft attack`.
+@derive(cli.Command)
+pub struct AttackArgs {
+    pub host: str,
+    pub port: std.Option<u16>,
+    pub user: std.Option<str>,
+    /// The entity id to swing at. 0 adopts the nearest entity that appears
+    /// within `--near` instead, which is how a live run finds a mob the server
+    /// just spawned.
+    pub entity: std.Option<u32>,
+    /// The point to look around for a target, as `x,y,z`. Without it the search
+    /// runs from the world origin, so a live run passes the point it teleported
+    /// the bot to.
+    pub near: std.Option<str>,
+    pub weapon: std.Option<str>,
+    pub swings: std.Option<u64>,
+    /// Ticks between swings; 0 derives it from the weapon's attack speed.
+    pub interval: std.Option<u32>,
+    /// Ticks of use_item to hold after the last swing (32 is a full meal).
+    pub use_item: std.Option<u32>,
+    pub duration_s: std.Option<u64>,
+    pub json: bool,
+}
+
+/// Structured answer of `bloodcraft attack --json`.
+@derive(std.Json)
+pub struct AttackAnswer {
+    pub ok: bool,
+    pub command: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub message: str,
+    pub host: str,
+    pub port: u16,
+    pub user: str,
+    pub dimension: str,
+    pub loaded_chunks: u64,
+    pub frames_sent: u64,
+    pub frames_received: u64,
+    pub has_position: bool,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub entity: u32,
+    pub adopted: bool,
+    pub spawns_seen: u64,
+    pub attribute_packets: u64,
+    pub self_attribute_packets: u64,
+    pub self_entity: i32,
+    pub target_gone: bool,
+    pub weapon: str,
+    pub swings: u32,
+    pub interval_ticks: u32,
+    pub predicted_delay_ms: f64,
+    pub has_attack_speed: bool,
+    pub attack_speed_base: f64,
+    pub attack_speed_value: f64,
+    pub server_delay_ms: f64,
+    pub damage_events: u64,
+    pub damage_on_target: u64,
+    pub damage_latency_min: i32,
+    pub damage_latency_max: i32,
+    pub knockbacks: u64,
+    pub hurts: u64,
+    pub self_hurts: u64,
+    pub animations: u64,
+    pub use_item_ticks: u32,
+    pub released: bool,
+    pub last_swing_tick: i32,
+    pub last_damage_tick: i32,
+}
+
+/// `bloodcraft attack --host H [--entity ID] [--near x,y,z] [--port P] [--user U] [--weapon NAME]
+/// [--swings N] [--interval N] [--use-item N] [--duration-s N] [--json]`
+///
+/// Swings at one entity at the cadence the weapon's attack speed implies,
+/// reports the server's own attack speed (base and after modifiers) and the
+/// ticks from each swing to the damage event it caused.
+pub fn run_attack(args: std.Vec<str>) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let json = wants_flag(args, "--json")
+    let outcome = try {
+        let parsed: AttackArgs = cli.parse(args)?
+        attack_outcome(move parsed, json)
+    } catch {
+        cli.Usage { message } => { refuse("attack", message, json) }
+    }
+    outcome
+}
+
+fn attack_outcome(move parsed: AttackArgs, json: bool) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if parsed.host == "" {
+        return live_refuse("attack", "attack: --host must not be empty", json)
+    }
+    let port = parsed.port.unwrap_or(DEFAULT_PORT)
+    if port == 0u16 {
+        return live_refuse("attack", "attack: --port must be between 1 and 65535", json)
+    }
+    let user = parsed.user.unwrap_or("bloodcraft")
+    if user == "" {
+        return live_refuse("attack", "attack: --user must not be empty", json)
+    }
+    let entity = parsed.entity.unwrap_or(0u32)
+    let near_radius = 3.0f64
+    let near = match parsed.near {
+        Option.Some(raw) => match parse_point(raw) {
+            Option.Some(point) => {
+                let (nx, ny, nz) = point
+                (std.i64.to_f64(nx), std.i64.to_f64(ny), std.i64.to_f64(nz))
+            },
+            Option.None => return live_refuse("attack", "attack: --near must be x,y,z integers, got '$raw'", json),
+        },
+        // Without --near the search point is the world origin, not the bot's
+        // own position: the run then only adopts an entity that spawns there.
+        // Passing --near is how a caller says where to look.
+        Option.None => (0.0f64, 0.0f64, 0.0f64),
+    }
+    let weapon_name = parsed.weapon.unwrap_or("hand")
+    let weapon = match mc_core.attack_weapon(weapon_name) {
+        Option.Some(found) => found,
+        Option.None => return live_refuse("attack", "attack: unknown --weapon '$weapon_name' (hand, sword, trident, <material>_axe, pickaxe, shovel)", json),
+    }
+    let swings = parsed.swings.unwrap_or(8u64)
+    if swings == 0u64 || swings > ATTACK_MAX_SWINGS {
+        return live_refuse("attack", "attack: --swings must be between 1 and ${ATTACK_MAX_SWINGS}", json)
+    }
+    let interval = parsed.interval.unwrap_or(0u32)
+    let use_item = parsed.use_item.unwrap_or(0u32)
+    let duration_s = parsed.duration_s.unwrap_or(ATTACK_DEFAULT_DURATION_S)
+    if duration_s > MAX_CONNECT_DURATION_S {
+        return live_refuse("attack", "attack: --duration-s must be at most ${MAX_CONNECT_DURATION_S} seconds", json)
+    }
+    let request = mc_core.AttackRequest {
+        entity: entity,
+        near_x: near.0,
+        near_y: near.1,
+        near_z: near.2,
+        near_radius: near_radius,
+        weapon: weapon,
+        swings: std.u64.to_u32(swings),
+        interval_ticks: interval,
+        use_item_ticks: use_item,
+    }
+    let answer: Result<mc_core.AttackOutcome, mc_core.ConnectFailure> = try {
+        Result.Ok { value: mc_core.connect_attack_offline(parsed.host.clone(), port, user.clone(), duration_s * 1000u64, request)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match answer {
+        Result.Ok { value: outcome } => {
+            let report = outcome.report
+            // Every requested swing has to have been sent, unless the target
+            // died: a run that landed no damage is still a measurement, and the
+            // counts say so.
+            let ok = std.u32.to_u64(report.swings) == swings || report.target_gone
+            let code = if ok { EXIT_OK } else { EXIT_FAILED }
+            let status = if ok { STATUS_OK } else { STATUS_FAILED }
+            let message = if ok {
+                ""
+            } else if report.adopted == false && entity == 0u32 {
+                "no attackable entity spawned near the search point"
+            } else {
+                "the session ended before every swing was sent"
+            }
+            let answer = AttackAnswer {
+                ok: ok,
+                command: "attack",
+                status: status.clone(),
+                exit_code: code,
+                message: message.clone(),
+                host: parsed.host.clone(),
+                port: port,
+                user: user.clone(),
+                dimension: outcome.info.dimension.clone(),
+                loaded_chunks: outcome.info.loaded_chunks,
+                frames_sent: outcome.info.frames_sent,
+                frames_received: outcome.info.frames_received,
+                has_position: outcome.info.has_position,
+                x: outcome.info.x,
+                y: outcome.info.y,
+                z: outcome.info.z,
+                entity: report.entity,
+                adopted: report.adopted,
+                spawns_seen: report.spawns_seen,
+                attribute_packets: report.attribute_packets,
+                self_attribute_packets: report.self_attribute_packets,
+                self_entity: report.self_entity,
+                target_gone: report.target_gone,
+                weapon: weapon_name.clone(),
+                swings: report.swings,
+                interval_ticks: report.interval_ticks,
+                predicted_delay_ms: report.predicted_delay_ms,
+                has_attack_speed: report.has_attack_speed,
+                attack_speed_base: report.attack_speed_base,
+                attack_speed_value: report.attack_speed_value,
+                server_delay_ms: report.server_delay_ms,
+                damage_events: report.damage_events,
+                damage_on_target: report.damage_on_target,
+                damage_latency_min: report.damage_latency_min,
+                damage_latency_max: report.damage_latency_max,
+                knockbacks: report.knockbacks,
+                hurts: report.hurts,
+                self_hurts: report.self_hurts,
+                animations: report.animations,
+                use_item_ticks: report.use_item_ticks,
+                released: report.released,
+                last_swing_tick: report.last_swing_tick,
+                last_damage_tick: report.last_damage_tick,
+            }
+            if json {
+                let text = std.json.encode(answer)
+                Outcome { code: code, text: "${text}\n" }
+            } else {
+                let tail = if ok { "" } else { " message=$message" }
+                Outcome {
+                    code: code,
+                    text: "attack: $status entity=${report.entity} weapon=$weapon_name swings=${report.swings} interval=${report.interval_ticks} predicted_ms=${report.predicted_delay_ms} attack_speed=${report.attack_speed_base}/${report.attack_speed_value} server_ms=${report.server_delay_ms} damage=${report.damage_on_target}/${report.damage_events} latency=${report.damage_latency_min}..${report.damage_latency_max} knockbacks=${report.knockbacks} hurts=${report.hurts} animations=${report.animations} use_item=${report.use_item_ticks} released=${report.released}$tail\n",
+                }
+            }
+        }
+        Result.Err { error } => {
+            let reason = mc_core.ConnectFailure.label(error)
+            if json {
+                let answer = AttackAnswer {
+                    ok: false,
+                    command: "attack",
+                    status: STATUS_FAILED,
+                    exit_code: EXIT_FAILED,
+                    message: reason.clone(),
+                    host: parsed.host.clone(),
+                    port: port,
+                    user: user.clone(),
+                    dimension: "",
+                    loaded_chunks: 0u64,
+                    frames_sent: 0u64,
+                    frames_received: 0u64,
+                    has_position: false,
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    entity: parsed.entity.unwrap_or(0u32),
+                    adopted: false,
+                    spawns_seen: 0u64,
+                    attribute_packets: 0u64,
+                    self_attribute_packets: 0u64,
+                    self_entity: 0i32,
+                    target_gone: false,
+                    weapon: weapon_name.clone(),
+                    swings: 0u32,
+                    interval_ticks: 0u32,
+                    predicted_delay_ms: 0.0,
+                    has_attack_speed: false,
+                    attack_speed_base: 0.0,
+                    attack_speed_value: 0.0,
+                    server_delay_ms: 0.0,
+                    damage_events: 0u64,
+                    damage_on_target: 0u64,
+                    damage_latency_min: -1i32,
+                    damage_latency_max: -1i32,
+                    knockbacks: 0u64,
+                    hurts: 0u64,
+                    self_hurts: 0u64,
+                    animations: 0u64,
+                    use_item_ticks: use_item,
+                    released: false,
+                    last_swing_tick: -1i32,
+                    last_damage_tick: -1i32,
+                }
+                let text = std.json.encode(answer)
+                return Outcome { code: EXIT_FAILED, text: "${text}\n" }
+            }
+            Outcome {
+                code: EXIT_FAILED,
+                text: "attack: failed host=${parsed.host} port=$port user=$user reason=$reason\n",
+            }
+        }
+    }
+}
+
+/// Flags of `bloodcraft particles`.
+@derive(cli.Command)
+pub struct ParticlesArgs {
+    pub host: str,
+    pub port: std.Option<u16>,
+    pub user: std.Option<str>,
+    pub duration_s: std.Option<u64>,
+    pub json: bool,
+}
+
+/// Structured answer of `bloodcraft particles --json`. The `kinds` and `*_ids` maps
+/// are keyed by name so a reader does not have to know the internal ids.
+@derive(std.Json)
+pub struct ParticlesAnswer {
+    pub ok: bool,
+    pub command: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub message: str,
+    pub host: str,
+    pub port: u16,
+    pub user: str,
+    pub dimension: str,
+    pub loaded_chunks: u64,
+    pub frames_sent: u64,
+    pub frames_received: u64,
+    pub has_position: bool,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub level_particles: u64,
+    pub world_events: u64,
+    pub entity_status: u64,
+    pub animations: u64,
+    pub captured: u64,
+    pub overwritten: u64,
+    pub clusters: u64,
+    pub cluster_peak: u64,
+    pub cluster_passes_with_particles: u64,
+    pub cluster_passes: u64,
+    pub cluster_total_us: u64,
+    pub cluster_max_us: u64,
+    pub cluster_median_us: u64,
+    pub flame: u64,
+    pub smoke: u64,
+    pub crit: u64,
+    pub effect: u64,
+    pub water_splash: u64,
+    pub trail: u64,
+    pub redstone: u64,
+    pub campfire_smoke: u64,
+    pub soul_smoke: u64,
+    pub portal: u64,
+    pub dripping_water: u64,
+    pub dripping_lava: u64,
+    pub block_debris: u64,
+    pub heart: u64,
+    pub totem: u64,
+    pub enchanted_crit: u64,
+    pub unknown: u64,
+    pub ambient: u64,
+    pub ambient_flame: u64,
+    pub ambient_smoke: u64,
+    pub ambient_redstone: u64,
+    pub ambient_campfire_smoke: u64,
+    pub ambient_soul_smoke: u64,
+    pub ambient_portal: u64,
+    pub ambient_dripping_water: u64,
+    pub ambient_dripping_lava: u64,
+    pub world_event_ids: std.Vec<i32>,
+    pub animation_ids: std.Vec<u8>,
+    pub entity_event_ids: std.Vec<u8>,
+}
+
+fn kind_count(kinds: std.Vec<u64>, index: u64) -> u64 {
+    if index < kinds.len() {
+        kinds[index]
+    } else {
+        0u64
+    }
+}
+
+/// `bloodcraft particles --host H [--port P] [--user U] [--duration-s N] [--json]`
+///
+/// Records every particle packet the server sends for the window, expands it
+/// through the particle module into the ring buffer, and clusters once a
+/// second while measuring how long each clustering pass costs.
+pub fn run_particles(args: std.Vec<str>) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let json = wants_flag(args, "--json")
+    let outcome = try {
+        let parsed: ParticlesArgs = cli.parse(args)?
+        particles_outcome(move parsed, json)
+    } catch {
+        cli.Usage { message } => { refuse("particles", message, json) }
+    }
+    outcome
+}
+
+fn particles_outcome(move parsed: ParticlesArgs, json: bool) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if parsed.host == "" {
+        return live_refuse("particles", "particles: --host must not be empty", json)
+    }
+    let port = parsed.port.unwrap_or(DEFAULT_PORT)
+    if port == 0u16 {
+        return live_refuse("particles", "particles: --port must be between 1 and 65535", json)
+    }
+    let user = parsed.user.unwrap_or("bloodcraft")
+    if user == "" {
+        return live_refuse("particles", "particles: --user must not be empty", json)
+    }
+    let duration_s = parsed.duration_s.unwrap_or(PARTICLES_DEFAULT_DURATION_S)
+    if duration_s > MAX_CONNECT_DURATION_S {
+        return live_refuse("particles", "particles: --duration-s must be at most ${MAX_CONNECT_DURATION_S} seconds", json)
+    }
+    let answer: Result<mc_core.ParticleOutcome, mc_core.ConnectFailure> = try {
+        Result.Ok { value: mc_core.connect_particles_offline(parsed.host.clone(), port, user.clone(), duration_s * 1000u64)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match answer {
+        Result.Ok { value: outcome } => {
+            let report = outcome.report
+            let kinds = report.kinds
+            let ambient_kinds = report.ambient_kinds
+            let answer = ParticlesAnswer {
+                ok: true,
+                command: "particles",
+                status: STATUS_OK,
+                exit_code: EXIT_OK,
+                message: "",
+                host: parsed.host.clone(),
+                port: port,
+                user: user.clone(),
+                dimension: outcome.info.dimension.clone(),
+                loaded_chunks: outcome.info.loaded_chunks,
+                frames_sent: outcome.info.frames_sent,
+                frames_received: outcome.info.frames_received,
+                has_position: outcome.info.has_position,
+                x: outcome.info.x,
+                y: outcome.info.y,
+                z: outcome.info.z,
+                level_particles: report.level_particles,
+                world_events: report.world_events,
+                entity_status: report.entity_status,
+                animations: report.animations,
+                captured: report.captured,
+                overwritten: report.overwritten,
+                clusters: report.clusters,
+                cluster_peak: report.cluster_peak,
+                cluster_passes_with_particles: report.cluster_passes_with_particles,
+                cluster_passes: report.cluster_passes,
+                cluster_total_us: report.cluster_total_us,
+                cluster_max_us: report.cluster_max_us,
+                cluster_median_us: report.cluster_median_us,
+                flame: kind_count(kinds, 1u64),
+                smoke: kind_count(kinds, 2u64),
+                crit: kind_count(kinds, 3u64),
+                effect: kind_count(kinds, 4u64),
+                water_splash: kind_count(kinds, 5u64),
+                trail: kind_count(kinds, 6u64),
+                redstone: kind_count(kinds, 7u64),
+                campfire_smoke: kind_count(kinds, 8u64),
+                soul_smoke: kind_count(kinds, 9u64),
+                portal: kind_count(kinds, 10u64),
+                dripping_water: kind_count(kinds, 11u64),
+                dripping_lava: kind_count(kinds, 12u64),
+                block_debris: kind_count(kinds, 13u64),
+                heart: kind_count(kinds, 14u64),
+                totem: kind_count(kinds, 15u64),
+                enchanted_crit: kind_count(kinds, 16u64),
+                unknown: kind_count(kinds, 0u64),
+                ambient: report.ambient,
+                ambient_flame: kind_count(ambient_kinds, 1u64),
+                ambient_smoke: kind_count(ambient_kinds, 2u64),
+                ambient_redstone: kind_count(ambient_kinds, 7u64),
+                ambient_campfire_smoke: kind_count(ambient_kinds, 8u64),
+                ambient_soul_smoke: kind_count(ambient_kinds, 9u64),
+                ambient_portal: kind_count(ambient_kinds, 10u64),
+                ambient_dripping_water: kind_count(ambient_kinds, 11u64),
+                ambient_dripping_lava: kind_count(ambient_kinds, 12u64),
+                world_event_ids: report.world_event_ids,
+                animation_ids: report.animation_ids,
+                entity_event_ids: report.entity_event_ids,
+            }
+            if json {
+                let text = std.json.encode(answer)
+                Outcome { code: EXIT_OK, text: "${text}\n" }
+            } else {
+                Outcome {
+                    code: EXIT_OK,
+                    text: "particles: ok packets=${report.level_particles} world_events=${report.world_events} entity_status=${report.entity_status} animations=${report.animations} captured=${report.captured} overwritten=${report.overwritten} clusters=${report.clusters} peak=${report.cluster_peak} passes=${report.cluster_passes}/${report.cluster_passes_with_particles} cluster_us=${report.cluster_median_us}/${report.cluster_max_us} flame=${kind_count(kinds, 1u64)} smoke=${kind_count(kinds, 2u64)} crit=${kind_count(kinds, 3u64)} effect=${kind_count(kinds, 4u64)} block_debris=${kind_count(kinds, 13u64)} portal=${kind_count(kinds, 10u64)} heart=${kind_count(kinds, 14u64)} unknown=${kind_count(kinds, 0u64)} ambient=${report.ambient} ambient_flame=${kind_count(ambient_kinds, 1u64)} ambient_smoke=${kind_count(ambient_kinds, 2u64)} ambient_redstone=${kind_count(ambient_kinds, 7u64)} ambient_campfire_smoke=${kind_count(ambient_kinds, 8u64)} ambient_soul_smoke=${kind_count(ambient_kinds, 9u64)} ambient_portal=${kind_count(ambient_kinds, 10u64)} ambient_dripping_water=${kind_count(ambient_kinds, 11u64)} ambient_dripping_lava=${kind_count(ambient_kinds, 12u64)} frames=${outcome.info.frames_sent}/${outcome.info.frames_received}\n",
+                }
+            }
+        }
+        Result.Err { error } => {
+            let reason = mc_core.ConnectFailure.label(error)
+            if json {
+                let answer = ParticlesAnswer {
+                    ok: false,
+                    command: "particles",
+                    status: STATUS_FAILED,
+                    exit_code: EXIT_FAILED,
+                    message: reason.clone(),
+                    host: parsed.host.clone(),
+                    port: port,
+                    user: user.clone(),
+                    dimension: "",
+                    loaded_chunks: 0u64,
+                    frames_sent: 0u64,
+                    frames_received: 0u64,
+                    has_position: false,
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    level_particles: 0u64,
+                    world_events: 0u64,
+                    entity_status: 0u64,
+                    animations: 0u64,
+                    captured: 0u64,
+                    overwritten: 0u64,
+                    clusters: 0u64,
+                    cluster_peak: 0u64,
+                    cluster_passes_with_particles: 0u64,
+                    cluster_passes: 0u64,
+                    cluster_total_us: 0u64,
+                    cluster_max_us: 0u64,
+                    cluster_median_us: 0u64,
+                    flame: 0u64,
+                    smoke: 0u64,
+                    crit: 0u64,
+                    effect: 0u64,
+                    water_splash: 0u64,
+                    trail: 0u64,
+                    redstone: 0u64,
+                    campfire_smoke: 0u64,
+                    soul_smoke: 0u64,
+                    portal: 0u64,
+                    dripping_water: 0u64,
+                    dripping_lava: 0u64,
+                    block_debris: 0u64,
+                    heart: 0u64,
+                    totem: 0u64,
+                    enchanted_crit: 0u64,
+                    unknown: 0u64,
+                    ambient: 0u64,
+                    ambient_flame: 0u64,
+                    ambient_smoke: 0u64,
+                    ambient_redstone: 0u64,
+                    ambient_campfire_smoke: 0u64,
+                    ambient_soul_smoke: 0u64,
+                    ambient_portal: 0u64,
+                    ambient_dripping_water: 0u64,
+                    ambient_dripping_lava: 0u64,
+                    world_event_ids: Vec.new<i32>(),
+                    animation_ids: Vec.new<u8>(),
+                    entity_event_ids: Vec.new<u8>(),
+                }
+                let text = std.json.encode(answer)
+                return Outcome { code: EXIT_FAILED, text: "${text}\n" }
+            }
+            Outcome {
+                code: EXIT_FAILED,
+                text: "particles: failed host=${parsed.host} port=$port user=$user reason=$reason\n",
+            }
+        }
+    }
+}

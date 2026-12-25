@@ -3,9 +3,10 @@ namespace particles
 // Source B: the local ambient particle synthesizer. It asks the WorldBlocks
 // service for interesting blocks within its radius (default 16 blocks) and
 // emits deterministic ambient particles for torches, powered redstone dust,
-// campfires, nether portals and dripping blocks. The chunk-backed world
-// reader is a later wiring task; this file declares the service, ships an
-// in-memory layer, and owns the synthesizer toggle and rules.
+// campfires, nether portals and dripping blocks. Live particle sessions and
+// rig ticks reach it through session/ambient_blocks.blood, whose cached
+// reader maps vanilla block states onto the ids below; this file declares the
+// service, ships an in-memory layer, and owns the synthesizer toggle and rules.
 
 /// Default scan radius in blocks.
 pub const DEFAULT_AMBIENT_RADIUS: u32 = 16u32
@@ -15,8 +16,9 @@ pub const MAX_AMBIENT_RADIUS: u32 = 128u32
 pub const AMBIENT_SAMPLE_CAPACITY: u64 = 256u64
 
 /// Block kind ids the synthesizer recognises (internal, not registry ids).
-/// A later wiring task maps vanilla block states onto these ids; the snapshot
-/// has no block-state table, so the mapping itself is ours.
+/// session/ambient_blocks.blood maps vanilla block states onto these ids from
+/// the generated block tables and the blocks.json property order; states the
+/// table cannot identify stay unmapped.
 /// Canonical particle names/ids each rule stands for, read from
 /// packages/mc_proto/src/generated/particles.blood (PARTICLE_NAMES):
 /// - torch -> "flame" (id 32) + "smoke" (id 62)
@@ -50,6 +52,9 @@ pub const CAMPFIRE_PERIOD: u64 = 2u64
 pub const PORTAL_PERIOD: u64 = 2u64
 pub const WATER_DRIP_PERIOD: u64 = 6u64
 pub const LAVA_DRIP_PERIOD: u64 = 12u64
+
+/// Particle kind slots the synthesizer tallies, matching particles.blood.
+pub const AMBIENT_KIND_SLOTS: u64 = 17u64
 
 /// One block position with its kind and state flags.
 @derive(Copy)
@@ -121,6 +126,8 @@ pub struct AmbientSynthesizer {
     radius: u32
     samples: [BlockSample; 256]
     emitted: u64
+    /// Pushed particles per kind id, kept apart from server-sourced counts.
+    kinds: [u64; 17]
 }
 
 pub fn AmbientSynthesizer.new() -> AmbientSynthesizer {
@@ -132,6 +139,7 @@ pub fn AmbientSynthesizer.new() -> AmbientSynthesizer {
         radius: DEFAULT_AMBIENT_RADIUS,
         samples: [empty; 256],
         emitted: 0u64,
+        kinds: [0u64; 17],
     }
 }
 
@@ -169,6 +177,16 @@ pub fn AmbientSynthesizer.emitted(s: AmbientSynthesizer) -> u64 {
     s.emitted
 }
 
+/// Cumulative ambient particles pushed for one particle kind id.
+pub fn AmbientSynthesizer.kind_emitted(s: AmbientSynthesizer, kind: u16) -> u64 {
+    let slot = std.u16.to_u64(kind)
+    if slot < AMBIENT_KIND_SLOTS {
+        s.kinds[slot]
+    } else {
+        0u64
+    }
+}
+
 /// Runs one synthesis step at tick: when enabled, scans the world within the
 /// configured radius and pushes the ambient particles due this tick. Returns
 /// how many particles were pushed. Disabled, it does not even scan.
@@ -188,7 +206,24 @@ pub fn AmbientSynthesizer.synthesize(
     let i = 0u64
     while i < n && i < AMBIENT_SAMPLE_CAPACITY {
         let b = s.samples[i]
-        total = total + emit_block(mut buf, b, tick)
+        let before = ParticleBuffer.write_cursor(buf)
+        let pushed = emit_block(mut buf, b, tick)
+        // The slots emitted this step still hold those particles: one block
+        // pushes at most two and the ring is far larger than AMBIENT_SAMPLE_CAPACITY.
+        let j = 0u64
+        while j < pushed {
+            match particle_at_slot(buf, (before + j) & PARTICLE_MASK) {
+                Option.Some(p) => {
+                    let slot = std.u16.to_u64(p.kind)
+                    if slot < AMBIENT_KIND_SLOTS {
+                        s.kinds[slot] = s.kinds[slot] + 1u64
+                    }
+                }
+                Option.None => (),
+            }
+            j = j + 1u64
+        }
+        total = total + pushed
         i = i + 1u64
     }
     s.emitted = s.emitted + total

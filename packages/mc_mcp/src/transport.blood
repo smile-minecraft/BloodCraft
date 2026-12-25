@@ -138,19 +138,30 @@ priv fn append_reply(mut out: std.bytes.Bytes, reply: Reply) {
 /// serialized response bytes. Notifications and notification-only batches
 /// return `.None` because JSON-RPC gives them no response.
 pub fn handle_payload(payload: [u8], config: TransportConfig) -> Option<std.bytes.Bytes> needs { BotBackend } {
-    let parsed: Result<jsonrpc.Incoming, jsonrpc.Error> = try {
+    match decode_payload(payload, config) {
+        .Ok(incoming) => handle_incoming(incoming, config),
+        .Err(refusal) => .Some(refusal),
+    }
+}
+
+/// Decodes one payload, or answers the error response it deserves.
+priv fn decode_payload(payload: [u8], config: TransportConfig) -> Result<jsonrpc.Incoming, std.bytes.Bytes> {
+    try {
         .Ok(jsonrpc.parse_incoming_bytes_with(payload, config.limits)?)
     } catch {
-        err => .Err(err),
+        err => .Err(error_response(rpc_error_of_parse(err))),
     }
-    let incoming = match parsed {
-        .Ok(value) => value,
-        .Err(err) => {
-            return .Some(error_response(rpc_error_of_parse(err)))
-        }
-    }
+}
+
+/// Answers one decoded payload.
+priv fn handle_incoming(incoming: jsonrpc.Incoming, config: TransportConfig) -> Option<std.bytes.Bytes> needs { BotBackend } {
+    answer_items(incoming, { |item| reply_of_item(item, config.options) })
+}
+
+/// Builds the response to a payload from the reply to each of its items.
+priv fn answer_items(incoming: jsonrpc.Incoming, reply_to: |jsonrpc.IncomingItem| -> Option<Reply>) -> Option<std.bytes.Bytes> {
     match incoming {
-        jsonrpc.Incoming.Single { item } => match reply_of_item(item, config.options) {
+        jsonrpc.Incoming.Single { item } => match reply_to(item) {
             .None => .None,
             .Some(reply) => {
                 let out = std.bytes.Bytes.new()
@@ -162,7 +173,7 @@ pub fn handle_payload(payload: [u8], config: TransportConfig) -> Option<std.byte
             let body = std.bytes.Bytes.new()
             let count = 0u64
             for item in items {
-                match reply_of_item(item, config.options) {
+                match reply_to(item) {
                     .None => (),
                     .Some(reply) => {
                         if count > 0u64 {

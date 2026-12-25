@@ -95,15 +95,15 @@ jobs:
 
       - name: Build Docker images without pushing
         run: |
-          docker build --file docker/Dockerfile --tag mcbot:release-dry-run .
-          docker build --file docker/Dockerfile.render --tag mcbot-render:release-dry-run .
+          docker build --file docker/Dockerfile --tag bloodcraft:release-dry-run .
+          docker build --file docker/Dockerfile.render --tag bloodcraft-render:release-dry-run .
 
       - name: Save Docker images for the workflow artifact
         run: |
           mkdir -p docker-images
-          docker save mcbot:release-dry-run | gzip -n -9 > docker-images/mcbot-slim-docker-image.tar.gz
-          docker save mcbot-render:release-dry-run | gzip -n -9 > docker-images/mcbot-render-docker-image.tar.gz
-          docker image inspect --format '{{.RepoTags}} {{.Id}}' mcbot:release-dry-run mcbot-render:release-dry-run
+          docker save bloodcraft:release-dry-run | gzip -n -9 > docker-images/bloodcraft-slim-docker-image.tar.gz
+          docker save bloodcraft-render:release-dry-run | gzip -n -9 > docker-images/bloodcraft-render-docker-image.tar.gz
+          docker image inspect --format '{{.RepoTags}} {{.Id}}' bloodcraft:release-dry-run bloodcraft-render:release-dry-run
 
       - name: Upload Docker image archives
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

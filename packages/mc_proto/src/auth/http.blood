@@ -1,0 +1,149 @@
+namespace mc_proto
+
+/// Which verb a request used. The flows below are all POST/GET/PUT over HTTPS
+/// with a JSON body, so the transport only has to carry these three.
+@derive(Copy, Eq)
+pub enum Method {
+    Get
+    Post
+    Put
+}
+
+/// One request, as the transport sees it.
+///
+/// Both parts that can hold a credential are `Secret`s, so the request is linear:
+/// whoever builds one has to pass it to `exchange`, which clears it. The URL is a
+/// plain `str` and must never carry a credential.
+pub linear struct Request {
+    pub method: Method
+    pub url: str
+    /// The `Authorization` header, when the endpoint wants one.
+    pub authorization: Option<Secret>
+    /// The `Content-Type`, empty for a request with no body.
+    pub content_type: str
+    pub body: Secret
+}
+
+/// The longest response body this client accepts. The documented login responses
+/// are a few KiB; the bound is what lets the buffer be allocated once.
+pub const RESPONSE_LIMIT: u64 = JSON_BYTE_LIMIT
+
+/// The seam every login request goes through.
+///
+/// `Http.Tls` is the transport a login uses. The tests of the login itself wire a
+/// scripted one that answers from a table and never touches a socket.
+///
+/// `send` puts the answer's body into `body` and returns its HTTP status, or says
+/// why there is no answer. After an error whatever reached `body` is not looked at.
+///
+/// Ownership, which a transport has to respect because the type cannot check it:
+/// the transport *borrows* both arguments. `exchange` clears the request and the
+/// body buffer after `send` returns. Any copy a transport makes for itself (a
+/// framing buffer, a TLS record, a socket queue) is the transport's to clear, and
+/// `exchange` can neither see it nor vouch for it; a transport that could not clear
+/// one answers `WipeFailed`. A body goes in with `Secret.append`, which refuses to
+/// outgrow the buffer.
+pub service Http {
+    fn send(request: Request, mut body: Secret) -> Result<u16, AuthError>
+}
+
+/// An endpoint's answer. Linear because the body may hold a token: a step reads
+/// what it needs through `Secret.with_bytes` and then calls `Reply.wipe`.
+pub linear struct Reply {
+    pub status: u16
+    pub body: Secret
+}
+
+pub fn Reply.wipe(move reply: Reply, mut ledger: WipeLedger) -> () needs { KeyWiper } {
+    let Reply { body, .. } = reply
+    Secret.wipe(move body, mut ledger)
+}
+
+/// Sends one request and hands back the answer. Every endpoint goes through here.
+///
+/// It consumes the request and clears it on every path: sent, unreachable, or
+/// never sent. It allocates the response buffer and either clears it or passes it
+/// on inside the `Reply`.
+///
+/// Nothing goes out once a wipe has been refused, because the operation is already
+/// going to fail and another request would only create more credentials.
+pub fn exchange(move request: Request, mut ledger: WipeLedger) -> Result<Reply, AuthError> needs { Http, KeyWiper } {
+    let refusal: Option<AuthError> = if !WipeLedger.is_clean(ledger) {
+        Option.Some(AuthError.WipeFailed)
+    } else if Request.is_spoiled(request) {
+        Option.Some(AuthError.SendFailed)
+    } else {
+        Option.None
+    }
+    if refusal is .Some(error) {
+        Request.wipe(move request, mut ledger)
+        return Result.Err { error: error }
+    }
+
+    let body = Secret.with_room(RESPONSE_LIMIT)
+    let answer = Http.send(request, mut body)
+    Request.wipe(move request, mut ledger)
+
+    match answer {
+        Result.Ok { value: status } => {
+            if !Secret.is_spoiled(body) {
+                return Result.Ok { value: Reply { status: status, body: body } }
+            }
+            Secret.wipe(move body, mut ledger)
+            Result.Err { error: AuthError.ResponseTooLarge }
+        },
+        Result.Err { error } => {
+            if error == AuthError.WipeFailed {
+                WipeLedger.refuse(mut ledger)
+            }
+            Secret.wipe(move body, mut ledger)
+            Result.Err { error: error }
+        },
+    }
+}
+
+fn Request.is_spoiled(request: Request) -> bool {
+    if Secret.is_spoiled(request.body) {
+        return true
+    }
+    match request.authorization {
+        Option.Some(header) => Secret.is_spoiled(header),
+        Option.None => false,
+    }
+}
+
+fn Request.wipe(move request: Request, mut ledger: WipeLedger) -> () needs { KeyWiper } {
+    let Request { authorization, body, .. } = request
+    wipe_optional(move authorization, mut ledger)
+    Secret.wipe(move body, mut ledger)
+}
+
+/// The answer to "may this login run at all": the plan plus the transport that
+/// would carry it. Kept separate from `plan_crypto` so the decision can be
+/// tested as a pure function of two booleans.
+@derive(Copy, Eq)
+pub struct CryptoDecision {
+    pub plan: CryptoPlan
+    /// True when the caller explicitly allowed unaudited crypto.
+    pub allow_unaudited: bool
+}
+
+/// Decides whether a login may start: the audited library wins; otherwise the
+/// explicit opt-in is recorded but cannot produce a working primitive, so the
+/// login refuses with `UnauditedCryptoUnavailable` rather than silently using
+/// something weaker.
+pub fn decide_crypto(audited_available: bool, allow_unaudited: bool) -> Result<CryptoDecision, AuthError> {
+    let decision = CryptoDecision {
+        plan: plan_crypto(audited_available, if allow_unaudited {
+            CryptoPolicy.AllowUnaudited
+        } else {
+            CryptoPolicy.RequireAudited
+        }),
+        allow_unaudited: allow_unaudited,
+    }
+    match decision.plan {
+        CryptoPlan.Audited => Result.Ok { value: decision },
+        CryptoPlan.BloodBuiltin => Result.Err { error: AuthError.UnauditedCryptoUnavailable },
+        CryptoPlan.Refused => Result.Err { error: AuthError.CryptoUnavailable },
+    }
+}

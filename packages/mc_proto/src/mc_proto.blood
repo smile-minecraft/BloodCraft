@@ -1,6 +1,6 @@
 namespace mc_proto
 
-/// The one place where a phase 0 frame is described. The ids themselves come
+/// Core envelope frame description. The ids themselves come
 /// from tools/codegen (src/generated.blood), so the wire table and this struct
 /// cannot drift apart.
 @derive(Copy)
@@ -19,7 +19,7 @@ pub fn frame_count() -> u32 {
     mc_proto.FRAME_COUNT
 }
 
-/// Size of the fixed header every phase 0 frame carries.
+/// Size of the fixed header every envelope frame carries.
 pub fn header_bytes() -> u32 {
     10u32
 }

@@ -1,0 +1,783 @@
+namespace mc_core
+
+// The survival chain: what a lone player does from an empty inventory to a
+// stocked chest and a hit animal, one step after another.
+//
+// This is the deciding half. It reads the rig, never a packet, and answers with
+// the next order or with the end of the step it is on. Every step is judged
+// from what the server said last, and every loop in it is counted, so a server
+// that stops cooperating ends the run instead of stalling it.
+
+/// The logs the chain needs. Five make 20 planks: the table takes 4, the sticks
+/// 2, the pickaxe 3 and the chest 8, which leaves 3 to store.
+pub const LOGS_NEEDED: u32 = 5u32
+const PLANKS_NEEDED: u32 = 20u32
+const STICKS_NEEDED: u32 = 4u32
+/// How often one step may repeat something the server refused.
+const RETRIES: u32 = 3u32
+/// Trees that may turn out unreachable or already felled.
+const TREES_TRIED: u64 = 8u64
+/// A search starts once this many chunk columns are in, four around the
+/// player's own, or once no more have come for a second: ground that has not
+/// arrived reads as a wall.
+const SEARCH_COLUMNS: u64 = 81u64
+const SEARCH_QUIET_TICKS: u32 = 20u32
+/// Searches that may find nothing before the step gives up. Another one only
+/// makes sense when more of the view has arrived since.
+const SEARCHES: u32 = 3u32
+/// Ticks dropped items get to reach the inventory on their own.
+const PICKUP_TICKS: u32 = 40u32
+/// Walks to a dropped item before the drops count as lost.
+const PICKUP_WALKS: u32 = 4u32
+/// How far a dropped item can roll from the trunk it came from.
+const DROP_RADIUS: f64 = 7.0
+/// How far away an animal is still worth walking to.
+const ANIMAL_RADIUS: f64 = 48.0
+/// Walks that look for animals before the step gives up.
+const SCOUT_WALKS: u32 = 8u32
+/// How far one such walk goes.
+const SCOUT_BLOCKS: i32 = 20i32
+/// The chest slot the chain stores into.
+const STASH_SLOT: u64 = 0u64
+
+/// The steps in the order they run.
+@derive(Copy, Eq)
+pub enum Step {
+    FindTree
+    WalkToTree
+    GatherLogs
+    CraftPlanks
+    CraftTable
+    PlaceTable
+    OpenTable
+    CraftSticks
+    CraftTool
+    CraftChest
+    PlaceChest
+    OpenChest
+    StoreItem
+    TakeItem
+    FindAnimal
+    AttackAnimal
+    Finished
+}
+
+pub fn Step.label(s: Step) -> str {
+    match s {
+        .FindTree => "find_tree",
+        .WalkToTree => "walk_to_tree",
+        .GatherLogs => "gather_logs",
+        .CraftPlanks => "craft_planks",
+        .CraftTable => "craft_table",
+        .PlaceTable => "place_table",
+        .OpenTable => "open_table",
+        .CraftSticks => "craft_sticks",
+        .CraftTool => "craft_tool",
+        .CraftChest => "craft_chest",
+        .PlaceChest => "place_chest",
+        .OpenChest => "open_chest",
+        .StoreItem => "store_item",
+        .TakeItem => "take_item",
+        .FindAnimal => "find_animal",
+        .AttackAnimal => "attack_animal",
+        .Finished => "finished",
+    }
+}
+
+fn Step.next(s: Step) -> Step {
+    match s {
+        .FindTree => Step.WalkToTree,
+        .WalkToTree => Step.GatherLogs,
+        .GatherLogs => Step.CraftPlanks,
+        .CraftPlanks => Step.CraftTable,
+        .CraftTable => Step.PlaceTable,
+        .PlaceTable => Step.OpenTable,
+        .OpenTable => Step.CraftSticks,
+        .CraftSticks => Step.CraftTool,
+        .CraftTool => Step.CraftChest,
+        .CraftChest => Step.PlaceChest,
+        .PlaceChest => Step.OpenChest,
+        .OpenChest => Step.StoreItem,
+        .StoreItem => Step.TakeItem,
+        .TakeItem => Step.FindAnimal,
+        .FindAnimal => Step.AttackAnimal,
+        .AttackAnimal => Step.Finished,
+        .Finished => Step.Finished,
+    }
+}
+
+/// What the plan wants done next.
+pub enum Directive {
+    Do(Order)
+    /// Nothing to do this tick; ask again next tick.
+    Wait
+    /// The step succeeded, with what the server showed for it.
+    StepDone(str)
+    StepFailed(Fault)
+}
+
+/// The ids the chain works with, from the generated tables.
+@derive(Copy)
+priv struct Goods {
+    stick: u32
+    table: u32
+    chest: u32
+    tool: u32
+    /// The entity type of a dropped item.
+    drop: u32
+    table_states: StateRange
+    chest_states: StateRange
+}
+
+fn goods() -> Option<Goods> {
+    let drop = line_index(mc_proto.ENTITY_NAMES, "item")?
+    Option.Some(Goods {
+        stick: item_id("stick")?,
+        table: item_id("crafting_table")?,
+        chest: item_id("chest")?,
+        tool: item_id("wooden_pickaxe")?,
+        drop: drop.to_u32(),
+        table_states: block_states("crafting_table")?,
+        chest_states: block_states("chest")?,
+    })
+}
+
+/// How far the walk to a tree has come.
+@derive(Copy, Eq)
+priv enum Trek {
+    Start
+    Searching
+    Picked
+    Walking
+    There
+}
+
+pub struct Plan {
+    goods: Goods
+    pub step: Step
+    /// Position inside the step's own sequence; every step starts at 0.
+    stage: u32
+    /// Refusals and dead ends the current step has already lived through.
+    pub retries: u32
+    waited: u32
+    trek: Trek
+    search: TreeSearch
+    /// None until the first tree decides which wood the run lives on.
+    wood: Option<Wood>
+    tree: Option<Tree>
+    stand: interact.BlockPos
+    skipped: Vec<interact.BlockPos>
+    fruitless: u32
+    /// Chunk columns that were in when the current search started.
+    columns: u64
+    /// How many of the step's product must be held at its end. It starts from
+    /// what was held before, so leftovers never pass for the step's own work.
+    target: Option<u32>
+    /// Logs held when the current tree was started, and broken from it since.
+    held_before: u32
+    felled: u32
+    /// Digs at the current tree that broke nothing.
+    misses: u32
+    recipe: Option<GridRecipe>
+    sites: Vec<interact.BlockPos>
+    next_site: u64
+    table_at: interact.BlockPos
+    chest_at: interact.BlockPos
+    stash: inventory.Item
+    carried: u32
+    quarry: u32
+    passed_over: Vec<u32>
+    scout_from: Option<interact.Vec3>
+}
+
+/// A plan for one run, or None when the generated tables lack a name the chain
+/// needs.
+/// Where inside its current step the plan stands.
+///
+/// One step is several stages — a walk, a dig, a collection — so the step's own
+/// name does not say what the plan is doing. Anything that hashes the plan has
+/// to read this too, or two different positions in the same step hash alike.
+pub fn Plan.stage_of(p: Plan) -> u32 {
+    p.stage
+}
+
+pub fn Plan.new() -> Option<Plan> {
+    let found = goods()?
+    let origin = interact.BlockPos.new(0i32, 0i32, 0i32)
+    Option.Some(Plan {
+        goods: found,
+        step: Step.FindTree,
+        stage: 0u32,
+        retries: 0u32,
+        waited: 0u32,
+        trek: Trek.Start,
+        search: TreeSearch.new(Vec.new<Wood>(), origin),
+        wood: Option.None,
+        tree: Option.None,
+        stand: origin,
+        skipped: Vec.new<interact.BlockPos>(),
+        fruitless: 0u32,
+        columns: 0u64,
+        target: Option.None,
+        held_before: 0u32,
+        felled: 0u32,
+        misses: 0u32,
+        recipe: Option.None,
+        sites: Vec.new<interact.BlockPos>(),
+        next_site: 0u64,
+        table_at: origin,
+        chest_at: origin,
+        stash: inventory.empty(),
+        carried: 0u32,
+        quarry: 0u32,
+        passed_over: Vec.new<u32>(),
+        scout_from: Option.None,
+    })
+}
+
+/// Moves on to the next step.
+fn Plan.advance(mut p: Plan) {
+    p.step = p.step.next()
+    p.stage = 0u32
+    p.retries = 0u32
+    p.waited = 0u32
+    p.next_site = 0u64
+    p.target = Option.None
+}
+
+/// The count of `item` this step has to reach: `more` on top of what was held
+/// when the step first asked.
+fn Plan.target_of(mut p: Plan, r: Rig, item: u32, more: u32) -> u32 {
+    let target = p.target ?? Bag.count(r.bag, item) + more
+    p.target = Option.Some(target)
+    target
+}
+
+/// Counts one refusal; true while the step may still try again.
+fn Plan.again(mut p: Plan) -> bool {
+    p.retries = p.retries + 1u32
+    p.retries <= RETRIES
+}
+
+fn cell_text(c: interact.BlockPos) -> str {
+    "${c.x},${c.y},${c.z}"
+}
+
+/// The next directive. `last` is what the previous order came to; the caller
+/// only asks when no order is running.
+pub fn Plan.next(mut p: Plan, r: Rig, last: Verdict) -> Directive {
+    match p.step {
+        .FindTree => find_tree(mut p, r, last),
+        .WalkToTree => walk_to_tree(mut p, r, last),
+        .GatherLogs => gather_logs(mut p, r, last),
+        .CraftPlanks => {
+            let wood = p.wood
+            let .Some(w) = wood else { return Directive.StepFailed(Fault.MissingItem) }
+            craft(mut p, r, last, w.planks, [w.log], PLANKS_NEEDED)
+        },
+        .CraftTable => craft_from_planks(mut p, r, last, p.goods.table, 1u32),
+        .PlaceTable => place(mut p, r, last, p.goods.table, p.goods.table_states),
+        .OpenTable => open_container(mut p, last, p.table_at, TABLE_WINDOW_SLOTS),
+        .CraftSticks => craft_from_planks(mut p, r, last, p.goods.stick, STICKS_NEEDED),
+        .CraftTool => craft_from_planks(mut p, r, last, p.goods.tool, 1u32),
+        .CraftChest => craft_from_planks(mut p, r, last, p.goods.chest, 1u32),
+        .PlaceChest => place(mut p, r, last, p.goods.chest, p.goods.chest_states),
+        .OpenChest => open_container(mut p, last, p.chest_at, CHEST_WINDOW_SLOTS),
+        .StoreItem => store_item(mut p, r, last),
+        .TakeItem => take_item(mut p, r, last),
+        .FindAnimal => find_animal(mut p, r, last),
+        .AttackAnimal => attack_animal(mut p, r, last),
+        .Finished => Directive.Wait,
+    }
+}
+
+// ── wood ────────────────────────────────────────────────────────────────────
+
+/// Carries on searching and answers with what to do meanwhile, or None once a
+/// tree is picked.
+fn pick_tree(mut p: Plan, r: Rig) -> Option<Directive> {
+    match p.trek {
+        Trek.Start => {
+            if WorldSession.loaded_chunks(r.world) >= SEARCH_COLUMNS || r.quiet >= SEARCH_QUIET_TICKS {
+                let wanted: Vec<Wood> = if p.wood is .Some(only) { [only] } else { woods() }
+                p.search = TreeSearch.new(move wanted, Rig.feet(r).floor())
+                p.columns = WorldSession.loaded_chunks(r.world)
+                p.trek = Trek.Searching
+            }
+            Option.Some(Directive.Wait)
+        },
+        Trek.Searching => match TreeSearch.step(mut p.search, r.world, r.cls, p.skipped) {
+            SearchStep.Working => Option.Some(Directive.Wait),
+            SearchStep.Nothing => {
+                p.fruitless = p.fruitless + 1u32
+                if p.fruitless >= SEARCHES || WorldSession.loaded_chunks(r.world) <= p.columns {
+                    return Option.Some(Directive.StepFailed(Fault.NoTree))
+                }
+                p.trek = Trek.Start
+                Option.Some(Directive.Wait)
+            },
+            SearchStep.Found(stand) => {
+                p.tree = Option.Some(stand.tree)
+                p.wood = Option.Some(stand.tree.wood)
+                p.stand = stand.cell
+                p.trek = Trek.Picked
+                Option.None
+            },
+        },
+        _ => Option.None,
+    }
+}
+
+/// Gives up on the current tree and looks for another one.
+fn drop_tree(mut p: Plan) {
+    if p.tree is .Some(tree) {
+        p.skipped.push(tree.base)
+    }
+    p.retries = p.retries + 1u32
+    p.trek = Trek.Start
+}
+
+/// Searches for a tree and walks to its foot, going on to another one when the
+/// walk fails. None once the bot stands next to one.
+fn reach_tree(mut p: Plan, r: Rig, last: Verdict) -> Option<Directive> {
+    if p.trek == Trek.Walking {
+        if last != Verdict.Done {
+            if p.skipped.len() >= TREES_TRIED {
+                return Option.Some(Directive.StepFailed(Fault.Unreachable))
+            }
+            drop_tree(mut p)
+            return Option.Some(Directive.Wait)
+        }
+        p.trek = Trek.There
+    }
+    if p.trek == Trek.There {
+        return Option.None
+    }
+    if pick_tree(mut p, r) is .Some(directive) {
+        return Option.Some(directive)
+    }
+    p.trek = Trek.Walking
+    Option.Some(Directive.Do(Order.WalkTo(p.stand)))
+}
+
+fn tree_text(tree: Tree) -> str {
+    "${item_name(tree.wood.log)} at ${cell_text(tree.base)} height ${tree.height}"
+}
+
+fn find_tree(mut p: Plan, r: Rig, last: Verdict) -> Directive {
+    let _ = last
+    if pick_tree(mut p, r) is .Some(directive) {
+        return directive
+    }
+    if p.tree is .Some(tree) { Directive.StepDone(tree_text(tree)) } else { Directive.StepFailed(Fault.NoTree) }
+}
+
+fn walk_to_tree(mut p: Plan, r: Rig, last: Verdict) -> Directive {
+    if reach_tree(mut p, r, last) is .Some(directive) {
+        return directive
+    }
+    Directive.StepDone("standing at ${cell_text(Rig.feet(r).floor())}")
+}
+
+/// How far above its foot a log of the tree still stands, or None when the bot
+/// took them all. With `seen`, only logs it can aim at from where it is count.
+/// Head height comes first, then the foot, then upwards.
+fn next_log(r: Rig, tree: Tree, seen: bool) -> Option<i32> {
+    for up in [1i32, 0i32, 2i32, 3i32, 4i32, 5i32] {
+        let cell = interact.BlockPos.new(tree.base.x, tree.base.y + up, tree.base.z)
+        if state_at(r.world, cell) is .Some(raw) {
+            if tree.wood.states.holds(raw) && (!seen || aim_at(r.world, r.cls, Rig.eye(r), cell).is_some()) {
+                return Option.Some(up)
+            }
+        }
+    }
+    Option.None
+}
+
+const GATHER_WALK: u32 = 0u32
+const GATHER_CHOP: u32 = 1u32
+const GATHER_DIGGING: u32 = 2u32
+const GATHER_ENTERING: u32 = 3u32
+const GATHER_COLLECT: u32 = 4u32
+const GATHER_FETCHING: u32 = 5u32
+
+fn gather_logs(mut p: Plan, r: Rig, last: Verdict) -> Directive {
+    if p.stage == GATHER_WALK {
+        if reach_tree(mut p, r, last) is .Some(directive) {
+            return directive
+        }
+        p.stage = GATHER_CHOP
+        p.felled = 0u32
+        p.misses = 0u32
+        p.waited = 0u32
+        p.held_before = if p.wood is .Some(w) { Bag.count(r.bag, w.log) } else { 0u32 }
+    }
+    let felling = p.tree
+    let .Some(tree) = felling else { return Directive.StepFailed(Fault.NoTree) }
+    let held = Bag.count(r.bag, tree.wood.log)
+    let target = Plan.target_of(mut p, r, tree.wood.log, LOGS_NEEDED)
+    if p.stage == GATHER_DIGGING {
+        p.stage = GATHER_CHOP
+        if last == Verdict.Done {
+            p.felled = p.felled + 1u32
+        } else {
+            p.misses = p.misses + 1u32
+            if last == Verdict.Failed(Fault.DigUnbroken) {
+                p.retries = p.retries + 1u32
+                if p.misses > RETRIES {
+                    return Directive.StepFailed(Fault.DigUnbroken)
+                }
+            } else if last != Verdict.Failed(Fault.TargetChanged) || p.misses > RETRIES {
+                // Out of sight, or changing faster than it can be dug: what is
+                // left of this tree is not for this bot.
+                p.stage = GATHER_COLLECT
+            }
+        }
+    }
+    if p.stage == GATHER_ENTERING {
+        p.stage = if last == Verdict.Done { GATHER_CHOP } else { GATHER_COLLECT }
+    }
+    if p.stage == GATHER_FETCHING {
+        p.stage = GATHER_COLLECT
+    }
+    if held >= target {
+        return Directive.StepDone("$held ${item_name(tree.wood.log)}")
+    }
+    if !Bag.has_room(r.bag, tree.wood.log) {
+        return Directive.StepFailed(Fault.InventoryFull)
+    }
+    if p.stage == GATHER_CHOP {
+        if p.held_before + p.felled < target {
+            if next_log(r, tree, true) is .Some(up) {
+                p.stage = GATHER_DIGGING
+                return Directive.Do(Order.Dig(interact.BlockPos.new(tree.base.x, tree.base.y + up, tree.base.z)))
+            }
+            // What is left hides behind leaves or stands too high. From inside
+            // the trunk's place the rest of it is straight above.
+            if next_log(r, tree, false).is_some() && Rig.feet(r).floor() != tree.base && standable(r.world, r.cls, tree.base) {
+                p.stage = GATHER_ENTERING
+                return Directive.Do(Order.WalkTo(tree.base))
+            }
+        }
+        p.stage = GATHER_COLLECT
+    }
+    collect_drops(mut p, r, tree, held)
+}
+
+/// Waits for the drops of the current tree and walks to the ones that rolled
+/// away. When every log this tree gave is held, or lost, the next tree is due.
+fn collect_drops(mut p: Plan, r: Rig, tree: Tree, held: u32) -> Directive {
+    if held < p.held_before + p.felled {
+        p.waited = p.waited + 1u32
+        if p.waited <= PICKUP_TICKS {
+            return Directive.Wait
+        }
+        if p.waited <= PICKUP_TICKS + PICKUP_WALKS {
+            let foot = interact.Vec3.new(std.i32.to_f64(tree.base.x) + 0.5, std.i32.to_f64(tree.base.y), std.i32.to_f64(tree.base.z) + 0.5)
+            let drop = p.goods.drop
+            let found = Mobs.nearest(r.mobs, foot, DROP_RADIUS, p.passed_over, { |kind| kind == drop })
+            if found is .Some(id) {
+                p.passed_over.push(id)
+                if Mobs.get(r.mobs, id) is .Some(mob) {
+                    if mob_cell(r, mob) is .Some(cell) {
+                        p.stage = GATHER_FETCHING
+                        return Directive.Do(Order.WalkTo(cell))
+                    }
+                }
+                return Directive.Wait
+            }
+        }
+    }
+    if p.skipped.len() >= TREES_TRIED {
+        return Directive.StepFailed(Fault.PickupMissing)
+    }
+    drop_tree(mut p)
+    p.stage = GATHER_WALK
+    Directive.Wait
+}
+
+// ── crafting ────────────────────────────────────────────────────────────────
+
+fn craft_from_planks(mut p: Plan, r: Rig, last: Verdict, product: u32, more: u32) -> Directive {
+    let wood = p.wood
+    let .Some(w) = wood else { return Directive.StepFailed(Fault.MissingItem) }
+    craft(mut p, r, last, product, [w.planks, p.goods.stick], more)
+}
+
+/// Lays out and takes one recipe until `more` of it are held than before.
+fn craft(mut p: Plan, r: Rig, last: Verdict, product: u32, allowed: Vec<u32>, more: u32) -> Directive {
+    let goal = Plan.target_of(mut p, r, product, more)
+    if p.stage == 0u32 {
+        p.recipe = recipe_for(product, allowed)
+        p.stage = 1u32
+    } else if last is .Failed(fault) {
+        if fault == Fault.WindowClosed || !Plan.again(mut p) {
+            return Directive.StepFailed(fault)
+        }
+    }
+    let laid_out = p.recipe
+    let .Some(recipe) = laid_out else { return Directive.StepFailed(Fault.NoRecipe) }
+    let window = Bag.active(r.bag)
+    let grid = inventory.grid_width(window.kind)
+    if recipe.width > grid || recipe.height > grid {
+        return Directive.StepFailed(Fault.WindowClosed)
+    }
+    match craft_move(window, recipe, goal) {
+        CraftMove.Click(click) => {
+            p.waited = 0u32
+            Directive.Do(Order.Click(click))
+        },
+        CraftMove.AwaitResult => {
+            p.waited = p.waited + 1u32
+            if p.waited > ANSWER_TICKS { Directive.StepFailed(Fault.ResultNotOffered) } else { Directive.Wait }
+        },
+        CraftMove.Done => Directive.StepDone("${Bag.count(r.bag, product)} ${item_name(product)}"),
+        CraftMove.Missing(_) => Directive.StepFailed(Fault.MissingItem),
+        CraftMove.NoRoom => Directive.StepFailed(Fault.InventoryFull),
+    }
+}
+
+// ── containers ──────────────────────────────────────────────────────────────
+
+/// Puts one block down near the player, trying the next free cell when the
+/// server refuses one. An open window is closed first.
+fn place(mut p: Plan, r: Rig, last: Verdict, item: u32, want: StateRange) -> Directive {
+    if p.stage == 0u32 {
+        p.stage = 1u32
+        return Directive.Do(Order.Close)
+    }
+    if p.stage == 2u32 {
+        let cell = p.sites[p.next_site]
+        if last == Verdict.Done {
+            if p.step == Step.PlaceTable { p.table_at = cell } else { p.chest_at = cell }
+            let refused = if p.next_site == 0u64 { "" } else { ", refused at ${cell_text(p.sites[0u64])}" }
+            return Directive.StepDone("${item_name(item)} at ${cell_text(cell)}$refused")
+        }
+        p.next_site = p.next_site + 1u64
+        if !Plan.again(mut p) {
+            return Directive.StepFailed(Fault.PlaceRefused)
+        }
+    }
+    let held = Bag.hotbar_of(r.bag, item)
+    let .Some(hotbar) = held else {
+        return bring_to_hotbar(mut p, r, item)
+    }
+    if p.next_site == 0u64 {
+        let clickable: Vec<StateRange> = [p.goods.table_states, p.goods.chest_states]
+        p.sites = place_cells(r.world, r.cls, Rig.feet(r), p.goods.chest_states, clickable)
+        if p.sites.len() == 0u64 {
+            // A slope or a bed of flowers: a few steps on there may be room.
+            if Plan.again(mut p) {
+                if roomier_cell(r.world, r.cls, Rig.feet(r), p.goods.chest_states, clickable) is .Some(cell) {
+                    return Directive.Do(Order.WalkTo(cell))
+                }
+            }
+            return Directive.StepFailed(Fault.NoPlace)
+        }
+    }
+    if p.next_site >= p.sites.len() {
+        return Directive.StepFailed(Fault.PlaceRefused)
+    }
+    p.stage = 2u32
+    let ground = p.sites[p.next_site].offset(interact.Face.Down)
+    Directive.Do(Order.Place { ground: ground, hotbar: hotbar, want: want })
+}
+
+/// Swaps an item from the main inventory into the hotbar with its number key.
+fn bring_to_hotbar(mut p: Plan, r: Rig, item: u32) -> Directive {
+    if player_slot_of(r.bag.own, item) is .Some(slot) {
+        if !Plan.again(mut p) {
+            return Directive.StepFailed(Fault.ClickRefused)
+        }
+        p.stage = 1u32
+        return Directive.Do(Order.Click(SlotClick { slot: slot, how: inventory.Click.Number(inventory.HotbarSlot(0u64)) }))
+    }
+    Directive.StepFailed(Fault.MissingItem)
+}
+
+fn open_container(mut p: Plan, last: Verdict, at: interact.BlockPos, slots: u64) -> Directive {
+    if p.stage == 1u32 {
+        if last == Verdict.Done {
+            return Directive.StepDone("$slots slots at ${cell_text(at)}")
+        }
+        if !Plan.again(mut p) {
+            return Directive.StepFailed(if last is .Failed(fault) { fault } else { Fault.WindowNotOpened })
+        }
+    }
+    p.stage = 1u32
+    Directive.Do(Order.Open { at: at, slots: slots })
+}
+
+fn click_left(slot: inventory.WindowSlot) -> Directive {
+    Directive.Do(Order.Click(SlotClick { slot: slot, how: inventory.Click.Left }))
+}
+
+/// What the chain puts away: the planks nothing needed, or the spare sticks.
+fn spare(p: Plan, w: inventory.Window) -> Option<inventory.WindowSlot> {
+    if p.wood is .Some(wood) {
+        if player_slot_of(w, wood.planks) is .Some(slot) {
+            return Option.Some(slot)
+        }
+    }
+    player_slot_of(w, p.goods.stick)
+}
+
+/// True while the chest window is the one clicks address.
+fn at_chest(w: inventory.Window) -> bool {
+    w.kind == inventory.WindowKind.ChestSingle
+}
+
+const STORE_PICK: u32 = 0u32
+const STORE_DROP: u32 = 1u32
+const STORE_CLOSE: u32 = 2u32
+const STORE_REOPEN: u32 = 3u32
+const STORE_CHECK: u32 = 4u32
+
+/// Moves a stack into the chest, then closes and opens it again: the second
+/// listing comes from the block itself, not from the window that was clicked.
+fn store_item(mut p: Plan, r: Rig, last: Verdict) -> Directive {
+    let w = Bag.active(r.bag)
+    if last is .Failed(fault) {
+        if fault == Fault.WindowClosed || !Plan.again(mut p) {
+            return Directive.StepFailed(fault)
+        }
+        // The refused click changed nothing, so the cursor says where to resume.
+        if p.stage == STORE_DROP || p.stage == STORE_CLOSE {
+            p.stage = if inventory.is_empty(w.cursor) { STORE_PICK } else { STORE_DROP }
+        } else if p.stage == STORE_CHECK {
+            p.stage = STORE_REOPEN
+        }
+    }
+    let here = p.stage
+    p.stage = here + 1u32
+    match here {
+        STORE_PICK => {
+            if !at_chest(w) {
+                return Directive.StepFailed(Fault.WindowClosed)
+            }
+            let found = spare(p, w)
+            let .Some(slot) = found else { return Directive.StepFailed(Fault.MissingItem) }
+            if !inventory.is_empty(w.slots[STASH_SLOT]) {
+                return Directive.StepFailed(Fault.ContentsMismatch)
+            }
+            p.stash = inventory.item_at(w, slot)
+            p.carried = Bag.count(r.bag, p.stash.id)
+            click_left(slot)
+        },
+        STORE_DROP => click_left(inventory.WindowSlot(STASH_SLOT)),
+        STORE_CLOSE => Directive.Do(Order.Close),
+        STORE_REOPEN => Directive.Do(Order.Open { at: p.chest_at, slots: CHEST_WINDOW_SLOTS }),
+        _ => {
+            if at_chest(w) && w.slots[STASH_SLOT] == p.stash && Bag.count(r.bag, p.stash.id) + p.stash.count == p.carried {
+                Directive.StepDone("${p.stash.count} ${item_name(p.stash.id)} in the chest")
+            } else {
+                Directive.StepFailed(Fault.ContentsMismatch)
+            }
+        },
+    }
+}
+
+fn take_item(mut p: Plan, r: Rig, last: Verdict) -> Directive {
+    let w = Bag.active(r.bag)
+    if !at_chest(w) {
+        return Directive.StepFailed(Fault.WindowClosed)
+    }
+    if last is .Failed(fault) {
+        if fault == Fault.WindowClosed || !Plan.again(mut p) {
+            return Directive.StepFailed(fault)
+        }
+    }
+    if !inventory.is_empty(w.cursor) {
+        return if put_down_slot(w, w.cursor) is .Some(slot) { click_left(slot) } else { Directive.StepFailed(Fault.InventoryFull) }
+    }
+    if w.slots[STASH_SLOT] == p.stash {
+        return click_left(inventory.WindowSlot(STASH_SLOT))
+    }
+    if inventory.is_empty(w.slots[STASH_SLOT]) && Bag.count(r.bag, p.stash.id) == p.carried {
+        Directive.StepDone("${p.stash.count} ${item_name(p.stash.id)} back in the inventory")
+    } else {
+        Directive.StepFailed(Fault.ContentsMismatch)
+    }
+}
+
+// ── animals ─────────────────────────────────────────────────────────────────
+
+/// The nearest animal not tried yet, or None.
+fn next_animal(mut p: Plan, r: Rig) -> bool {
+    let found = Mobs.nearest(r.mobs, Rig.feet(r), ANIMAL_RADIUS, p.passed_over, { |kind| is_animal(kind) })
+    if found is .Some(id) {
+        p.quarry = id
+        true
+    } else {
+        false
+    }
+}
+
+fn animal_text(r: Rig, id: u32) -> str {
+    if Mobs.get(r.mobs, id) is .Some(mob) {
+        "${entity_name(mob.kind)} #$id at ${cell_text(interact.Vec3.new(mob.x, mob.y, mob.z).floor())}"
+    } else {
+        "#$id"
+    }
+}
+
+/// Looks for an animal and, when none is in view, walks out in one direction
+/// after another until one is.
+fn find_animal(mut p: Plan, r: Rig, last: Verdict) -> Directive {
+    let _ = last
+    if p.stage == 0u32 {
+        p.stage = 1u32
+        return Directive.Do(Order.Close)
+    }
+    if next_animal(mut p, r) {
+        return Directive.StepDone(animal_text(r, p.quarry))
+    }
+    let from = if p.scout_from is .Some(point) { point } else { Rig.feet(r) }
+    p.scout_from = Option.Some(from)
+    while p.retries < SCOUT_WALKS {
+        let turn = p.retries
+        p.retries = turn + 1u32
+        if scout_cell(r, from, turn) is .Some(cell) {
+            return Directive.Do(Order.WalkTo(cell))
+        }
+    }
+    Directive.StepFailed(Fault.NoAnimal)
+}
+
+/// A cell to stand in some way off in the n-th of eight directions, on the
+/// surface nearest to the height it set out from.
+fn scout_cell(r: Rig, from: interact.Vec3, turn: u32) -> Option<interact.BlockPos> {
+    let (dx, dz) = match turn % 8u32 {
+        0u32 => (1i32, 0i32),
+        1u32 => (0i32, 1i32),
+        2u32 => (-1i32, 0i32),
+        3u32 => (0i32, -1i32),
+        4u32 => (1i32, 1i32),
+        5u32 => (-1i32, 1i32),
+        6u32 => (-1i32, -1i32),
+        _ => (1i32, -1i32),
+    }
+    let start = from.floor()
+    for away in [0i32, 1i32, -1i32, 2i32, -2i32, 3i32, -3i32, 4i32, -4i32, 5i32, -5i32, 6i32, -6i32, 7i32, -7i32, 8i32, -8i32] {
+        let cell = interact.BlockPos.new(start.x + dx * SCOUT_BLOCKS, start.y + away, start.z + dz * SCOUT_BLOCKS)
+        if standable(r.world, r.cls, cell) {
+            return Option.Some(cell)
+        }
+    }
+    Option.None
+}
+
+fn attack_animal(mut p: Plan, r: Rig, last: Verdict) -> Directive {
+    if p.stage == 1u32 {
+        if last == Verdict.Done {
+            return Directive.StepDone("damage on ${animal_text(r, p.quarry)}")
+        }
+        p.passed_over.push(p.quarry)
+        let fault = if last is .Failed(why) { why } else { Fault.NoDamage }
+        if !Plan.again(mut p) || !next_animal(mut p, r) {
+            return Directive.StepFailed(fault)
+        }
+    }
+    p.stage = 1u32
+    Directive.Do(Order.Hunt(p.quarry))
+}

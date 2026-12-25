@@ -9,13 +9,13 @@ gate in this repository saw it because nothing ran the script on the host.
 
 This harness runs all four against the artifacts `make package` produced:
 
-    docker/smoke-cli.sh      <dist>/mcbot
+    docker/smoke-cli.sh      <dist>/bloodcraft
     docker/smoke-wheel.py    the wheel installed in a throwaway venv
     docker/smoke-engine.py   <dist>/lib/libmcbot_engine.<ext>
-    docker/smoke-render.sh   <dist>/mcbot [icd dir]
+    docker/smoke-render.sh   <dist>/bloodcraft [icd dir]
 
 Each is reported separately, so a partial run never reads as a pass. The wheel
-step installs into a scratch venv with `PYTHONPATH` and `$MCBOT_LIBRARY`
+step installs into a scratch venv with `PYTHONPATH` and `$BLOODCRAFT_LIBRARY`
 removed, which is the same isolation the image gives it, and it asserts that the
 library it loaded came from inside the package rather than from the checkout.
 
@@ -51,7 +51,7 @@ def library_suffix() -> str:
 # checkout's own tests). An image has no such variable, and leaving it in would
 # let the checkout shadow the installed wheel, so the harness removes it: the
 # scripts here must behave exactly as they do inside a container.
-INHERITED_EXPORTS = ("PYTHONPATH", "MCBOT_LIBRARY")
+INHERITED_EXPORTS = ("PYTHONPATH", "BLOODCRAFT_LIBRARY")
 
 
 def clean_environment() -> dict[str, str]:
@@ -131,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     dist = args.dist.resolve()
-    binary = dist / "mcbot"
+    binary = dist / "bloodcraft"
     engine = dist / "lib" / ("libmcbot_engine" + library_suffix())
     wheels = sorted(dist.glob("*.whl"))
 
@@ -162,9 +162,13 @@ def main(argv: list[str] | None = None) -> int:
     if not run("engine", [sys.executable, str(DOCKER / "smoke-engine.py"), "--engine", str(engine)]):
         failures += 1
 
-    # 4. The render script's PNG claim, plus the Vulkan claim when required.
-    environment = {"MCBOT_REQUIRE_VULKAN": "1"} if args.require_vulkan else None
-    if not run("render", ["/bin/sh", str(DOCKER / "smoke-render.sh"), str(binary)], env=environment):
+    # 4. The render script's PNG claim, plus the Vulkan and plugin claims when present.
+    plugin = dist / "plugins" / ("libbloodcraft_render" + library_suffix())
+    render_cmd = ["/bin/sh", str(DOCKER / "smoke-render.sh"), str(binary)]
+    if plugin.is_file():
+        render_cmd.extend(["/usr/share/vulkan/icd.d", str(plugin)])
+    environment = {"BLOODCRAFT_REQUIRE_VULKAN": "1"} if args.require_vulkan else None
+    if not run("render", render_cmd, env=environment):
         failures += 1
 
     shutil.rmtree(args.venv_root, ignore_errors=True)

@@ -1,0 +1,576 @@
+namespace mc_proto
+
+// A strict, bounded JSON reader that never copies what it reads.
+//
+// `std.json` hands every string back as a `str`, and a `str` cannot be cleared,
+// so a response that carries a token cannot go through it. This reader makes one
+// pass over the raw bytes, checks the whole document against RFC 8259, and keeps
+// only *offsets*. A field is found by walking those offsets, never by searching
+// the text for its name, so a name that appears inside some other string cannot
+// be mistaken for a field. The value is decoded once, straight from the response
+// buffer into the `Secret` that will own it.
+//
+// Refused, beyond plain syntax errors: a duplicate key in any object (two readers
+// may disagree on which one counts), a lone surrogate, invalid UTF-8, anything
+// after the document, and a document past the limits below.
+
+/// The longest document that is read. The login responses are a few KiB.
+pub const JSON_BYTE_LIMIT: u64 = 65536u64
+
+/// How deeply arrays and objects may nest. The login responses reach four.
+pub const JSON_DEPTH_LIMIT: u64 = 16u64
+
+/// How many values and keys a document may hold in total.
+pub const JSON_NODE_LIMIT: u64 = 4096u64
+
+/// How many members one object may have, which bounds the duplicate-key check.
+pub const JSON_MEMBER_LIMIT: u64 = 128u64
+
+/// Why a document was refused. It carries no text from the document.
+@derive(Copy, Eq)
+pub enum JsonBad {
+    TooLong
+    TooDeep
+    TooManyValues
+    NotUtf8
+    /// The document ended in the middle of a value.
+    Truncated
+    DuplicateKey
+    /// A byte that the grammar does not allow where it stands.
+    Unexpected
+    /// A `\u` escape that is half of a surrogate pair.
+    LoneSurrogate
+}
+
+@derive(Copy, Eq)
+enum JsonKind {
+    Object
+    Array
+    Text
+    Number
+    Literal
+}
+
+/// One value or key. `from..to` is the span of a string's content between its
+/// quotes, still escaped, or of a number's digits. `next` is the index of the
+/// first node after this one and everything inside it.
+@derive(Copy)
+struct JsonNode {
+    kind: JsonKind
+    from: u64
+    to: u64
+    next: u64
+}
+
+/// The shape of a document that has already been checked. It holds offsets into
+/// the body and none of its bytes, so there is nothing here to clear.
+pub struct JsonDoc {
+    priv nodes: Vec<JsonNode>
+}
+
+/// The document's own value.
+pub const JSON_ROOT: u64 = 0u64
+
+/// Checks a whole document and records its shape.
+pub fn json_read(body: [u8]) -> JsonDoc fails { JsonBad } {
+    if body.len() > JSON_BYTE_LIMIT {
+        fail JsonBad.TooLong
+    }
+    try {
+        std.bytes.validate_utf8(body)?
+    } catch {
+        std.Malformed { .. } => fail JsonBad.NotUtf8,
+    }
+    let nodes = Vec.new<JsonNode>()
+    let at = 0u64
+    read_value(body, mut at, mut nodes, 0u64)?
+    skip_space(body, mut at)
+    if at < body.len() {
+        fail JsonBad.Unexpected
+    }
+    JsonDoc { nodes: nodes }
+}
+
+fn skip_space(body: [u8], mut at: u64) {
+    while at < body.len() {
+        let byte = body[at]
+        if byte != 0x20u8 && byte != 0x09u8 && byte != 0x0au8 && byte != 0x0du8 {
+            return
+        }
+        at = at + 1u64
+    }
+}
+
+/// The byte at `at`, or `Truncated` at the end.
+fn peek(body: [u8], at: u64) -> u8 fails { JsonBad } {
+    if at >= body.len() {
+        fail JsonBad.Truncated
+    }
+    body[at]
+}
+
+/// Adds a node and returns its index. `next` is filled in once the node closes.
+fn open_node(mut nodes: Vec<JsonNode>, kind: JsonKind, from: u64) -> u64 fails { JsonBad } {
+    if nodes.len() >= JSON_NODE_LIMIT {
+        fail JsonBad.TooManyValues
+    }
+    nodes.push(JsonNode { kind: kind, from: from, to: from, next: 0u64 })
+    nodes.len() - 1u64
+}
+
+fn close_node(mut nodes: Vec<JsonNode>, index: u64, to: u64) {
+    nodes[index].to = to
+    nodes[index].next = nodes.len()
+}
+
+/// `depth` counts the containers around this value.
+fn read_value(body: [u8], mut at: u64, mut nodes: Vec<JsonNode>, depth: u64) -> () fails { JsonBad } {
+    skip_space(body, mut at)
+    let byte = peek(body, at)?
+    if byte == 0x7bu8 {
+        read_object(body, mut at, mut nodes, depth)?
+    } else if byte == 0x5bu8 {
+        read_array(body, mut at, mut nodes, depth)?
+    } else if byte == 0x22u8 {
+        read_string(body, mut at, mut nodes)?
+    } else if byte == 0x2du8 || is_digit(byte) {
+        read_number(body, mut at, mut nodes)?
+    } else if byte == 0x74u8 {
+        read_literal(body, mut at, mut nodes, "true")?
+    } else if byte == 0x66u8 {
+        read_literal(body, mut at, mut nodes, "false")?
+    } else if byte == 0x6eu8 {
+        read_literal(body, mut at, mut nodes, "null")?
+    } else {
+        fail JsonBad.Unexpected
+    }
+}
+
+fn read_object(body: [u8], mut at: u64, mut nodes: Vec<JsonNode>, depth: u64) -> () fails { JsonBad } {
+    if depth >= JSON_DEPTH_LIMIT {
+        fail JsonBad.TooDeep
+    }
+    let object = open_node(mut nodes, JsonKind.Object, at)?
+    at = at + 1u64
+    skip_space(body, mut at)
+    if peek(body, at)? == 0x7du8 {
+        at = at + 1u64
+        close_node(mut nodes, object, at)
+        return
+    }
+    let members = 0u64
+    while true {
+        members = members + 1u64
+        if members > JSON_MEMBER_LIMIT {
+            fail JsonBad.TooManyValues
+        }
+        skip_space(body, mut at)
+        if peek(body, at)? != 0x22u8 {
+            fail JsonBad.Unexpected
+        }
+        let key = nodes.len()
+        read_string(body, mut at, mut nodes)?
+        refuse_duplicate(body, nodes, object, key)?
+        skip_space(body, mut at)
+        if peek(body, at)? != 0x3au8 {
+            fail JsonBad.Unexpected
+        }
+        at = at + 1u64
+        read_value(body, mut at, mut nodes, depth + 1u64)?
+        skip_space(body, mut at)
+        let after = peek(body, at)?
+        at = at + 1u64
+        if after == 0x7du8 {
+            close_node(mut nodes, object, at)
+            return
+        }
+        if after != 0x2cu8 {
+            fail JsonBad.Unexpected
+        }
+    }
+}
+
+fn read_array(body: [u8], mut at: u64, mut nodes: Vec<JsonNode>, depth: u64) -> () fails { JsonBad } {
+    if depth >= JSON_DEPTH_LIMIT {
+        fail JsonBad.TooDeep
+    }
+    let array = open_node(mut nodes, JsonKind.Array, at)?
+    at = at + 1u64
+    skip_space(body, mut at)
+    if peek(body, at)? == 0x5du8 {
+        at = at + 1u64
+        close_node(mut nodes, array, at)
+        return
+    }
+    while true {
+        read_value(body, mut at, mut nodes, depth + 1u64)?
+        skip_space(body, mut at)
+        let after = peek(body, at)?
+        at = at + 1u64
+        if after == 0x5du8 {
+            close_node(mut nodes, array, at)
+            return
+        }
+        if after != 0x2cu8 {
+            fail JsonBad.Unexpected
+        }
+    }
+}
+
+/// Reads a string, checking every escape so that `decode_next` can be total.
+fn read_string(body: [u8], mut at: u64, mut nodes: Vec<JsonNode>) -> () fails { JsonBad } {
+    at = at + 1u64
+    let node = open_node(mut nodes, JsonKind.Text, at)?
+    while true {
+        let byte = peek(body, at)?
+        if byte == 0x22u8 {
+            close_node(mut nodes, node, at)
+            at = at + 1u64
+            return
+        }
+        if byte < 0x20u8 {
+            fail JsonBad.Unexpected
+        }
+        at = at + 1u64
+        if byte == 0x5cu8 {
+            check_escape(body, mut at)?
+        }
+    }
+}
+
+/// `at` is just past the backslash.
+fn check_escape(body: [u8], mut at: u64) -> () fails { JsonBad } {
+    let kind = peek(body, at)?
+    at = at + 1u64
+    if kind != 0x75u8 {
+        if simple_escape(kind).is_none() {
+            fail JsonBad.Unexpected
+        }
+        return
+    }
+    let unit = check_hex4(body, mut at)?
+    if is_low_surrogate(unit) {
+        fail JsonBad.LoneSurrogate
+    }
+    if is_high_surrogate(unit) {
+        // Only a \u escape holding the other half may follow.
+        if peek(body, at)? != 0x5cu8 {
+            fail JsonBad.LoneSurrogate
+        }
+        if peek(body, at + 1u64)? != 0x75u8 {
+            fail JsonBad.LoneSurrogate
+        }
+        at = at + 2u64
+        if !is_low_surrogate(check_hex4(body, mut at)?) {
+            fail JsonBad.LoneSurrogate
+        }
+    }
+}
+
+fn check_hex4(body: [u8], mut at: u64) -> u32 fails { JsonBad } {
+    let end = at + 4u64
+    let from = at
+    while at < end {
+        if !is_hex(peek(body, at)?) {
+            fail JsonBad.Unexpected
+        }
+        at = at + 1u64
+    }
+    hex4(body, from)
+}
+
+/// Reads a number: an optional minus, no leading zero, then the optional
+/// fraction and exponent, each of which needs at least one digit.
+fn read_number(body: [u8], mut at: u64, mut nodes: Vec<JsonNode>) -> () fails { JsonBad } {
+    let node = open_node(mut nodes, JsonKind.Number, at)?
+    if body[at] == 0x2du8 {
+        at = at + 1u64
+    }
+    if peek(body, at)? == 0x30u8 {
+        at = at + 1u64
+    } else {
+        skip_digits(body, mut at)?
+    }
+    if at < body.len() && body[at] == 0x2eu8 {
+        at = at + 1u64
+        skip_digits(body, mut at)?
+    }
+    if at < body.len() && (body[at] == 0x65u8 || body[at] == 0x45u8) {
+        at = at + 1u64
+        let sign = peek(body, at)?
+        if sign == 0x2bu8 || sign == 0x2du8 {
+            at = at + 1u64
+        }
+        skip_digits(body, mut at)?
+    }
+    close_node(mut nodes, node, at)
+}
+
+/// Skips one or more digits.
+fn skip_digits(body: [u8], mut at: u64) -> () fails { JsonBad } {
+    if !is_digit(peek(body, at)?) {
+        fail JsonBad.Unexpected
+    }
+    while at < body.len() && is_digit(body[at]) {
+        at = at + 1u64
+    }
+}
+
+fn read_literal(body: [u8], mut at: u64, mut nodes: Vec<JsonNode>, word: [u8]) -> () fails { JsonBad } {
+    let node = open_node(mut nodes, JsonKind.Literal, at)?
+    let matched = 0u64
+    while matched < word.len() {
+        if peek(body, at)? != word[matched] {
+            fail JsonBad.Unexpected
+        }
+        at = at + 1u64
+        matched = matched + 1u64
+    }
+    close_node(mut nodes, node, at)
+}
+
+/// Compares a new key with every earlier key of the same object. The comparison
+/// is on decoded text, so `"a"` and `"\u0061"` are the same key.
+fn refuse_duplicate(body: [u8], nodes: Vec<JsonNode>, object: u64, key: u64) -> () fails { JsonBad } {
+    let seen = object + 1u64
+    while seen < key {
+        if same_text(body[nodes[seen].from..nodes[seen].to], body[nodes[key].from..nodes[key].to]) {
+            fail JsonBad.DuplicateKey
+        }
+        // Past the key and its value.
+        seen = nodes[seen + 1u64].next
+    }
+}
+
+// --- decoding ------------------------------------------------------------
+
+/// Walks a checked string one decoded byte at a time.
+///
+/// A `\u` escape becomes up to four bytes of UTF-8; the ones not handed out yet
+/// wait in `pending`. Keeping them in an integer rather than a scratch array is
+/// what lets a token be decoded without a second buffer to clear.
+@derive(Copy)
+struct TextCursor {
+    at: u64
+    pending: u32
+    waiting: u64
+}
+
+fn text_cursor() -> TextCursor {
+    TextCursor { at: 0u64, pending: 0u32, waiting: 0u64 }
+}
+
+/// The next decoded byte. `raw` must be the content of a string `json_read`
+/// accepted, which is what makes every index below safe.
+fn decode_next(raw: [u8], mut cursor: TextCursor) -> Option<u8> {
+    if cursor.waiting > 0u64 {
+        cursor.waiting = cursor.waiting - 1u64
+        let shift = (cursor.waiting * 8u64).to_u32()
+        return Option.Some(((cursor.pending >> shift) & 0xffu32).to_u8())
+    }
+    if cursor.at >= raw.len() {
+        return Option.None
+    }
+    let byte = raw[cursor.at]
+    if byte != 0x5cu8 {
+        cursor.at = cursor.at + 1u64
+        return Option.Some(byte)
+    }
+    let kind = raw[cursor.at + 1u64]
+    if kind != 0x75u8 {
+        cursor.at = cursor.at + 2u64
+        return simple_escape(kind)
+    }
+    let scalar = hex4(raw, cursor.at + 2u64)
+    cursor.at = cursor.at + 6u64
+    if is_high_surrogate(scalar) {
+        let low = hex4(raw, cursor.at + 2u64)
+        cursor.at = cursor.at + 6u64
+        scalar = 0x10000u32 + ((scalar - 0xd800u32) << 10u32) + (low - 0xdc00u32)
+    }
+    if scalar < 0x80u32 {
+        return Option.Some(scalar.to_u8())
+    }
+    let last = 0x80u32 | (scalar & 0x3fu32)
+    if scalar < 0x800u32 {
+        cursor.pending = last
+        cursor.waiting = 1u64
+        return Option.Some((0xc0u32 | (scalar >> 6u32)).to_u8())
+    }
+    let third = 0x80u32 | ((scalar >> 6u32) & 0x3fu32)
+    if scalar < 0x10000u32 {
+        cursor.pending = (third << 8u32) | last
+        cursor.waiting = 2u64
+        return Option.Some((0xe0u32 | (scalar >> 12u32)).to_u8())
+    }
+    let second = 0x80u32 | ((scalar >> 12u32) & 0x3fu32)
+    cursor.pending = (second << 16u32) | (third << 8u32) | last
+    cursor.waiting = 3u64
+    Option.Some((0xf0u32 | (scalar >> 18u32)).to_u8())
+}
+
+/// Whether two checked strings decode to the same text.
+fn same_text(left: [u8], right: [u8]) -> bool {
+    let left_at = text_cursor()
+    let right_at = text_cursor()
+    while true {
+        let a = decode_next(left, mut left_at)
+        if a != decode_next(right, mut right_at) {
+            return false
+        }
+        if a.is_none() {
+            return true
+        }
+    }
+    false
+}
+
+/// The byte a one-letter escape stands for.
+fn simple_escape(kind: u8) -> Option<u8> {
+    match kind {
+        0x22u8 => Option.Some(0x22u8),
+        0x5cu8 => Option.Some(0x5cu8),
+        0x2fu8 => Option.Some(0x2fu8),
+        0x62u8 => Option.Some(0x08u8),
+        0x66u8 => Option.Some(0x0cu8),
+        0x6eu8 => Option.Some(0x0au8),
+        0x72u8 => Option.Some(0x0du8),
+        0x74u8 => Option.Some(0x09u8),
+        _ => Option.None,
+    }
+}
+
+fn is_digit(byte: u8) -> bool {
+    byte >= 0x30u8 && byte <= 0x39u8
+}
+
+fn is_hex(byte: u8) -> bool {
+    is_digit(byte) || (byte >= 0x41u8 && byte <= 0x46u8) || (byte >= 0x61u8 && byte <= 0x66u8)
+}
+
+/// Four hex digits, already checked.
+fn hex4(raw: [u8], from: u64) -> u32 {
+    let value = 0u32
+    let at = from
+    while at < from + 4u64 {
+        let byte = raw[at]
+        let digit = if is_digit(byte) {
+            byte - 0x30u8
+        } else {
+            (byte | 0x20u8) - 0x57u8
+        }
+        value = (value << 4u32) | digit.to_u32()
+        at = at + 1u64
+    }
+    value
+}
+
+fn is_high_surrogate(unit: u32) -> bool {
+    unit >= 0xd800u32 && unit <= 0xdbffu32
+}
+
+fn is_low_surrogate(unit: u32) -> bool {
+    unit >= 0xdc00u32 && unit <= 0xdfffu32
+}
+
+// --- reading fields ------------------------------------------------------
+//
+// `body` must be the bytes the document was read from.
+
+/// The value of a member of `object`, or `None` when there is no such member or
+/// `object` is not an object. `key` is plain ASCII without a backslash.
+pub fn JsonDoc.field(doc: JsonDoc, body: [u8], object: u64, key: [u8]) -> Option<u64> {
+    if doc.nodes[object].kind != JsonKind.Object {
+        return Option.None
+    }
+    let at = object + 1u64
+    while at < doc.nodes[object].next {
+        if same_text(body[doc.nodes[at].from..doc.nodes[at].to], key) {
+            return Option.Some(at + 1u64)
+        }
+        at = doc.nodes[at + 1u64].next
+    }
+    Option.None
+}
+
+/// The first element of `array`.
+pub fn JsonDoc.first(doc: JsonDoc, array: u64) -> Option<u64> {
+    if doc.nodes[array].kind != JsonKind.Array || doc.nodes[array].next == array + 1u64 {
+        return Option.None
+    }
+    Option.Some(array + 1u64)
+}
+
+/// A member that is a non-empty string. Every field a login needs is one, and an
+/// empty token is as useless as a missing one, so both read as `None`.
+pub fn JsonDoc.text_field(doc: JsonDoc, body: [u8], object: u64, key: [u8]) -> Option<u64> {
+    let node = match JsonDoc.field(doc, body, object, key) {
+        Option.Some(found) => found,
+        Option.None => return Option.None,
+    }
+    if doc.nodes[node].kind != JsonKind.Text || doc.nodes[node].from == doc.nodes[node].to {
+        return Option.None
+    }
+    Option.Some(node)
+}
+
+/// A member that is a plain unsigned integer. Anything else (a sign, a fraction,
+/// an exponent, a quoted number, a value past 64 bits) reads as `None`.
+pub fn JsonDoc.u64_field(doc: JsonDoc, body: [u8], object: u64, key: [u8]) -> Option<u64> {
+    let node = match JsonDoc.field(doc, body, object, key) {
+        Option.Some(found) => found,
+        Option.None => return Option.None,
+    }
+    if doc.nodes[node].kind != JsonKind.Number {
+        return Option.None
+    }
+    let max = 18446744073709551615u64
+    let value = 0u64
+    let at = doc.nodes[node].from
+    while at < doc.nodes[node].to {
+        if !is_digit(body[at]) {
+            return Option.None
+        }
+        let digit = (body[at] - 0x30u8).to_u64()
+        if value > (max - digit) / 10u64 {
+            return Option.None
+        }
+        value = value * 10u64 + digit
+        at = at + 1u64
+    }
+    Option.Some(value)
+}
+
+/// Decodes a string value straight into a `Secret` of its own.
+///
+/// Decoding never lengthens a string, so its raw length is always room enough:
+/// this cannot fail, which is why a parser looks up every field first and builds
+/// its secrets last.
+pub fn JsonDoc.secret(doc: JsonDoc, body: [u8], node: u64) -> Secret {
+    let raw = body[doc.nodes[node].from..doc.nodes[node].to]
+    let out = Secret.with_room(raw.len())
+    let cursor = text_cursor()
+    while decode_next(raw, mut cursor) is .Some(byte) {
+        Secret.append_byte(mut out, byte)
+    }
+    out
+}
+
+/// Decodes a string value that is *not* a credential: a user code, a profile
+/// name, a user hash. The result is an ordinary `str` and cannot be cleared.
+pub fn JsonDoc.public_text(doc: JsonDoc, body: [u8], node: u64) -> str {
+    let raw = body[doc.nodes[node].from..doc.nodes[node].to]
+    let out = Vec.new<u8>()
+    let cursor = text_cursor()
+    while decode_next(raw, mut cursor) is .Some(byte) {
+        out.push(byte)
+    }
+    // The document is valid UTF-8 and holds no lone surrogate, so this is too.
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Whether a string value decodes to exactly `text`, which is plain ASCII without
+/// a backslash.
+pub fn JsonDoc.text_is(doc: JsonDoc, body: [u8], node: u64, text: [u8]) -> bool {
+    same_text(body[doc.nodes[node].from..doc.nodes[node].to], text)
+}

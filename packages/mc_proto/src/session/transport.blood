@@ -77,57 +77,361 @@ pub layer Wire.Memory: Wire {
     }
 }
 
-pub layer Wire.Tcp: Wire needs { std.sys.Net, std.sys.Clock } {
-    fn send(link: WireLink, bytes: [u8]) -> WireSend {
-        match link {
-            .Tcp { fd } => {
-                try {
-                    std.sys.Net.send(fd, bytes)?
-                    WireSend.Sent
-                } catch {
-                    std.sys.IoError { .. } => WireSend.Failed
+/// Size of each `recv_upto` chunk when reading from a TCP socket into the
+/// caller's reusable buffer.
+const TCP_READ_BYTES: u64 = 32768u64
+/// Upper bound on waiting for socket writability when a non-blocking send hits
+/// backpressure, so a peer that stops reading cannot stall `send` forever.
+const TCP_SEND_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+/// Per-socket readiness queue reused across `Wire.Tcp.recv` calls so waiting on
+/// an idle socket never allocates or opens a fresh kqueue/epoll descriptor.
+priv struct TcpWaiter {
+    poller: std.sys.Poller
+    events: Vec<std.sys.PollEvent>
+}
+
+/// Whether a socket error means the peer is gone. Which call notices first, a
+/// read or a write, and with which of the two errors, is only a matter of timing.
+fn peer_gone(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .BrokenPipe => true,
+        .Other { code } => code == std.os.ECONNRESET,
+        _ => false,
+    }
+}
+
+fn recv_err_step(err: std.sys.IoError) -> TcpRecvStep {
+    match err.kind {
+        .WouldBlock => TcpRecvStep.WouldBlock,
+        .BrokenPipe => TcpRecvStep.Got(0u64),
+        .Other { code } => {
+            if code == std.os.EINTR {
+                TcpRecvStep.WouldBlock
+            } else if code == std.os.ECONNRESET {
+                TcpRecvStep.Got(0u64)
+            } else {
+                TcpRecvStep.Failed
+            }
+        },
+        _ => TcpRecvStep.Failed,
+    }
+}
+
+fn wait_err_outcome(err: std.sys.IoError) -> TcpWaitOutcome {
+    match err.kind {
+        .WouldBlock => TcpWaitOutcome.Interrupted,
+        .Other { code } => if code == std.os.EINTR { TcpWaitOutcome.Interrupted } else { TcpWaitOutcome.Failed },
+        _ => TcpWaitOutcome.Failed,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TcpSendStep {
+    Moved(u64)
+    WouldBlock
+    Closed
+    Failed
+}
+
+fn send_err_step(err: std.sys.IoError) -> TcpSendStep {
+    match err.kind {
+        .WouldBlock => TcpSendStep.WouldBlock,
+        .BrokenPipe => TcpSendStep.Closed,
+        .Other { code } => {
+            if code == std.os.EINTR {
+                TcpSendStep.WouldBlock
+            } else if code == std.os.ECONNRESET {
+                TcpSendStep.Closed
+            } else {
+                TcpSendStep.Failed
+            }
+        },
+        _ => TcpSendStep.Failed,
+    }
+}
+
+fn send_once(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> TcpSendStep needs { std.sys.Net } {
+    try {
+        TcpSendStep.Moved(std.sys.Net.send_from(fd, tx, from)?)
+    } catch {
+        err => send_err_step(err),
+    }
+}
+
+fn wait_writable_once(fd_raw: i32, timeout_ns: u64) -> TcpWaitOutcome needs { std.sys.Poll } {
+    let opened: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move opened {
+        .None => TcpWaitOutcome.Failed,
+        .Some(poller) => {
+            let token = std.sys.Token { raw: fd_raw.to_u64() + 1u64 }
+            let ok: bool = try {
+                std.sys.Poll.register(mut poller, fd_raw, token, std.sys.Interest.of(.Writable))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ok {
+                std.sys.Poll.close(mut poller) ?? ()
+                return TcpWaitOutcome.Failed
+            }
+            let events = Vec.with_capacity<std.sys.PollEvent>(1u64)
+            let outcome = try {
+                let n = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))?
+                if n > 0u64 {
+                    TcpWaitOutcome.Ready
+                } else if std.sys.Poller.was_interrupted(poller) {
+                    TcpWaitOutcome.Interrupted
+                } else {
+                    TcpWaitOutcome.TimedOut
+                }
+            } catch {
+                err => wait_err_outcome(err),
+            }
+            std.sys.Poll.close(mut poller) ?? ()
+            outcome
+        },
+    }
+}
+
+fn tcp_send_all(fd: std.os.Fd, bytes: [u8]) -> WireSend needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = bytes.len()
+    if total == 0u64 {
+        return WireSend.Sent
+    }
+    let tx = std.bytes.Bytes.with_capacity(total)
+    tx.push_bytes(bytes)
+    let sent = 0u64
+    let start = std.sys.Clock.now()
+    let fd_raw = fd.borrow().raw_fd()
+    let result = WireSend.Sent
+    let done = false
+    while !done && sent < total {
+        match send_once(fd, tx, sent) {
+            .Moved(0u64) => {
+                result = WireSend.Failed
+                done = true
+            },
+            .Moved(n) => {
+                sent = sent + n
+            },
+            .Closed => {
+                result = WireSend.Closed
+                done = true
+            },
+            .Failed => {
+                result = WireSend.Failed
+                done = true
+            },
+            .WouldBlock => {
+                let elapsed = std.sys.Clock.now() - start
+                if elapsed >= TCP_SEND_TIMEOUT_NS {
+                    result = WireSend.Failed
+                    done = true
+                } else {
+                    match wait_writable_once(fd_raw, TCP_SEND_TIMEOUT_NS - elapsed) {
+                        .Ready => (),
+                        .Interrupted => (),
+                        .TimedOut => {
+                            result = WireSend.Failed
+                            done = true
+                        },
+                        .Failed => {
+                            result = WireSend.Failed
+                            done = true
+                        },
+                    }
                 }
             },
+        }
+    }
+    result
+}
+
+fn take_waiter(
+    waiters: std.sync.Shared<std.sync.Mutex<Map<i32, TcpWaiter>>>,
+    fd_raw: i32,
+) -> Option<TcpWaiter> needs { std.sys.Poll } {
+    let existing = std.sync.Shared.with_mutex(waiters, { |mut map| map.remove(fd_raw) })
+    match move existing {
+        .Some(w) => .Some(w),
+        .None => {
+            let opened: Option<std.sys.Poller> = try {
+                .Some(std.sys.Poll.open()?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match move opened {
+                .None => .None,
+                .Some(poller) => {
+                    let token = std.sys.Token { raw: fd_raw.to_u64() + 1u64 }
+                    let ok: bool = try {
+                        std.sys.Poll.register(mut poller, fd_raw, token, std.sys.Interest.of(.Readable))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !ok {
+                        std.sys.Poll.close(mut poller) ?? ()
+                        return .None
+                    }
+                    .Some(TcpWaiter {
+                        poller: poller,
+                        events: Vec.with_capacity<std.sys.PollEvent>(1u64),
+                    })
+                },
+            }
+        },
+    }
+}
+
+fn put_waiter(
+    waiters: std.sync.Shared<std.sync.Mutex<Map<i32, TcpWaiter>>>,
+    fd_raw: i32,
+    move waiter: TcpWaiter,
+) {
+    let replaced = std.sync.Shared.with_mutex(waiters, { |mut map| map.insert(fd_raw, move waiter) })
+    // Map.insert returns Option<TcpWaiter>; nothing else inserts for the same
+    // live fd, and discarding an evicted entry is safe here.
+    let _ = replaced
+}
+
+fn drop_waiter(
+    waiters: std.sync.Shared<std.sync.Mutex<Map<i32, TcpWaiter>>>,
+    fd_raw: i32,
+) needs { std.sys.Poll } {
+    let removed = std.sync.Shared.with_mutex(waiters, { |mut map| map.remove(fd_raw) })
+    if removed is .Some(waiter) {
+        let poller = waiter.poller
+        std.sys.Poll.close(mut poller) ?? ()
+    }
+}
+
+fn recv_once(fd: std.os.Fd, mut into: Vec<u8>) -> TcpRecvStep needs { std.sys.Net } {
+    let taken = std.mem.take(mut into)
+    let buf = std.bytes.Bytes.from_vec(move taken)
+    let step = try {
+        let n = std.sys.Net.recv_upto(fd, mut buf, TCP_READ_BYTES)?
+        TcpRecvStep.Got(n)
+    } catch {
+        err => recv_err_step(err),
+    }
+    into = std.bytes.Bytes.into_vec(move buf)
+    step
+}
+
+fn wait_readable(
+    waiters: std.sync.Shared<std.sync.Mutex<Map<i32, TcpWaiter>>>,
+    fd_raw: i32,
+    timeout_ns: u64,
+) -> TcpWaitOutcome needs { std.sys.Poll } {
+    match take_waiter(waiters, fd_raw) {
+        .None => TcpWaitOutcome.Failed,
+        .Some(waiter) => {
+            waiter.events.clear()
+            let poller = waiter.poller
+            let events = waiter.events
+            let outcome = try {
+                let n = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))?
+                if n > 0u64 {
+                    TcpWaitOutcome.Ready
+                } else if std.sys.Poller.was_interrupted(poller) {
+                    TcpWaitOutcome.Interrupted
+                } else {
+                    TcpWaitOutcome.TimedOut
+                }
+            } catch {
+                err => wait_err_outcome(err),
+            }
+            waiter.poller = poller
+            waiter.events = events
+            match outcome {
+                .Failed => std.sys.Poll.close(mut waiter.poller) ?? (),
+                _ => put_waiter(waiters, fd_raw, move waiter),
+            }
+            outcome
+        },
+    }
+}
+
+fn tcp_recv_loop(
+    fd: std.os.Fd,
+    waiters: std.sync.Shared<std.sync.Mutex<Map<i32, TcpWaiter>>>,
+    timeout_ns: u64,
+    mut into: Vec<u8>,
+) -> WireRecv needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let fd_raw = fd.borrow().raw_fd()
+    let result = WireRecv.Timeout
+    let done = false
+    while !done {
+        let step = recv_once(fd, mut into)
+        match step {
+            .Got(0u64) => {
+                result = WireRecv.Closed
+                done = true
+            },
+            .Got(_) => {
+                result = WireRecv.Data
+                done = true
+            },
+            .Failed => {
+                result = WireRecv.Failed
+                done = true
+            },
+            .WouldBlock => {
+                let elapsed = std.sys.Clock.now() - start
+                if elapsed >= timeout_ns {
+                    result = WireRecv.Timeout
+                    done = true
+                } else {
+                    let remaining = timeout_ns - elapsed
+                    match wait_readable(waiters, fd_raw, remaining) {
+                        .Ready => (),
+                        .Interrupted => (),
+                        .TimedOut => {
+                            result = WireRecv.Timeout
+                            done = true
+                        },
+                        .Failed => {
+                            result = WireRecv.Failed
+                            done = true
+                        },
+                    }
+                }
+            },
+        }
+    }
+    result
+}
+
+pub layer Wire.Tcp: Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let waiters: std.sync.Shared<std.sync.Mutex<Map<i32, TcpWaiter>>> =
+        std.sync.Shared.new_mutex<Map<i32, TcpWaiter>>(Map.new<i32, TcpWaiter>())
+
+    fn send(link: WireLink, bytes: [u8]) -> WireSend {
+        match link {
+            .Tcp { fd } => tcp_send_all(fd, bytes),
             _ => WireSend.Failed,
         }
     }
     fn recv(link: WireLink, timeout_ns: u64, mut into: Vec<u8>) -> WireRecv {
         match link {
-            .Tcp { fd } => {
-                let start = std.sys.Clock.now()
-                loop {
-                    let buf = std.bytes.Bytes.with_capacity(65536u64)
-                    let step = try {
-                        let n = std.sys.Net.recv_upto(fd, mut buf, 65536u64)?
-                        TcpRecvStep.Got(n)
-                    } catch {
-                        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => TcpRecvStep.WouldBlock,
-                        std.sys.IoError { .. } => TcpRecvStep.Failed,
-                    }
-                    let chunk = std.bytes.Bytes.into_vec(move buf)
-                    match step {
-                        .Got(0u64) => return WireRecv.Closed,
-                        .Got(n) => {
-                            into.push_bytes(chunk.slice(0u64, n))
-                            return WireRecv.Data
-                        },
-                        .WouldBlock => (),
-                        .Failed => return WireRecv.Failed,
-                    }
-                    let now = std.sys.Clock.now()
-                    let elapsed = now - start
-                    if elapsed >= timeout_ns { return WireRecv.Timeout }
-                    let remaining = timeout_ns - elapsed
-                    let slice = if remaining < 1_000_000u64 { remaining } else { 1_000_000u64 }
-                    std.sys.Clock.sleep(std.time.nanos(slice))
-                }
-            },
+            .Tcp { fd } => tcp_recv_loop(fd, waiters, timeout_ns, mut into),
             _ => WireRecv.Failed,
         }
     }
     fn close(move link: WireLink) -> () {
         match link {
-            .Tcp { fd } => std.sys.Net.close_quiet(move fd),
+            .Tcp { fd } => {
+                let fd_raw = fd.borrow().raw_fd()
+                drop_waiter(waiters, fd_raw)
+                std.sys.Net.close_quiet(move fd)
+            },
             .Memory { tx, rx } => {
                 std.sync.Sink.close(tx)
                 std.sync.Sink.release(move tx)
@@ -135,6 +439,14 @@ pub layer Wire.Tcp: Wire needs { std.sys.Net, std.sys.Clock } {
             },
         }
     }
+}
+
+@derive(Copy, Eq)
+priv enum TcpWaitOutcome {
+    Ready
+    TimedOut
+    Interrupted
+    Failed
 }
 
 @derive(Copy, Eq)

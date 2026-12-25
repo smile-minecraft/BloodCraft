@@ -13,7 +13,7 @@
 # during a Docker build is never checked.
 set -eu
 
-binary=${1:-/usr/local/bin/mcbot}
+binary=${1:-/usr/local/bin/bloodcraft}
 
 if [ ! -x "$binary" ]; then
     echo "smoke-cli: $binary is missing or not executable" >&2

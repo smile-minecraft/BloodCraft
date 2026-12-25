@@ -3,110 +3,284 @@ namespace mc_mcp
 /// Size of one stdin read chunk. Lines are assembled here, so a read never
 /// allocates more than this on top of the capped line buffer.
 const STDIO_CHUNK_BYTES: u64 = 4096u64
+/// The most one write hands to standard output. A pipe that reports room takes
+/// at least this much (PIPE_BUF) without blocking.
+const STDIO_PIECE_BYTES: u64 = 512u64
+/// How long a client may leave the server's output unread before the server
+/// gives up on it, and how long it still may once the server is ending.
+const STDIO_STALL_MS: u64 = 10_000u64
+const STDIO_LAST_MS: u64 = 1_000u64
+
+/// Responses waiting for standard output above which no more input is read. A
+/// client that sends without reading is then held up itself.
+const STDIO_BACKLOG: u64 = 128u64
+
+/// Standard output. One thread writes it, so a client that reads slowly holds up
+/// neither the input nor a signal.
+struct Outlet {
+    lines: std.sync.Channel<std.bytes.Bytes>
+    /// True once a write failed. Nothing is written after that, because half a
+    /// line may be out already.
+    broken: std.sync.Shared<std.sync.Atomic<bool>>
+    ending: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+fn Outlet.new() -> Outlet {
+    Outlet {
+        lines: std.sync.Channel.new(0u64),
+        broken: std.sync.Shared.new(std.sync.Atomic.new(false)),
+        ending: std.sync.Shared.new(std.sync.Atomic.new(false)),
+    }
+}
+
+fn Outlet.release(move out: Outlet) {
+    let Outlet { lines, broken, ending } = out
+    std.sync.Channel.release(move lines)
+    std.sync.Shared.release(move broken)
+    std.sync.Shared.release(move ending)
+}
+
+priv fn is_set(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(flag) { f => f.load(std.sync.Ordering.Acquire) }
+}
+
+priv fn set_flag(flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with(flag) { f => f.store(true, std.sync.Ordering.Release) }
+}
+
+/// Writes responses, one to a line, until the channel closes.
+priv fn stdio_writer(
+    lines: std.sync.Channel<std.bytes.Bytes>, broken: std.sync.Shared<std.sync.Atomic<bool>>,
+    ending: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Stdio, std.sys.Poll } {
+    loop {
+        let line = try {
+            std.sync.Channel.recv(lines)?
+        } catch {
+            std.sync.ChannelClosed { .. } => return
+        }
+        line.push_byte('\n')
+        if !is_set(broken) && !write_pieces(ending, line.view_of()) {
+            set_flag(broken)
+        }
+    }
+}
+
+/// Writes all of `bytes` as the client reads it. A client that stops reading
+/// must not hold the server for good, so no piece goes out before there is room
+/// for it.
+priv fn write_pieces(ending: std.sync.Shared<std.sync.Atomic<bool>>, bytes: [u8]) -> bool needs { std.sys.Stdio, std.sys.Poll } {
+    let at = 0u64
+    let stalled_ms = 0u64
+    while at < bytes.len() {
+        if !stream_ready(1i32, true, LOOP_WAIT_MS) {
+            stalled_ms = stalled_ms + LOOP_WAIT_MS
+            if stalled_ms >= (if is_set(ending) { STDIO_LAST_MS } else { STDIO_STALL_MS }) {
+                return false
+            }
+            continue
+        }
+        stalled_ms = 0u64
+        let end = if at + STDIO_PIECE_BYTES < bytes.len() { at + STDIO_PIECE_BYTES } else { bytes.len() }
+        let written: bool = try {
+            std.sys.Stdio.write_out(bytes[at..end])?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !written {
+            return false
+        }
+        at = end
+    }
+    true
+}
 
 /// Serves MCP over newline-delimited JSON-RPC on standard input and output
-/// with the default server policy. Returns 0 on a clean end of input and 2
-/// when reading or writing the transport fails.
-pub fn serve_stdio(options: ServerOptions) -> u8 needs { BotBackend, std.sys.Stdio } {
+/// with the default server policy; see [[serve_stdio_with]].
+pub fn serve_stdio(options: ServerOptions) -> u8
+    needs { BotBackend, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
     serve_stdio_with(TransportConfig { options })
 }
 
 /// Serves MCP over stdio with explicit transport limits and server options.
 /// Each input line is one JSON-RPC message; blank lines are ignored, malformed
 /// messages get a JSON-RPC parse error, and lines beyond the payload limit get
-/// an invalid-request error without growing the buffer further.
-pub fn serve_stdio_with(config: TransportConfig) -> u8 needs { BotBackend, std.sys.Stdio } {
-    let chunk = std.bytes.Bytes.with_capacity(STDIO_CHUNK_BYTES)
-    let line = std.bytes.Bytes.with_capacity(1024u64)
-    let discarding = false
-    loop {
-        chunk.clear()
-        let n = try {
-            std.sys.Stdio.read_in_max(mut chunk, STDIO_CHUNK_BYTES)?
-        } catch {
-            std.sys.IoError { .. } => {
-                return 2u8
-            }
-        }
-        if n == 0u64 {
-            if discarding {
-                let oversize = error_response(jsonrpc.RpcError.invalid_request_msg("payload exceeds maximum size"))
-                if !write_line(oversize.view_of()) {
-                    return 2u8
-                }
-            } else {
-                trim_trailing_cr(mut line)
-                if line.len() > 0u64 {
-                    if !answer_line(line, config) {
-                        return 2u8
-                    }
-                }
-            }
-            return 0u8
-        }
-        let bytes = chunk.view_of()
-        let at = 0u64
-        while at < bytes.len() {
-            let b = bytes[at]
-            if b == '\n' {
-                if discarding {
-                    discarding = false
-                    line.clear()
-                    let oversize = error_response(jsonrpc.RpcError.invalid_request_msg("payload exceeds maximum size"))
-                    if !write_line(oversize.view_of()) {
-                        return 2u8
-                    }
-                } else {
-                    trim_trailing_cr(mut line)
-                    if line.len() > 0u64 {
-                        if !answer_line(line, config) {
-                            return 2u8
-                        }
-                    }
-                    line.clear()
-                }
-            } else if !discarding {
-                if line.len() < config.limits.max_payload_bytes {
-                    line.push_byte(b)
-                } else if line.len() == config.limits.max_payload_bytes && b == '\r' {
-                    // The CR of a CRLF ending is not payload, so a line of
-                    // exactly max_payload_bytes still fits before it.
-                    line.push_byte(b)
-                } else {
-                    discarding = true
-                    line.clear()
-                }
-            }
-            at = at + 1u64
-        }
-    }
-}
-
-/// Drops the carriage return of a CRLF line ending before decoding.
-priv fn trim_trailing_cr(mut line: std.bytes.Bytes) {
-    if line.len() > 0u64 && line.byte(line.len() - 1u64) == '\r' {
-        line.truncate(line.len() - 1u64)
-    }
-}
-
-/// Handles one complete line and writes its response, if it has one. Returns
-/// false when the response could not be written.
-priv fn answer_line(line: std.bytes.Bytes, config: TransportConfig) -> bool needs { BotBackend, std.sys.Stdio } {
-    match handle_payload(line.view_of(), config) {
-        .None => true,
-        .Some(response) => write_line(response.view_of()),
-    }
-}
-
-/// Writes one response line to standard output.
-priv fn write_line(payload: [u8]) -> bool needs { std.sys.Stdio } {
-    let out = std.bytes.Bytes.with_capacity(payload.len() + 1u64)
-    out.push_bytes(payload)
-    out.push_byte('\n')
-    try {
-        std.sys.Stdio.write_out(out.view_of())?
-        true
+/// an invalid-request error without growing the buffer further. Tool calls run
+/// side by side, so their responses may leave in another order.
+///
+/// The end of the input, SIGINT and SIGTERM end the server: every bot is let
+/// go, the calls under way are answered, and it returns 0. It returns 2 when
+/// reading or writing the transport fails.
+pub fn serve_stdio_with(config: TransportConfig) -> u8
+    needs { BotBackend, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
+    // Before any thread starts, so that every thread leaves the signals to it.
+    let opened: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([.Int, .Term])?)
     } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { .. } => .None
     }
+    let .Some(watcher) = move opened else { return 2u8 }
+    defer close_watcher(move watcher)
+    let crew = Crew.new()
+    let out = Outlet.new()
+    let code = 0u8
+    let from_file = input_is_file()
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let writer = fork { stdio_writer(out.lines, out.broken, out.ending) }
+        let input = LineReader.new()
+        let reading = true
+        while reading {
+            if told_to_end(watcher) {
+                break
+            }
+            if is_set(out.broken) {
+                code = 2u8
+                break
+            }
+            if out.lines.len() > STDIO_BACKLOG {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                continue
+            }
+            if !(from_file || stream_ready(0i32, false, LOOP_WAIT_MS)) {
+                continue
+            }
+            match input.read(config.limits.max_payload_bytes) {
+                .Failed => {
+                    code = 2u8
+                    reading = false
+                }
+                .More => (),
+                .End => {
+                    reading = false
+                }
+            }
+            for line in input.take() {
+                let answer: Option<std.bytes.Bytes> = match line {
+                    .TooLong => .Some(error_response(jsonrpc.RpcError.invalid_request_msg("payload exceeds maximum size"))),
+                    .Whole { bytes } => match decode_payload(bytes, config) {
+                        .Err(refusal) => .Some(refusal),
+                        .Ok(incoming) => if holds_tool_call(incoming) {
+                            crew.take(move incoming, "")
+                        } else {
+                            handle_incoming(incoming, config)
+                        },
+                    },
+                }
+                if answer is .Some(response) {
+                    let _ = out.lines.try_send(response)
+                }
+                // One worker for each call under way. They stay for the next.
+                while workers.len_linear() < crew.count() {
+                    workers.push_linear(fork { stdio_worker(crew.jobs, crew.open, out.lines, config) })
+                }
+            }
+        }
+        set_flag(out.ending)
+        std.sync.Channel.close(crew.jobs)
+        crew.settle()
+        Vec.drain_with(move workers) { move worker => std.tasks.Task.join_ok(move worker) }
+        // Every answer is in the channel now; the writer empties it and ends.
+        std.sync.Channel.close(out.lines)
+        std.tasks.Task.join_ok(move writer)
+    }
+    if is_set(out.broken) {
+        code = 2u8
+    }
+    crew.release()
+    out.release()
+    code
+}
+
+/// Answers tool calls until the loop is over.
+priv fn stdio_worker(
+    jobs: std.sync.Channel<Job>, open: std.sync.Shared<std.sync.Atomic<u64>>,
+    lines: std.sync.Channel<std.bytes.Bytes>, config: TransportConfig,
+) needs { BotBackend } {
+    while await_job(jobs) is .Some(job) {
+        if handle_incoming(job.incoming, config) is .Some(response) {
+            let _ = lines.try_send(response)
+        }
+        job_done(open)
+    }
+}
+
+/// One line of input.
+priv enum InputLine {
+    Whole { bytes: Vec<u8> }
+    TooLong
+}
+
+priv enum ReadEnd {
+    More
+    End
+    Failed
+}
+
+/// Splits standard input into lines no longer than the payload limit.
+priv struct LineReader {
+    line: std.bytes.Bytes
+    /// Inside a line that is too long, up to its end.
+    discarding: bool
+    ready: Vec<InputLine>
+}
+
+priv fn LineReader.new() -> LineReader {
+    LineReader { line: std.bytes.Bytes.with_capacity(1024u64), discarding: false, ready: [] }
+}
+
+/// The whole lines read since the last call.
+priv fn LineReader.take(mut r: LineReader) -> Vec<InputLine> {
+    let lines = r.ready.clone()
+    r.ready.clear()
+    lines
+}
+
+/// Reads once. The end of the input also ends a line that has no newline.
+priv fn LineReader.read(mut r: LineReader, max_bytes: u64) -> ReadEnd needs { std.sys.Stdio } {
+    let chunk = std.bytes.Bytes.with_capacity(STDIO_CHUNK_BYTES)
+    let n = try {
+        std.sys.Stdio.read_in_max(mut chunk, STDIO_CHUNK_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return .Failed
+        }
+    }
+    if n == 0u64 {
+        r.finish()
+        return .End
+    }
+    for b in chunk.view_of() {
+        if b == '\n' {
+            r.finish()
+        } else if !r.discarding {
+            // The CR of a CRLF ending is not payload, so a line of exactly
+            // max_payload_bytes still fits before it.
+            if r.line.len() < max_bytes || r.line.len() == max_bytes && b == '\r' {
+                r.line.push_byte(b)
+            } else {
+                r.discarding = true
+                r.line.clear()
+            }
+        }
+    }
+    .More
+}
+
+/// Ends the current line. A blank one is dropped.
+priv fn LineReader.finish(mut r: LineReader) {
+    if r.discarding {
+        r.discarding = false
+        r.ready.push(.TooLong)
+    } else {
+        // Drops the carriage return of a CRLF line ending before decoding.
+        if r.line.len() > 0u64 && r.line.byte(r.line.len() - 1u64) == '\r' {
+            r.line.truncate(r.line.len() - 1u64)
+        }
+        if r.line.len() > 0u64 {
+            r.ready.push(.Whole { bytes: r.line.view_of().to_vec() })
+        }
+    }
+    r.line.clear()
 }

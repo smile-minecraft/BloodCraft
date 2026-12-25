@@ -9,7 +9,7 @@ namespace mc_cli
 // stateless layer over the read-only mc_render services, so two runs on two
 // machines see the same world.
 
-/// Size of the image `mcbot render-selftest` encodes: small enough to render
+/// Size of the image `bloodcraft render-selftest` encodes: small enough to render
 /// on a CPU in a few milliseconds, wide enough that the wall, the entity box
 /// and the particles each cover several pixels.
 pub const SELFTEST_WIDTH: u32 = 32u32

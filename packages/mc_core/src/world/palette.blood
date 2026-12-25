@@ -102,3 +102,20 @@ pub fn Palette.appended(move p: Palette, state: u32) -> (Palette, u64) {
         .Direct => (Palette.Direct, 0u64),
     }
 }
+
+/// Whether the palette names a state in `lo..=hi`. A direct palette names every
+/// state.
+pub fn Palette.names_any(p: Palette, lo: u32, hi: u32) -> bool {
+    match p {
+        .Single { state } => state >= lo && state <= hi,
+        .Indirect { entries } => {
+            for state in entries {
+                if state >= lo && state <= hi {
+                    return true
+                }
+            }
+            false
+        }
+        .Direct => true,
+    }
+}

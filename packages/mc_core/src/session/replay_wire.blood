@@ -1,0 +1,204 @@
+namespace mc_core
+
+// Feeding a recording back to the session loop: the transport and the clock a
+// replay runs on.
+//
+// A replay is the same loop a live run uses, so the frames must arrive through a
+// real [[mc_proto.Wire]] and the clock must move the way a real one did. Both are
+// layers over one shared [[ReplayState]]:
+//
+//   replay  frames from the recording, handed out at the tick they arrived at
+//   clock   virtual time, advanced by every wait the loop asks for
+//
+// The two read the same timeline, which is what makes the ordering exact: the
+// loop is told "no frame yet, wait 16 ms", time moves 16 ms, and the frame that
+// was recorded after that tick is the one it gets next.
+
+/// Why a replay's transport was asked for a frame it does not have.
+pub const REPLAY_STATE_OK: u8 = 0u8
+pub const REPLAY_STATE_EXHAUSTED: u8 = 1u8
+
+/// The shared timeline a replay's transport and clock both read.
+///
+/// Armed once before the loop starts and read by both layers afterwards, so it is
+/// a service rather than an argument: a layer cannot take a live handle from a
+/// caller that also keeps it.
+pub shareable service ReplayState {
+    /// Arms the timeline: the recorded frames and the tick period they are
+    /// stamped in. Resets the cursor and the clock to zero.
+    fn arm(frames: Vec<Vec<u8>>, stamps: Vec<u32>, tick_ns: u64) -> ()
+    /// The virtual clock's reading in nanoseconds.
+    fn now_ns() -> u64
+    /// Advances the clock and hands back every frame whose tick has arrived.
+    /// `limit_ns` is the furthest the clock may move before it returns.
+    fn advance(limit_ns: u64) -> Vec<Vec<u8>>
+    /// Notes bytes the client wrote, for the report.
+    fn note_sent(bytes: [u8]) -> ()
+    /// Bytes the client has written so far.
+    fn sent_total() -> u64
+    /// Frames handed out so far.
+    fn frames_out() -> u64
+    /// Frames the recording held.
+    fn frames_total() -> u64
+    /// Drops the recording and stops the clock. Call once the replay ended, so
+    /// a later replay in the same process starts from nothing.
+    fn disarm() -> ()
+}
+
+/// The replay's own timeline, held in memory for the length of one replay of one
+/// recording. `arm` resets it, so one process can replay several recordings.
+pub layer ReplayState.Memory: ReplayState {
+    let frames: std.sync.Shared<std.sync.Mutex<std.Vec<Vec<u8>>>> =
+        std.sync.Shared.new_mutex<std.Vec<Vec<u8>>>(Vec.new<Vec<u8>>())
+    let stamps: std.sync.Shared<std.sync.Mutex<std.Vec<u32>>> =
+        std.sync.Shared.new_mutex<std.Vec<u32>>(Vec.new<u32>())
+    let cursor: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let clock: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let period: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let sent: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn arm(list: Vec<Vec<u8>>, stamp_list: Vec<u32>, tick_ns: u64) -> () {
+        std.sync.Shared.with_mutex(frames, { |mut held| held = list.clone() })
+        std.sync.Shared.with_mutex(stamps, { |mut held| held = stamp_list.clone() })
+        std.sync.Shared.with_mutex(cursor, { |mut at| at = 0u64 })
+        std.sync.Shared.with_mutex(clock, { |mut now| now = 0u64 })
+        std.sync.Shared.with_mutex(period, { |mut p| p = tick_ns })
+        std.sync.Shared.with_mutex(sent, { |mut n| n = 0u64 })
+        ()
+    }
+
+    fn now_ns() -> u64 {
+        std.sync.Shared.with_mutex(clock, { |now| now })
+    }
+
+    fn advance(limit_ns: u64) -> Vec<Vec<u8>> {
+        let out = Vec.new<Vec<u8>>()
+        let period = std.sync.Shared.with_mutex(period, { |p| p })
+        let total = std.sync.Shared.with_mutex(frames, { |held| held.len() })
+        let at = std.sync.Shared.with_mutex(cursor, { |c| c })
+        let now = std.sync.Shared.with_mutex(clock, { |n| n })
+        // One frame at a time: a recording holds tens of thousands of them and
+        // copying the list on every wait would make a replay cost the square of
+        // its length.
+        let waiting = at
+        while waiting < total {
+            let stamp = std.sync.Shared.with_mutex(stamps, { |held| held[waiting] })
+            if now < std.u32.to_u64(stamp) * period {
+                break
+            }
+            out.push(std.sync.Shared.with_mutex(frames, { |held| held[waiting].clone() }))
+            waiting = waiting + 1u64
+        }
+        // Time moves on only when nothing was handed out: up to the next
+        // frame's arrival, or as far as the caller's wait allows, whichever
+        // comes first. The ticks in between fire on the loop's next pass, which
+        // is what keeps a frame behind the tick it was recorded after.
+        if out.len() == 0u64 && limit_ns > 0u64 {
+            if waiting < total {
+                let due = std.u32.to_u64(std.sync.Shared.with_mutex(stamps, { |held| held[waiting] })) * period
+                let gap = due - now
+                now = now + (if gap < limit_ns { gap } else { limit_ns })
+            } else {
+                now = now + limit_ns
+            }
+        }
+        std.sync.Shared.with_mutex(cursor, { |mut c| c = waiting })
+        std.sync.Shared.with_mutex(clock, { |mut n| n = now })
+        out
+    }
+
+    fn note_sent(bytes: [u8]) -> () {
+        std.sync.Shared.with_mutex(sent, { |mut n| n = n + bytes.len() })
+        ()
+    }
+
+    fn sent_total() -> u64 {
+        std.sync.Shared.with_mutex(sent, { |n| n })
+    }
+
+    fn frames_out() -> u64 {
+        std.sync.Shared.with_mutex(cursor, { |n| n })
+    }
+
+    fn frames_total() -> u64 {
+        std.sync.Shared.with_mutex(frames, { |held| held.len() })
+    }
+
+    fn disarm() -> () {
+        std.sync.Shared.with_mutex(frames, { |mut held| held = Vec.new<Vec<u8>>() })
+        std.sync.Shared.with_mutex(stamps, { |mut held| held = Vec.new<u32>() })
+        std.sync.Shared.with_mutex(cursor, { |mut at| at = 0u64 })
+        std.sync.Shared.with_mutex(clock, { |mut now| now = 0u64 })
+        ()
+    }
+}
+
+/// The transport a replay runs on: it hands out the recorded frames whose tick
+/// has arrived, and drops everything the client writes.
+pub layer Wire.Replay: mc_proto.Wire needs { ReplayState } {
+    fn send(link: mc_proto.WireLink, bytes: [u8]) -> mc_proto.WireSend {
+        ReplayState.note_sent(bytes)
+        mc_proto.WireSend.Sent
+    }
+    fn recv(link: mc_proto.WireLink, timeout_ns: u64, mut into: Vec<u8>) -> mc_proto.WireRecv {
+        // A recorded session ended where its frames ended; once the budget is
+        // spent with nothing left, the replay is over exactly as the socket
+        // closing ended the live run.
+        let waiting = ReplayState.advance(timeout_ns)
+        let any = false
+        for frame in waiting {
+            into.push_bytes(frame.view_of())
+            any = true
+        }
+        if any {
+            return mc_proto.WireRecv.Data
+        }
+        mc_proto.WireRecv.Timeout
+    }
+    fn close(move link: mc_proto.WireLink) -> () {
+        // The replay owns no endpoint: a recorded session's endpoint is already
+        // gone, so the handle is consumed rather than closed.
+        match link {
+            .Memory { tx, rx } => {
+                std.sync.Sink.release(move tx)
+                std.sync.Receiver.release(move rx)
+            },
+            .Tcp { fd } => {
+                let raw = std.os.into_raw(move fd)
+                let _leaked = raw
+            },
+        }
+    }
+}
+
+/// The clock a replay runs on: virtual time from the shared timeline.
+pub layer std.sys.Clock.Replay: std.sys.Clock needs { ReplayState } {
+    fn now() -> u64 {
+        ReplayState.now_ns()
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: std.u64.to_i64(ReplayState.now_ns()) }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0i64
+    }
+    fn sleep(d: std.time.Duration) {
+        if d.ns > 0i64 {
+            let _ = ReplayState.advance(std.i64.to_u64(d.ns))
+        } else {
+            ()
+        }
+    }
+}
+
+/// The frames and stamps a recording holds, ready to arm a replay with.
+pub fn replay_frames_of(body: TraceBody) -> (Vec<Vec<u8>>, Vec<u32>) {
+    let frames = Vec.with_capacity<Vec<u8>>(body.frames.len())
+    let stamps = Vec.with_capacity<u32>(body.frames.len())
+    for frame in body.frames {
+        frames.push(frame.bytes.clone())
+        stamps.push(frame.ticks_before)
+    }
+    (frames, stamps)
+}

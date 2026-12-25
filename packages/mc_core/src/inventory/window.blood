@@ -126,6 +126,7 @@ pub fn accepts_place(kind: WindowKind, slot: WindowSlot) -> bool {
     let i = index_of(slot)
     match kind {
         .Player => true
+        .Inventory => i != 0u64
         .ChestSingle => true
         .ChestDouble => true
         .Crafting => i != 0u64
@@ -216,6 +217,27 @@ pub fn click(mut window: Window, slot: WindowSlot, how: Click) -> bool {
     true
 }
 
+/// Takes the crafting result onto the cursor and spends one item from every
+/// grid cell, the way the server does. What the result slot shows next is the
+/// server's to say, so the prediction leaves it empty. Refuses a window without
+/// a grid, an empty result and a cursor the result does not fit on.
+pub fn take_result(mut window: Window) -> bool {
+    let width = grid_width(window.kind)
+    if width == 0u64 || is_empty(window.slots[0u64]) {
+        return false
+    }
+    if !click(mut window, WindowSlot(0u64), Click.Left) {
+        return false
+    }
+    for i in 1u64..width * width + 1u64 {
+        let cell = window.slots[i]
+        if !is_empty(cell) {
+            window.slots.set(i, split(cell, 1u32).1) ?? ()
+        }
+    }
+    true
+}
+
 fn left_click(mut window: Window, i: u64, existing: Item, cursor: Item) -> bool {
     if is_empty(cursor) {
         if is_empty(existing) {
@@ -229,6 +251,13 @@ fn left_click(mut window: Window, i: u64, existing: Item, cursor: Item) -> bool 
         }
         window.slots.set(i, cursor) ?? ()
         window.cursor = empty()
+    } else if existing.id == cursor.id && !accepts_place(window.kind, WindowSlot(i)) {
+        // A take-only slot adds to the stack on the cursor, and only whole.
+        if cursor.count + existing.count > MAX_STACK {
+            return false
+        }
+        window.cursor = Item { id: cursor.id, count: cursor.count + existing.count }
+        window.slots.set(i, empty()) ?? ()
     } else if existing.id == cursor.id && existing.count < MAX_STACK {
         let merged = move_into(existing, cursor)
         window.slots.set(i, merged.0) ?? ()

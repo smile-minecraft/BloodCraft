@@ -1,0 +1,209 @@
+namespace mc_core
+
+// What happened to a bot, kept until somebody asks.
+//
+// Two things here come from people the bot does not know: chat, and whatever a
+// server puts into it. Both lists are rings, so a flood costs the oldest lines
+// and a count, never memory.
+
+/// Something a caller can wait for.
+@derive(Copy, Eq)
+pub enum Happening {
+    Chat
+    Damage
+    Death
+    Disconnect
+    Stuck
+    Particle
+}
+
+pub fn Happening.label(h: Happening) -> str {
+    match h {
+        .Chat => "chat",
+        .Damage => "damage",
+        .Death => "death",
+        .Disconnect => "disconnect",
+        .Stuck => "stuck",
+        .Particle => "particle",
+    }
+}
+
+/// The happening a name stands for, or None.
+pub fn happening_of(name: str) -> Option<Happening> {
+    for h in [Happening.Chat, Happening.Damage, Happening.Death, Happening.Disconnect, Happening.Stuck, Happening.Particle] {
+        if h.label() == name {
+            return Option.Some(h)
+        }
+    }
+    Option.None
+}
+
+/// Whether a wait for `want` is over with `got`. None waits for anything.
+fn wanted(want: Option<Happening>, got: Happening) -> bool {
+    if want is .Some(kind) { kind == got } else { true }
+}
+
+/// Happenings of one kind kept for a caller that asks late. Each kind has its
+/// own share, so chat cannot push out a death.
+pub const NOTES_KEPT: u64 = 64u64
+/// Chat lines kept for an observation.
+pub const CHAT_KEPT: u64 = 32u64
+
+/// One happening nobody has been told about yet.
+priv struct Note {
+    kind: Happening
+    tick: u32
+    detail: std.json.Value
+}
+
+/// One chat line as it arrived.
+priv struct ChatLine {
+    tick: u32
+    said: mc_proto.ChatMessage
+    own: bool
+}
+
+pub struct Journal {
+    notes: Vec<Note>
+    /// Notes that made room for newer ones, over the whole session.
+    lost: u64
+    chat: Vec<ChatLine>
+    chat_dropped: u64
+    chat_unreadable: u64
+}
+
+pub fn Journal.new() -> Journal {
+    Journal {
+        notes: Vec.new<Note>(), lost: 0u64, chat: Vec.new<ChatLine>(),
+        chat_dropped: 0u64, chat_unreadable: 0u64,
+    }
+}
+
+/// Keeps a happening until a wait picks it up.
+fn Journal.note(mut j: Journal, move note: Note) {
+    let kept = 0u64
+    let oldest: Option<u64> = Option.None
+    for i in 0u64..j.notes.len() {
+        if j.notes[i].kind == note.kind {
+            kept = kept + 1u64
+            if oldest is .None {
+                oldest = Option.Some(i)
+            }
+        }
+    }
+    if kept >= NOTES_KEPT && oldest is .Some(i) {
+        let _ = j.notes.try_remove(i)
+        j.lost = j.lost + 1u64
+    }
+    j.notes.push(move note)
+}
+
+/// Hands out the oldest happening a wait accepts. Each one is handed out once.
+fn Journal.take(mut j: Journal, want: Option<Happening>) -> Option<Note> {
+    for i in 0u64..j.notes.len() {
+        if wanted(want, j.notes[i].kind) {
+            return j.notes.try_remove(i)
+        }
+    }
+    Option.None
+}
+
+fn Journal.hear_chat(mut j: Journal, tick: u32, said: mc_proto.ChatMessage, own: bool) {
+    if j.chat.len() >= CHAT_KEPT {
+        let _ = j.chat.try_remove(0u64)
+        j.chat_dropped = j.chat_dropped + 1u64
+    }
+    j.chat.push(ChatLine { tick: tick, said: said.clone(), own: own })
+}
+
+// ── JSON ────────────────────────────────────────────────────────────────────
+// Answers leave this package as JSON values. A string goes in as a string and
+// is escaped by the encoder, so nothing a server sends can change the shape of
+// an answer.
+
+fn js(text: str) -> std.json.Value {
+    std.json.Value.Str { value: text.clone() }
+}
+
+fn jb(value: bool) -> std.json.Value {
+    std.json.Value.Bool { value: value }
+}
+
+fn jn(value: u64) -> std.json.Value {
+    std.json.Value.from_u64(value)
+}
+
+fn ji(value: i32) -> std.json.Value {
+    std.json.Value.from_i64(std.i32.to_i64(value))
+}
+
+/// A coordinate or an angle, to a thousandth. JSON has no way to write a value
+/// that is not finite, so one is null: unknown.
+fn jd(value: f64) -> std.json.Value {
+    if value - value != 0.0 {
+        return std.json.Value.Null
+    }
+    if std.f64.abs(value) > 1.0e12 {
+        return std.json.Value.from_f64(value)
+    }
+    std.json.Value.from_f64(std.f64.round(value * 1000.0) / 1000.0)
+}
+
+fn jlist(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items {
+        out.push(move item)
+    }
+    std.json.Value.List { items: move out }
+}
+
+fn jcell(p: interact.BlockPos) -> std.json.Value {
+    let o = std.json.object()
+    o.push("x", ji(p.x))
+    o.push("y", ji(p.y))
+    o.push("z", ji(p.z))
+    o.finish()
+}
+
+fn jpoint(p: interact.Vec3) -> std.json.Value {
+    let o = std.json.object()
+    o.push("x", jd(p.x))
+    o.push("y", jd(p.y))
+    o.push("z", jd(p.z))
+    o.finish()
+}
+
+fn chat_kind_name(kind: mc_proto.ChatKind) -> str {
+    match kind {
+        .System => "system",
+        .ActionBar => "action_bar",
+        .Player => "player",
+        .Disguised => "disguised",
+    }
+}
+
+fn jtext(text: Option<str>) -> std.json.Value {
+    if text is .Some(known) { js(known) } else { std.json.Value.Null }
+}
+
+/// One chat line. `sender` is null when the server named nobody.
+fn jchat(line: ChatLine, now: u32) -> std.json.Value {
+    let o = std.json.object()
+    o.push("kind", js(chat_kind_name(line.said.kind)))
+    o.push("text", js(line.said.text))
+    o.push("sender", jtext(line.said.sender))
+    o.push("sender_uuid", jtext(line.said.sender_id))
+    o.push("own", jb(line.own))
+    o.push("text_truncated", jb(line.said.truncated))
+    o.push("age_ticks", jn(std.u32.to_u64(now - line.tick)))
+    o.finish()
+}
+
+/// The recent chat with what is missing from it.
+fn Journal.chat_view(j: Journal, now: u32) -> std.json.Value {
+    let o = std.json.object()
+    o.push("lines", jlist([jchat(line, now) for line in j.chat]))
+    o.push("dropped", jn(j.chat_dropped))
+    o.push("unreadable", jn(j.chat_unreadable))
+    o.finish()
+}

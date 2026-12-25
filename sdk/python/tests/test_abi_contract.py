@@ -1,11 +1,11 @@
-"""The SDK's only job in phase 0: stay in step with ffi-thin's headers."""
+"""Verify that the Python SDK stays in step with ffi-thin's C headers."""
 
 from __future__ import annotations
 
 import pathlib
 import unittest
 
-from mcbot_sdk import (
+from bloodcraft_sdk import (
     ABI_HEADER_NAME,
     ABI_VERSION,
     SHM_ABI_HEADER_NAME,
@@ -13,6 +13,7 @@ from mcbot_sdk import (
     SHM_MAX_SLOTS,
     find_checkout,
     read_macro,
+    token_from_name,
 )
 
 CHECKOUT = find_checkout()
@@ -44,7 +45,7 @@ class HeaderContractTests(unittest.TestCase):
         self.assertIn(SHM_ABI_HEADER_NAME, names)
 
     def test_the_sdk_imports_only_the_standard_library(self) -> None:
-        source = (pathlib.Path(__file__).resolve().parents[1] / "src" / "mcbot_sdk" / "__init__.py").read_text(
+        source = (pathlib.Path(__file__).resolve().parents[1] / "src" / "bloodcraft_sdk" / "__init__.py").read_text(
             encoding="utf-8"
         )
         imported = {
@@ -53,6 +54,12 @@ class HeaderContractTests(unittest.TestCase):
             if line.startswith("import ") or line.startswith("from ")
         }
         self.assertTrue(imported <= {"__future__", "pathlib", "re"}, sorted(imported))
+
+    def test_token_from_name_matches_fnv1a_64(self) -> None:
+        self.assertEqual(token_from_name(""), 14695981039346656037)
+        self.assertEqual(token_from_name("live-bot"), token_from_name("live-bot"))
+        self.assertNotEqual(token_from_name("live-bot-a"), token_from_name("live-bot-b"))
+        self.assertTrue(0 <= token_from_name("live-bot") < (1 << 64))
 
 
 if __name__ == "__main__":

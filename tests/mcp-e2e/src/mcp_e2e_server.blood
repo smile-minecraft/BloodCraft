@@ -10,10 +10,11 @@ priv fn demo_base(op: str, bot: u64) -> std.json.ObjectBuilder {
 
 /// Deterministic backend for the transport E2E server: every tool succeeds
 /// except bot_observe on the reserved unknown bot id, which fails with
-/// unknown_bot. It holds no live connections, so the transport tests exercise
+/// unknown_bot. bot_wait_event takes its whole timeout, which stands in for a
+/// bot that is busy. It holds no live connections, so the transport tests exercise
 /// initialize, listing, tool calls, policy refusal and error mapping without a
 /// Minecraft server.
-layer DemoBackend(marker: u64): mc_mcp.BotBackend needs { std.sys.Stdio } {
+layer DemoBackend(marker: u64): mc_mcp.BotBackend needs { std.sys.Stdio, std.sys.Clock } {
     fn bot_count() -> u64 fails { mc_mcp.BackendFailure } {
         marker
     }
@@ -61,15 +62,15 @@ layer DemoBackend(marker: u64): mc_mcp.BotBackend needs { std.sys.Stdio } {
         let o = demo_base("bot_look_at", bot)
         o.finish()
     }
-    fn dig(bot: u64, _at: mc_mcp.BlockPos, _face: mc_mcp.Face) -> std.json.Value fails { mc_mcp.BackendFailure } {
+    fn dig(bot: u64, _at: mc_mcp.BlockPos, _face: mc_mcp.Face, _item: str) -> std.json.Value fails { mc_mcp.BackendFailure } {
         let o = demo_base("bot_dig", bot)
         o.finish()
     }
-    fn place(bot: u64, _at: mc_mcp.BlockPos, _face: mc_mcp.Face, _hand: mc_mcp.Hand) -> std.json.Value fails { mc_mcp.BackendFailure } {
+    fn place(bot: u64, _at: mc_mcp.BlockPos, _face: mc_mcp.Face, _hand: mc_mcp.Hand, _item: str) -> std.json.Value fails { mc_mcp.BackendFailure } {
         let o = demo_base("bot_place", bot)
         o.finish()
     }
-    fn interact(bot: u64, _at: mc_mcp.BlockPos, _target: mc_mcp.InteractTarget, _entity: u64, _hand: mc_mcp.Hand) -> std.json.Value fails { mc_mcp.BackendFailure } {
+    fn interact(bot: u64, _at: mc_mcp.BlockPos, _target: mc_mcp.InteractTarget, _entity: u64, _hand: mc_mcp.Hand, _item: str) -> std.json.Value fails { mc_mcp.BackendFailure } {
         let o = demo_base("bot_interact", bot)
         o.finish()
     }
@@ -85,11 +86,11 @@ layer DemoBackend(marker: u64): mc_mcp.BotBackend needs { std.sys.Stdio } {
         let o = demo_base("bot_trade", bot)
         o.finish()
     }
-    fn attack(bot: u64, _entity: u64, _critical: bool) -> std.json.Value fails { mc_mcp.BackendFailure } {
+    fn attack(bot: u64, _entity: u64, _critical: bool, _item: str) -> std.json.Value fails { mc_mcp.BackendFailure } {
         let o = demo_base("bot_attack", bot)
         o.finish()
     }
-    fn use_item(bot: u64, _hand: mc_mcp.Hand, _action: mc_mcp.UseAction) -> std.json.Value fails { mc_mcp.BackendFailure } {
+    fn use_item(bot: u64, _hand: mc_mcp.Hand, _action: mc_mcp.UseAction, _item: str) -> std.json.Value fails { mc_mcp.BackendFailure } {
         let o = demo_base("bot_use_item", bot)
         o.finish()
     }
@@ -115,10 +116,12 @@ layer DemoBackend(marker: u64): mc_mcp.BotBackend needs { std.sys.Stdio } {
         let o = demo_base("bot_set_goal", bot)
         o.finish()
     }
-    fn wait_event(bot: u64, _event: str, _timeout_ms: u64) -> std.json.Value fails { mc_mcp.BackendFailure } {
+    fn wait_event(bot: u64, _event: str, timeout_ms: u64) -> std.json.Value fails { mc_mcp.BackendFailure } {
+        std.sys.Clock.sleep(std.time.millis(timeout_ms.to_i64()))
         let o = demo_base("bot_wait_event", bot)
         o.finish()
     }
+    fn release_all() {}
 }
 
 /// Parses one `--flag <number>` argument value.
@@ -133,7 +136,7 @@ priv fn arg_u64(args: std.Vec<str>, at: u64) -> u64 {
 /// Runs the transport selected on the command line:
 ///   mcp-e2e-server stdio [--max-bots N] [--raw-packet] [--max-payload N]
 ///   mcp-e2e-server sse [--port N] [--max-bots N] [--raw-packet] [--max-payload N]
-fn run() -> u8 needs { mc_mcp.BotBackend, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Random } {
+fn run() -> u8 needs { mc_mcp.BotBackend, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
     let args = std.os.args()
     let transport = if args.len() > 0u64 { args[0] } else { "stdio" }
     let port = mc_mcp.SSE_DEFAULT_PORT
@@ -177,9 +180,9 @@ fn run() -> u8 needs { mc_mcp.BotBackend, std.sys.Net, std.sys.Stdio, std.sys.En
         }
         match opened {
             .Some(server) => {
-                let s = server
-                s.serve()
-                0u8
+                let code = server.serve()
+                server.close()
+                code
             }
             .None => {
                 std.sys.Stdio.eprintln("mcp-e2e: cannot listen on SSE port")
@@ -193,7 +196,7 @@ fn run() -> u8 needs { mc_mcp.BotBackend, std.sys.Net, std.sys.Stdio, std.sys.En
 
 /// Process entry point for the transport E2E server.
 pub fn main() -> u8 {
-    provide { std.sys.Host, mc_mcp.BotBackend = DemoBackend(0u64) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, mc_mcp.BotBackend = DemoBackend(0u64) } {
         run()
     }
 }

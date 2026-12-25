@@ -1,6 +1,6 @@
 # Blood 0.0.19 notes
 
-Field notes from building the Phase 0 skeleton. Everything here was observed
+Field notes from building BloodCraft with Blood. Everything here was observed
 against the pinned compiler (0.0.19), not guessed; where a note contradicts a
 habit from another Blood release, the observation wins.
 
@@ -218,7 +218,7 @@ and speaks only to ffi-thin.
 
 ### Shared memory in a sandbox
 
-Some agent sandboxes refuse `shm_open` with `EPERM`. That is a limit of the
+Some restricted sandboxes refuse `shm_open` with `EPERM`. That is a limit of the
 sandbox, not of macOS or Blood: do not replace the backing with a regular file to
 get a green run. The gates then fail with the returned code (`IO`, -9) and the
 rest is reported as unverified outside the sandbox.
@@ -253,7 +253,7 @@ Blood binary built on an older glibc needs the same flag on its final link.
 
 - `blood --json check` reports `ok`, `cold`, `diagnostics` and `seal_hit`.
 - `blood --json lint` reports `warnings`, `advice` and `findings`.
-- `blood lint --dead` flags every unused library function; Phase 0 libraries have
+- `blood lint --dead` flags every unused library function; library crates have
   no entry point that calls everything yet, so the gate runs plain `blood lint`
   and reports `advice` without failing on it.
 - `unwired_export` fires when a package with an `entry` has a `pub fn` that
@@ -313,7 +313,7 @@ run and a CI run cannot diverge:
 - `blood-check`, `blood-warnings` - `blood check` and the zero-warning gate
   (plus `--self-test`)
 - `blood-test` - the whole workspace's tests
-- `ffi-thin-lib`, `build`, `smoke` - the archive, `build/bin/mcbot` and its
+- `ffi-thin-lib`, `build`, `smoke` - the archive, `build/bin/bloodcraft` and its
   `--version` / `--self-check`
 - `incremental` - `scripts/check-incremental.py`
 

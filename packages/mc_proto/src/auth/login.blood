@@ -1,0 +1,482 @@
+namespace mc_proto
+
+// The login itself: six requests to become a Minecraft account, one more to join
+// a server.
+//
+// Who clears what, on every path:
+//
+//   request bodies and headers   `exchange` clears them once `Http.send` returns.
+//   response bodies              `exchange` allocates them; the step that parsed
+//                                one clears it with `Reply.wipe`.
+//   intermediate tokens          the function that received one clears it with a
+//                                `defer`, which runs on success and failure alike.
+//   tokens a caller receives     they are *moved* out of the parser and into the
+//                                `MinecraftSession`. There is no clone to clear.
+//   tokens a caller passed in    borrowed ones stay the caller's; moved ones are
+//                                cleared here.
+//
+// None of this rests on remembering to do it. `Secret` is linear, so a path that
+// neither passes one on nor wipes it is refused by the compiler, and so is a path
+// that does both. A wipe that the library refuses is counted in the `WipeLedger`,
+// and every public entry point turns a non-zero count into `WipeFailed`.
+//
+// What clearing means here is that the bytes in these buffers are overwritten. It
+// does not reach copies this module never sees: the transport's own buffers, the
+// kernel's, registers and stack slots a byte passed through, or pages that were
+// swapped out.
+
+/// An authenticated Minecraft account: the two tokens a caller may keep, and
+/// the profile the tokens belong to.
+///
+/// The caller owns both tokens. It is linear, so a caller has to hand it to
+/// `join_session` or to `wipe_session` when the session ends.
+pub linear struct MinecraftSession {
+    pub profile: MinecraftProfile
+    pub access_token: Secret
+    pub refresh_token: Option<Secret>
+}
+
+/// A joined session: the secret the stream ciphers are keyed with, and the
+/// digest the session server was told.
+///
+/// The shared secret is here because the caller needs it for
+/// `cfb8_encryptor`/`cfb8_decryptor`; it never leaves this process. The caller
+/// clears it with `wipe_joined`.
+pub linear struct JoinedSession {
+    pub shared_secret: Secret
+    pub server_hash: str
+}
+
+/// The wait between two polls when the server names none, or names zero, and what
+/// each `slow_down` adds to it. Both are RFC 8628's numbers.
+const DEFAULT_POLL_INTERVAL_S: u64 = 5u64
+const SLOW_DOWN_S: u64 = 5u64
+
+/// The longest a device code is waited for, whatever lifetime the server claims.
+/// Microsoft's codes live for fifteen minutes.
+const DEVICE_CODE_LIFETIME_LIMIT_S: u64 = 3600u64
+
+// --- request builders ----------------------------------------------------
+
+fn json_request(url: str, move body: Secret) -> Request {
+    Request {
+        method: Method.Post,
+        url: url.clone(),
+        authorization: Option.None,
+        content_type: "application/json",
+        body: body,
+    }
+}
+
+fn form_request(url: str, move body: Secret) -> Request {
+    Request {
+        method: Method.Post,
+        url: url.clone(),
+        authorization: Option.None,
+        content_type: "application/x-www-form-urlencoded",
+        body: body,
+    }
+}
+
+// --- the steps -----------------------------------------------------------
+//
+// Each step borrows the credential it sends, and every credential in its result is
+// the caller's. The caller also owns the ledger, and has to look at it.
+
+/// Step 1: ask Microsoft for a device code.
+pub fn request_device_code(client_id: str, mut ledger: WipeLedger) -> Result<DeviceCode, AuthError> needs { Http, KeyWiper } {
+    let reply = exchange(form_request(MICROSOFT_DEVICE_CODE_URL, device_code_body(client_id)), mut ledger)?
+    let out = if reply.status == 200u16 {
+        Secret.with_bytes(reply.body, { body => parse_device_code(body) })
+    } else {
+        Result.Err { error: AuthError.UnexpectedStatus { status: reply.status } }
+    }
+    Reply.wipe(move reply, mut ledger)
+    out
+}
+
+/// Step 2: poll until the user approves the code.
+///
+/// The server decides the pace. Every poll, the first one included, comes one full
+/// interval after the last answer, and `slow_down` makes the interval longer for
+/// good. `issued_ms` is when the code was asked for; a poll that could only be made
+/// after the code has expired is not made, so the wait always ends.
+///
+/// `authorization_pending` and `slow_down` keep it going. Everything else ends it,
+/// an unreachable endpoint included.
+fn poll_device_token(client_id: str, code: DeviceCode, issued_ms: u64, mut ledger: WipeLedger) -> Result<MicrosoftToken, AuthError> needs { Http, KeyWiper, std.sys.Clock } {
+    let lifetime_s = std.num.min(code.expires_in_s, DEVICE_CODE_LIFETIME_LIMIT_S)
+    let deadline_ms = issued_ms + lifetime_s * 1000u64
+    let interval_s = if code.interval_s == 0u64 { DEFAULT_POLL_INTERVAL_S } else { code.interval_s }
+    loop {
+        // An interval longer than the lifetime can only mean "never", and capping
+        // it there keeps the arithmetic in range.
+        let wait_ms = std.num.min(interval_s, DEVICE_CODE_LIFETIME_LIMIT_S) * 1000u64
+        if now_ms() + wait_ms >= deadline_ms {
+            return Result.Err { error: AuthError.DeviceCodeExpired }
+        }
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        if now_ms() >= deadline_ms {
+            // The sleep took longer than it was asked to.
+            return Result.Err { error: AuthError.DeviceCodeExpired }
+        }
+        match token_request(device_token_body(client_id, code.device_code), mut ledger) {
+            Result.Ok { value } => return Result.Ok { value: value },
+            Result.Err { error } => {
+                if error == AuthError.SlowDown {
+                    interval_s = std.num.min(interval_s, DEVICE_CODE_LIFETIME_LIMIT_S) + SLOW_DOWN_S
+                } else if error != AuthError.AuthorizationPending {
+                    return Result.Err { error: error }
+                }
+            },
+        }
+    }
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000u64
+}
+
+/// Step 2': the same token from a stored refresh token, which is what a login
+/// with an existing session does instead of showing a code again.
+///
+/// The refresh token is borrowed: the caller still owns it afterwards, which it
+/// needs when the endpoint is merely unreachable, and clears it itself.
+pub fn refresh_microsoft_token(client_id: str, refresh_token: Secret, mut ledger: WipeLedger) -> Result<MicrosoftToken, AuthError> needs { Http, KeyWiper } {
+    token_request(refresh_body(client_id, refresh_token), mut ledger)
+}
+
+/// One call to the token endpoint, for either grant. A refusal without an OAuth
+/// code this flow knows is reported by its status.
+fn token_request(move body: Secret, mut ledger: WipeLedger) -> Result<MicrosoftToken, AuthError> needs { Http, KeyWiper } {
+    let reply = exchange(form_request(MICROSOFT_TOKEN_URL, move body), mut ledger)?
+    let out = if reply.status == 200u16 {
+        Secret.with_bytes(reply.body, { text => parse_microsoft_token(text) })
+    } else {
+        let refusal = Secret.with_bytes(reply.body, { text => classify_oauth_error(text) })
+        if refusal == AuthError.MalformedResponse {
+            refusal = AuthError.UnexpectedStatus { status: reply.status }
+        }
+        Result.Err { error: refusal }
+    }
+    Reply.wipe(move reply, mut ledger)
+    out
+}
+
+/// Step 3: trade the Microsoft token for an Xbox Live user token.
+pub fn xbox_user_authenticate(microsoft_token: Secret, mut ledger: WipeLedger) -> Result<XboxUserToken, AuthError> needs { Http, KeyWiper } {
+    let reply = exchange(json_request(XBOX_LIVE_USER_URL, xbox_user_body(microsoft_token)), mut ledger)?
+    let out = if reply.status == 200u16 {
+        Secret.with_bytes(reply.body, { body => parse_xbox_user(body) })
+    } else {
+        Result.Err { error: AuthError.XboxLiveRefused }
+    }
+    Reply.wipe(move reply, mut ledger)
+    out
+}
+
+/// Step 4: authorize XSTS against the Minecraft relying party.
+pub fn xsts_authorize(xbox_token: Secret, mut ledger: WipeLedger) -> Result<XstsToken, AuthError> needs { Http, KeyWiper } {
+    let reply = exchange(json_request(XSTS_URL, xsts_body(xbox_token)), mut ledger)?
+    let out = if reply.status == 200u16 {
+        Secret.with_bytes(reply.body, { body => parse_xsts(body) })
+    } else {
+        // A 401 carries the XErr that says *why*.
+        Result.Err { error: Secret.with_bytes(reply.body, { body => xsts_refusal(body) }) }
+    }
+    Reply.wipe(move reply, mut ledger)
+    out
+}
+
+/// Step 5: exchange the XSTS token for a Minecraft access token.
+pub fn minecraft_login(xsts_token: Secret, user_hash: str, mut ledger: WipeLedger) -> Result<MinecraftToken, AuthError> needs { Http, KeyWiper } {
+    let reply = exchange(json_request(MINECRAFT_LOGIN_URL, minecraft_login_body(xsts_token, user_hash)), mut ledger)?
+    let out = if reply.status == 200u16 {
+        Secret.with_bytes(reply.body, { body => parse_minecraft_token(body) })
+    } else {
+        // Not an ownership answer: an account that owns nothing gets a token here
+        // too, and only the profile step tells the two apart.
+        Result.Err { error: AuthError.UnexpectedStatus { status: reply.status } }
+    }
+    Reply.wipe(move reply, mut ledger)
+    out
+}
+
+/// Step 6: read the profile the token belongs to.
+pub fn minecraft_profile(access_token: Secret, mut ledger: WipeLedger) -> Result<MinecraftProfile, AuthError> needs { Http, KeyWiper } {
+    let request = Request {
+        method: Method.Get,
+        url: MINECRAFT_PROFILE_URL.clone(),
+        authorization: Option.Some(bearer_header(access_token)),
+        content_type: "",
+        body: Secret.with_room(0u64),
+    }
+    let reply = exchange(move request, mut ledger)?
+    let out = if reply.status == 200u16 {
+        Secret.with_bytes(reply.body, { body => parse_profile(body) })
+    } else if reply.status == 404u16 {
+        Result.Err { error: AuthError.NoMinecraftOwnership }
+    } else {
+        Result.Err { error: AuthError.UnexpectedStatus { status: reply.status } }
+    }
+    Reply.wipe(move reply, mut ledger)
+    out
+}
+
+// --- the login -----------------------------------------------------------
+
+// Every login decides on its crypto before anything else.
+//
+// The order is the point: a login that polls Microsoft for a device code only
+// to discover at the Encryption Request that it cannot draw a shared secret
+// has already burned a human's approval and left a token in memory. So the
+// plan is decided first, and `--allow-unaudited-crypto` is refused here rather
+// than allowed to continue into a login that cannot finish. Whether the library is
+// there is a parameter, so a test can check the order on a machine that has it.
+
+/// A login that is waiting for its user. Linear because it holds the polling
+/// handle: it ends in `finish_device_login` or in `abandon_device_login`.
+///
+/// This is where a caller shows `code.user_code` and `code.verification_uri`. It
+/// exists as a value of its own so that they are in the caller's hands before the
+/// first poll, and the wait does not start until the caller says so.
+pub linear struct PendingLogin {
+    pub code: DeviceCode
+    priv client_id: str
+    priv issued_ms: u64
+}
+
+/// Step 1: gets the code the user has to type.
+///
+/// `allow_unaudited` is the `--allow-unaudited-crypto` intent. It never makes a
+/// login possible; see `decide_crypto`.
+pub fn begin_device_login(client_id: str, allow_unaudited: bool) -> Result<PendingLogin, AuthError> needs { Http, Crypto, KeyWiper, std.sys.Clock } {
+    begin_login(crypto_available(), client_id, allow_unaudited)
+}
+
+fn begin_login(audited_available: bool, client_id: str, allow_unaudited: bool) -> Result<PendingLogin, AuthError> needs { Http, KeyWiper, std.sys.Clock } {
+    let _plan = decide_crypto(audited_available, allow_unaudited)?
+    let ledger = WipeLedger.open()
+    // Read before the request, so that the code is never thought to live longer
+    // than it does.
+    let issued_ms = now_ms()
+    match request_device_code(client_id, mut ledger) {
+        Result.Ok { value: code } => {
+            if !WipeLedger.is_clean(ledger) {
+                clear_device_code(move code, mut ledger)
+                let _verdict = WipeLedger.close(move ledger)
+                return Result.Err { error: AuthError.WipeFailed }
+            }
+            let _verdict = WipeLedger.close(move ledger)
+            Result.Ok { value: PendingLogin { code: code, client_id: client_id.clone(), issued_ms: issued_ms } }
+        },
+        Result.Err { error } => {
+            WipeLedger.close(move ledger)?
+            Result.Err { error: error }
+        },
+    }
+}
+
+/// Steps 2-6: waits until the user has approved the code, then logs in.
+///
+/// Every credential the login creates is cleared before this returns, on success
+/// and on every failure, except the two in the session it hands back. Those belong
+/// to the caller, which clears them with `wipe_session` when the session ends.
+pub fn finish_device_login(move pending: PendingLogin) -> Result<MinecraftSession, AuthError> needs { Http, KeyWiper, std.sys.Clock } {
+    let PendingLogin { code, client_id, issued_ms } = pending
+    let ledger = WipeLedger.open()
+    let approved = poll_device_token(client_id, code, issued_ms, mut ledger)
+    // The polling handle is a credential, and it is spent once polling ends.
+    clear_device_code(move code, mut ledger)
+    let out: Result<MinecraftSession, AuthError> = match move approved {
+        Result.Ok { value } => session_from_microsoft(move value, mut ledger),
+        Result.Err { error } => Result.Err { error: error },
+    }
+    settle_session(move out, move ledger)
+}
+
+/// Gives a login up without polling, for a caller that could not show the code.
+pub fn abandon_device_login(move pending: PendingLogin) -> Result<(), AuthError> needs { KeyWiper } {
+    let PendingLogin { code, .. } = pending
+    let ledger = WipeLedger.open()
+    clear_device_code(move code, mut ledger)
+    WipeLedger.close(move ledger)
+}
+
+fn clear_device_code(move code: DeviceCode, mut ledger: WipeLedger) -> () needs { KeyWiper } {
+    let DeviceCode { device_code, .. } = code
+    Secret.wipe(move device_code, mut ledger)
+}
+
+/// Steps 1-6 from a stored refresh token, for a login that already has one.
+///
+/// The refresh token passed in is borrowed and stays the caller's to clear. The
+/// session may carry a new one, which replaces it.
+pub fn authenticate_with_refresh_token(client_id: str, refresh_token: Secret) -> Result<MinecraftSession, AuthError> needs { Http, Crypto, KeyWiper } {
+    authenticate_with_refresh_token_opt(client_id, refresh_token, false)
+}
+
+/// The same, with the `--allow-unaudited-crypto` intent made explicit.
+pub fn authenticate_with_refresh_token_opt(client_id: str, refresh_token: Secret, allow_unaudited: bool) -> Result<MinecraftSession, AuthError> needs { Http, Crypto, KeyWiper } {
+    refresh_login(crypto_available(), client_id, refresh_token, allow_unaudited)
+}
+
+fn refresh_login(audited_available: bool, client_id: str, refresh_token: Secret, allow_unaudited: bool) -> Result<MinecraftSession, AuthError> needs { Http, KeyWiper } {
+    let _plan = decide_crypto(audited_available, allow_unaudited)?
+    let ledger = WipeLedger.open()
+    let out = refresh_flow(client_id, refresh_token, mut ledger)
+    settle_session(move out, move ledger)
+}
+
+fn refresh_flow(client_id: str, refresh_token: Secret, mut ledger: WipeLedger) -> Result<MinecraftSession, AuthError> needs { Http, KeyWiper } {
+    session_from_microsoft(refresh_microsoft_token(client_id, refresh_token, mut ledger)?, mut ledger)
+}
+
+/// Steps 3-6, which both flows share. The refresh token goes into the session when
+/// they succeed and is cleared when any of them fails.
+fn session_from_microsoft(move microsoft: MicrosoftToken, mut ledger: WipeLedger) -> Result<MinecraftSession, AuthError> needs { Http, KeyWiper } {
+    let MicrosoftToken { access_token, refresh_token, .. } = microsoft
+    let account = account_from_microsoft(access_token, mut ledger)
+    Secret.wipe(move access_token, mut ledger)
+    match move account {
+        Result.Ok { value } => {
+            let MinecraftAccount { profile, access_token: minecraft_token } = value
+            Result.Ok {
+                value: MinecraftSession {
+                    profile: profile,
+                    access_token: minecraft_token,
+                    refresh_token: refresh_token,
+                },
+            }
+        },
+        Result.Err { error } => {
+            wipe_optional(move refresh_token, mut ledger)
+            Result.Err { error: error }
+        },
+    }
+}
+
+/// What steps 3-6 produce, before it is joined with the refresh token.
+linear struct MinecraftAccount {
+    profile: MinecraftProfile
+    access_token: Secret
+}
+
+fn account_from_microsoft(microsoft_token: Secret, mut ledger: WipeLedger) -> Result<MinecraftAccount, AuthError> needs { Http, KeyWiper } {
+    let XboxUserToken { token: xbox_token, .. } = xbox_user_authenticate(microsoft_token, mut ledger)?
+    defer Secret.wipe(move xbox_token, mut ledger)
+    let XstsToken { token: xsts_token, user_hash } = xsts_authorize(xbox_token, mut ledger)?
+    defer Secret.wipe(move xsts_token, mut ledger)
+    let MinecraftToken { access_token } = minecraft_login(xsts_token, user_hash, mut ledger)?
+    match minecraft_profile(access_token, mut ledger) {
+        Result.Ok { value } => Result.Ok { value: MinecraftAccount { profile: value, access_token: access_token } },
+        Result.Err { error } => {
+            Secret.wipe(move access_token, mut ledger)
+            Result.Err { error: error }
+        },
+    }
+}
+
+/// Ends a login. When any wipe was refused the login fails, and the session it
+/// would have returned is cleared rather than dropped.
+fn settle_session(move out: Result<MinecraftSession, AuthError>, move ledger: WipeLedger) -> Result<MinecraftSession, AuthError> needs { KeyWiper } {
+    let settled: Result<MinecraftSession, AuthError> = if WipeLedger.is_clean(ledger) {
+        out
+    } else {
+        if move out is .Ok(session) {
+            clear_session(move session, mut ledger)
+        }
+        Result.Err { error: AuthError.WipeFailed }
+    }
+    // The verdict was read above, while the session could still be cleared.
+    let _verdict = WipeLedger.close(move ledger)
+    settled
+}
+
+fn clear_session(move session: MinecraftSession, mut ledger: WipeLedger) -> () needs { KeyWiper } {
+    let MinecraftSession { access_token, refresh_token, .. } = session
+    Secret.wipe(move access_token, mut ledger)
+    wipe_optional(move refresh_token, mut ledger)
+}
+
+/// Clears the tokens a finished session no longer needs. A refused wipe does not
+/// stop the other token from being cleared.
+pub fn wipe_session(move session: MinecraftSession) -> Result<(), AuthError> needs { KeyWiper } {
+    let ledger = WipeLedger.open()
+    clear_session(move session, mut ledger)
+    WipeLedger.close(move ledger)
+}
+
+// --- the join ------------------------------------------------------------
+
+/// Step 7: the join the client makes between the Encryption Request and the
+/// Encryption Response.
+///
+/// The order matters and is the protocol's, not a convenience: the server sends
+/// its id and public key, the client draws a fresh shared secret, digests
+/// `server_id || secret || key`, tells the session server, and only then sends
+/// the encrypted response. So the secret is created here, after the hash input
+/// exists, and handed back for the ciphers.
+///
+/// `server_id` is the empty string for every protocol from 1.7 on; the
+/// parameter exists because an older server may still send one.
+///
+/// The session is consumed: both of its tokens are cleared before this returns,
+/// whether or not the join worked. A caller that wants to log in again without a
+/// device code has to store the refresh token first.
+pub fn join_session(move session: MinecraftSession, server_id: str, public_key: [u8]) -> Result<JoinedSession, AuthError> needs { Http, Crypto, KeyWiper } {
+    let ledger = WipeLedger.open()
+    let out = join_as(session, server_id, public_key, mut ledger)
+    clear_session(move session, mut ledger)
+    let settled: Result<JoinedSession, AuthError> = if WipeLedger.is_clean(ledger) {
+        out
+    } else {
+        if move out is .Ok(joined) {
+            clear_joined(move joined, mut ledger)
+        }
+        Result.Err { error: AuthError.WipeFailed }
+    }
+    // The verdict was read above, while the shared secret could still be cleared.
+    let _verdict = WipeLedger.close(move ledger)
+    settled
+}
+
+fn join_as(session: MinecraftSession, server_id: str, public_key: [u8], mut ledger: WipeLedger) -> Result<JoinedSession, AuthError> needs { Http, Crypto, KeyWiper } {
+    let shared_secret = new_shared_secret(mut ledger)?
+    match tell_session_server(session, shared_secret, server_id, public_key, mut ledger) {
+        Result.Ok { value } => Result.Ok { value: JoinedSession { shared_secret: shared_secret, server_hash: value } },
+        Result.Err { error } => {
+            Secret.wipe(move shared_secret, mut ledger)
+            Result.Err { error: error }
+        },
+    }
+}
+
+/// Reports the join and returns the digest it was made with.
+///
+/// The session server authenticates the *body*, not a header: the access token is
+/// one of its fields. Sending `Authorization` here would put a second credential on
+/// the wire that the endpoint never asked for.
+fn tell_session_server(session: MinecraftSession, shared_secret: Secret, server_id: str, public_key: [u8], mut ledger: WipeLedger) -> Result<str, AuthError> needs { Http, Crypto, KeyWiper } {
+    let digest = Secret.with_bytes(shared_secret, { secret => server_hash(server_id, secret, public_key) })?
+    let reply = exchange(json_request(SESSION_JOIN_URL, join_body(session.access_token, session.profile.id, digest)), mut ledger)?
+    let accepted = reply.status == 204u16
+    Reply.wipe(move reply, mut ledger)
+    if accepted {
+        Result.Ok { value: digest }
+    } else {
+        Result.Err { error: AuthError.JoinRefused }
+    }
+}
+
+fn clear_joined(move joined: JoinedSession, mut ledger: WipeLedger) -> () needs { KeyWiper } {
+    let JoinedSession { shared_secret, .. } = joined
+    Secret.wipe(move shared_secret, mut ledger)
+}
+
+/// Clears the shared secret once both ciphers have been closed.
+pub fn wipe_joined(move joined: JoinedSession) -> Result<(), AuthError> needs { KeyWiper } {
+    let ledger = WipeLedger.open()
+    clear_joined(move joined, mut ledger)
+    WipeLedger.close(move ledger)
+}

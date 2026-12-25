@@ -1,0 +1,112 @@
+namespace mc_cli
+
+/// A report of a run that felled its tree and then either finished or did not.
+fn sample_report(ok: bool) -> mc_core.SurvivalReport {
+    let steps: std.Vec<mc_core.StepReport> = [mc_core.StepReport {
+        name: "find_tree", ok: true, ticks: 40u32, ms: 2000u64, retries: 0u32,
+        detail: "oak_log at 1,64,1 height 5", reason: "", cycles: 900u64,
+    }]
+    if !ok {
+        steps.push(mc_core.StepReport {
+            name: "place_table", ok: false, ticks: 160u32, ms: 8000u64, retries: 4u32,
+            detail: "", reason: "placement_refused", cycles: 100u64,
+        })
+    }
+    mc_core.SurvivalReport {
+        ok: ok,
+        steps: steps,
+        failed_step: if ok { "" } else { "place_table" },
+        reason: if ok { "" } else { "placement_refused" },
+        dimension: "minecraft:overworld",
+        loaded_chunks: 9u64, mobs: 3u64, particles: 0u64, ticks: 200u32, elapsed_ms: 10000u64,
+        frames_sent: 210u64, frames_received: 900u64, pulls: 0u64, x: 0.5, y: 64.0, z: 0.5,
+        tick_cycles: [30u64, 10u64, 20u64, 40u64],
+        cluster_ns: [5u64],
+    }
+}
+
+test "a finished run answers with every step and exit code 0" {
+    let outcome = survive_answer(sample_report(true), "localhost", 25599u16, "surv", false, true)
+    assert outcome.code == EXIT_OK
+    let answer = std.json.decode<SurviveAnswer>(outcome.text)?
+    assert answer.ok
+    assert answer.exit_code == EXIT_OK
+    assert answer.status == STATUS_OK
+    assert answer.steps.len() == 1u64
+    assert answer.steps[0u64].detail == "oak_log at 1,64,1 height 5"
+    assert answer.tick_cycles.samples == 4u64
+    assert answer.tick_cycle_samples.len() == 0u64
+}
+
+test "a failed step is a nonzero exit that names the step and the reason" {
+    let outcome = survive_answer(sample_report(false), "localhost", 25599u16, "surv", true, true)
+    assert outcome.code == EXIT_FAILED
+    let answer = std.json.decode<SurviveAnswer>(outcome.text)?
+    assert !answer.ok
+    assert answer.exit_code == EXIT_FAILED
+    assert answer.failed_step == "place_table"
+    assert answer.reason == "placement_refused"
+    assert answer.steps[1u64].ms == 8000u64
+    assert answer.steps[1u64].retries == 4u32
+    // --samples keeps the ticks in the order they were measured.
+    assert answer.tick_cycle_samples == [30u64, 10u64, 20u64, 40u64]
+    let text = survive_answer(sample_report(false), "localhost", 25599u16, "surv", false, false)
+    assert text.code == EXIT_FAILED
+    assert text.text.contains("place_table: failed 8000ms")
+    assert text.text.contains("place_table failed: placement_refused")
+}
+
+test "percentiles are values that were measured" {
+    let values = [i for i in 1u64..201u64]
+    let s = spread(values)
+    assert s.samples == 200u64
+    assert s.mean == 100.5
+    assert s.p50 == 100u64
+    assert s.p99 == 198u64
+    assert s.max == 200u64
+    let one = spread([7u64])
+    assert one.p50 == 7u64
+    assert one.p99 == 7u64
+    assert spread(Vec.new<u64>()).samples == 0u64
+}
+
+test "survive refuses arguments it cannot honour before it connects" {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Poll = std.sys.Poll.Live, std.sys.Clock = std.sys.Clock.Live, mc_core.Shm, ServerSession.Live, CliLayers } {
+        let refused: std.Vec<std.Vec<str>> = [
+            ["survive", "--json"],
+            ["survive", "--host", "", "--json"],
+            ["survive", "--host", "localhost", "--port", "0", "--json"],
+            ["survive", "--host", "localhost", "--port", "25599", "--user", "", "--json"],
+            ["survive", "--host", "localhost", "--port", "25599", "--duration-s", "0", "--json"],
+            ["survive", "--host", "localhost", "--port", "25599", "--duration-s", "3601", "--json"],
+            ["survive", "--host", "localhost", "--port", "25599", "--forever", "--json"],
+        ]
+        for args in refused {
+            let outcome = run(args.clone())
+            assert outcome.code == EXIT_USAGE
+            let refusal = std.json.decode<Refusal>(outcome.text)?
+            assert refusal.command == "survive"
+            assert !refusal.ok
+        }
+    }
+}
+
+test "survive reports a server it cannot reach as a failed first step" {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Poll = std.sys.Poll.Live, std.sys.Clock = std.sys.Clock.Live, mc_core.Shm, ServerSession.Live, CliLayers } {
+        // Port 1 on the loopback has no listener.
+        let outcome = run(["survive", "--host", "127.0.0.1", "--port", "1", "--duration-s", "5", "--json"])
+        assert outcome.code == EXIT_FAILED
+        let answer = std.json.decode<SurviveAnswer>(outcome.text)?
+        assert answer.failed_step == "find_tree"
+        assert answer.reason != ""
+        assert answer.ticks == 0u32
+    }
+}
+
+test "help lists survive with its flags" {
+    provide { SelftestScene, std.sys.MemFs, std.sys.Net = std.sys.Net.Live, std.sys.Poll = std.sys.Poll.Live, std.sys.Clock = std.sys.Clock.Live, mc_core.Shm, ServerSession.Live, CliLayers } {
+        let outcome = run(["--help"])
+        assert outcome.code == EXIT_OK
+        assert outcome.text.contains("survive         --host H")
+    }
+}

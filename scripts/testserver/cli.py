@@ -5,7 +5,7 @@ Exit codes:
   1  configuration, fetch or lifecycle failure
   2  argparse usage error
   3  status: server is not running
-  4  the Minecraft EULA has not been accepted (MCBOT_ACCEPT_EULA=1 missing)
+  4  the Minecraft EULA has not been accepted (BLOODCRAFT_ACCEPT_EULA=1 missing)
 """
 
 from __future__ import annotations

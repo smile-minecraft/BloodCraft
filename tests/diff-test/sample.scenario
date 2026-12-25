@@ -1,0 +1,7 @@
+# Sample diff-test scenario for comparing two Minecraft servers.
+version 1
+name sample-diff-test
+step join user=diffbot
+step look yaw=45.0 pitch=-10.0
+step wait ticks=5
+step observe

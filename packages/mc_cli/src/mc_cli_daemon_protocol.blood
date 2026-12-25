@@ -1,0 +1,163 @@
+namespace mc_cli
+
+// ── control protocol ────────────────────────────────────────────────────────
+// One JSON object per line in, one JSON object per line out. This file is the
+// whole wire format and touches no socket: it turns a line into a typed
+// request, or into the sentence that says why it is not one.
+
+/// What a control client may ask for. The "command" member names the variant;
+/// a member the command does not take is refused, so a typo is never ignored.
+@derive(std.Json)
+@std.Json(tag: "command", rename_all: "lowercase", deny_unknown_fields: true)
+pub enum Request {
+    /// Every bot the daemon still knows about.
+    List,
+    /// One more bot, as an offline-mode session to host:port.
+    Spawn { host: str, port: u16, user: str },
+    /// Ends the one running bot with this id.
+    Stop { id: u64 },
+    /// Ends every bot, then the daemon.
+    Shutdown,
+}
+
+/// The one member every request has, read first so an unknown command is told
+/// apart from a known one with the wrong members.
+@derive(std.Json)
+struct RequestWord {
+    command: str,
+}
+
+/// The line is not JSON.
+pub const ERROR_BAD_JSON: str = "bad_json"
+/// The line is JSON, but not a request this daemon can act on.
+pub const ERROR_BAD_REQUEST: str = "bad_request"
+/// The command member names nothing the daemon does.
+pub const ERROR_UNKNOWN_COMMAND: str = "unknown_command"
+/// Every slot --max-bots allows is taken.
+pub const ERROR_CAPACITY: str = "capacity"
+/// No running bot has that id.
+pub const ERROR_NOT_FOUND: str = "not_found"
+/// The line passed [[CONTROL_MAX_LINE]] bytes without ending.
+pub const ERROR_LINE_TOO_LONG: str = "line_too_long"
+/// The client did not finish a line in time.
+pub const ERROR_TIMEOUT: str = "timeout"
+/// Every client connection the daemon serves at once is taken.
+pub const ERROR_BUSY: str = "busy"
+
+/// Why a line was refused: the command it named when it got that far, one of
+/// the `ERROR_*` words, and a sentence.
+pub struct BadRequest {
+    pub command: str,
+    pub error: str,
+    pub message: str,
+}
+
+/// One bot as the control socket reports it.
+@derive(std.Json)
+pub struct BotView {
+    pub id: u64,
+    pub host: str,
+    pub port: u16,
+    pub user: str,
+    pub active: bool,
+    pub status: str,
+    pub reason: str,
+}
+
+/// One control reply. Every reply carries every field, so a client parses one
+/// shape: `ok` says whether the command ran, `error` is the machine word when
+/// it did not and `message` says it in a sentence. `count` is the bots running
+/// now, `capacity` is --max-bots, and `bots` is filled by `list` alone.
+@derive(std.Json)
+pub struct Reply {
+    pub ok: bool,
+    pub command: str,
+    pub error: str,
+    pub message: str,
+    pub id: u64,
+    pub stopped: u64,
+    pub capacity: u64,
+    pub count: u64,
+    pub bots: std.Vec<BotView>,
+}
+
+/// Longest user name a server takes.
+const USER_MAX_BYTES: u64 = 16u64
+
+/// Reads one request line, without its newline.
+pub fn decode_request(line: [u8]) -> Request fails { BadRequest } {
+    let doc = try {
+        std.json.Doc.parse_bytes(line)?
+    } catch {
+        std.json.Bad { .. } => fail bad_request("", ERROR_BAD_JSON, "the line is not valid JSON")
+    }
+    let word: RequestWord = try {
+        std.json.Doc.decode<RequestWord>(doc)?
+    } catch {
+        std.json.Bad { .. } => fail bad_request("", ERROR_BAD_REQUEST, "a request is a JSON object with a \"command\" string")
+    }
+    let command = word.command
+    if command != "list" && command != "spawn" && command != "stop" && command != "shutdown" {
+        fail bad_request(command, ERROR_UNKNOWN_COMMAND, "unknown command: ${command}")
+    }
+    let request: Request = try {
+        std.json.Doc.decode<Request>(doc)?
+    } catch {
+        bad => {
+            let field = bad.field ?? "command"
+            fail bad_request(command, ERROR_BAD_REQUEST, "${command}: member \"${field}\": expected ${bad.expected}")
+        }
+    }
+    if request is .Spawn { host, port, user } {
+        let problem = spawn_problem(host, port, user)
+        if problem != "" {
+            fail bad_request(command, ERROR_BAD_REQUEST, "spawn: ${problem}")
+        }
+    }
+    request
+}
+
+/// What makes a spawn request pointless to start, or "" when nothing does.
+fn spawn_problem(host: str, port: u16, user: str) -> str {
+    let literal: bool = try {
+        let _ = std.sys.Ipv4Addr.parse(host)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if !literal {
+        return "member \"host\" must be an IPv4 address: no names are resolved"
+    }
+    if port == 0u16 {
+        return "member \"port\" must be between 1 and 65535"
+    }
+    if !valid_user(user) {
+        return "member \"user\" must be 1 to ${USER_MAX_BYTES} printable ASCII characters without spaces"
+    }
+    ""
+}
+
+/// Whether a server would take this user name.
+fn valid_user(user: str) -> bool {
+    let n = user.len()
+    if n == 0u64 || n > USER_MAX_BYTES {
+        return false
+    }
+    for i in 0u64..n {
+        let b = user.byte(i)
+        if b <= 32u8 || b >= 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn bad_request(command: str, error: str, message: str) -> BadRequest {
+    BadRequest { command: command.clone(), error: error.clone(), message: message.clone() }
+}
+
+/// A reply as it goes on the wire: one JSON object and its newline.
+pub fn reply_line(reply: Reply) -> str {
+    let text = std.json.encode(reply)
+    "${text}\n"
+}
